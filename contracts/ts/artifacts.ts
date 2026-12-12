@@ -5,6 +5,15 @@ import type { PromptPipelineMarker } from "./research";
 
 export type ArtifactKind = "json" | "jsonl";
 
+/** Operator request at a verified boundary, recorded before the terminal event. */
+export interface OperatorStop {
+  schema_version: "v1";
+  run_id: string;
+  reason: string;
+  action_count: number;
+  event_count: number;
+}
+
 export interface ArtifactIndexEntry {
   name: string;
   path: string;

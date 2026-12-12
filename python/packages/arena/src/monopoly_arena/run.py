@@ -80,6 +80,8 @@ async def _run(args: argparse.Namespace) -> int:
     run_files.write_snapshot(runner.get_snapshot())
 
     stop_after_decisions = args.stop_after_decisions
+    if stop_after_decisions == 0:
+        runner.request_stop("STOP_AFTER_DECISIONS")
     resolved_count = 0
 
     async def on_decision(entry: dict[str, Any]) -> None:
@@ -108,6 +110,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-auction-actions", type=int, default=200)
     parser.add_argument("--stop-after-decisions", type=int, default=None)
     args = parser.parse_args(argv)
+    if args.stop_after_decisions is not None and args.stop_after_decisions < 0:
+        parser.error("--stop-after-decisions must be nonnegative")
     return asyncio.run(_run(args))
 
 

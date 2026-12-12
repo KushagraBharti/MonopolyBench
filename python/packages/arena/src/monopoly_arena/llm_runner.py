@@ -22,6 +22,7 @@ from .baselines import choose_baseline_action
 from .decision_resolver import (
     DecisionResolutionAttempt,
     DecisionResolutionOutcome,
+    DecisionStopped,
     SharedDecisionResolver,
     parse_tool_calls as parse_tool_calls,
     tool_call_to_action as tool_call_to_action,
@@ -89,6 +90,9 @@ class LlmRunner:
             raise ValueError(f"Baseline strategies reference unknown players: {sorted(unknown_baseline_players)}")
         self._openrouter = openrouter
         self._run_files = run_files
+        if run_files is not None and (run_files.run_dir / "operator_stop.json").exists():
+            raise ValueError("An operator-stopped game cannot be resumed.")
+        self._stop_reason: str | None = None
         self._engine = Engine(
             seed=seed,
             players=[{"player_id": p.player_id, "name": p.name} for p in players],
@@ -128,7 +132,9 @@ class LlmRunner:
             self._write_static_run_artifacts()
 
     def request_stop(self, reason: str = "STOPPED") -> None:
-        self._engine.request_stop(reason)
+        if not isinstance(reason, str) or not reason.strip() or reason in {"TURN_LIMIT", "BANKRUPTCY"}:
+            raise ValueError("Invalid operator stop reason.")
+        self._stop_reason = reason
         self.resume()
 
     def pause(self) -> None:
@@ -302,7 +308,8 @@ class LlmRunner:
                     report = json.loads(self._run_files.replay_report_path.read_text(encoding="utf-8"))
                     self._run_files.write_json_artifact(self._run_files.run_dir / "completion.json", {
                         "run_id": self.run_id, "finalized": True, "replay_status": report["status"],
-                        "complete": report["status"] == "passed",
+                        "complete": report["status"] == "passed" and not (
+                            self._run_files.run_dir / "operator_stop.json").exists(),
                     })
                     if report["status"] != "passed" and self._run_files.events_path.exists():
                         raise RuntimeError("Finalization failed replay verification; run is not complete")
@@ -327,14 +334,16 @@ class LlmRunner:
     async def _write_pricing_snapshot_artifact(self) -> None:
         if self._run_files is None:
             return
-        method = getattr(self._openrouter, "get_models", None)
+        if self._stop_reason is not None and self._run_files.pricing_snapshot_path.exists():
+            return
+        method = getattr(self._openrouter, "get_models", None) if self._stop_reason is None else None
         payload: dict[str, Any]
         if method is None:
             payload = {
                 "schema_version": "v1",
                 "source": "openrouter_get_models",
                 "status": "unavailable",
-                "reason": "client_has_no_get_models",
+                "reason": "operator_stop" if self._stop_reason is not None else "client_has_no_get_models",
             }
         else:
             try:
@@ -383,6 +392,13 @@ class LlmRunner:
         while True:
             await self._await_resume()
             async with self._advance_lock:
+                if self._stop_reason is not None and not self._engine.is_game_over():
+                    if self._run_files is not None:
+                        self._run_files.write_json_artifact(self._run_files.run_dir / "operator_stop.json", {
+                            "schema_version": "v1", "run_id": self.run_id, "reason": self._stop_reason,
+                            "action_count": len(self._applied_decision_ids), "event_count": self._engine.event_count,
+                        })
+                    self._engine.request_stop(self._stop_reason)
                 _, events, decision, _ = self._engine.advance_until_decision(max_steps=1)
             if not events and decision is None:
                 break
@@ -391,14 +407,19 @@ class LlmRunner:
                 self._prompt_memory.update(event)
                 yield event
             if decision is not None:
+                await self._await_resume()
+                if self._stop_reason is not None:
+                    continue
                 if decision["turn_index"] != last_turn:
                     decisions_this_turn = 0
                     last_turn = decision["turn_index"]
                 decisions_this_turn += 1
                 if decisions_this_turn > MAX_DECISIONS_PER_TURN:
                     raise RuntimeError(f"No-progress guard: more than {MAX_DECISIONS_PER_TURN} decisions in one turn; run is incomplete")
-                await self._await_resume()
-                outcome = await self._resolve_decision(decision, write_decision)
+                try:
+                    outcome = await self._resolve_decision(decision, write_decision)
+                except DecisionStopped:
+                    continue
                 self._pending_resolution = PendingResolution(decision=decision, outcome=outcome)
                 await self._await_resume()
                 pending = self._pending_resolution
@@ -492,6 +513,7 @@ class LlmRunner:
             decision=decision,
             player_config=player_config,
             log_writer=log_writer,
+            stop_requested=lambda: self._stop_reason is not None,
         )
 
     def _rules_validator(self, decision: dict[str, Any], action: dict[str, Any]) -> list[str]:

@@ -112,6 +112,8 @@ class RunManager:
             run_files = self.saved.files(run_id)
             if run_files is None:
                 raise FileNotFoundError(f"Run '{run_id}' was not found.")
+            if (run_files.run_dir / "operator_stop.json").exists():
+                raise ValueError("An operator-stopped game cannot be resumed.")
             if (run_files.run_dir / "completion.json").exists() and _read_json(run_files.run_dir / "completion.json").get("complete"):
                 raise ValueError("Completed runs cannot be recovered as interrupted runs.")
 

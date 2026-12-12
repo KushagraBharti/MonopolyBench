@@ -31,6 +31,10 @@ DecisionLogWriter = Callable[[dict[str, Any]], Awaitable[None]]
 RulesValidator = Callable[[dict[str, Any], dict[str, Any]], list[str]]
 
 
+class DecisionStopped(Exception):
+    """The operator stopped before this menu received a valid response."""
+
+
 @dataclass(slots=True)
 class DecisionResolutionAttempt:
     prompt_messages: list[dict[str, Any]]
@@ -89,6 +93,7 @@ class SharedDecisionResolver:
         decision: dict[str, Any],
         player_config: PlayerConfig,
         log_writer: DecisionLogWriter | None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> DecisionResolutionOutcome:
         attempts: list[DecisionResolutionAttempt] = []
         artifact_attempts: list[dict[str, Any]] = []
@@ -188,6 +193,8 @@ class SharedDecisionResolver:
             request_start_ms=request_start_ms, prompt_messages=prompt_bundle.messages,
             prompt_payload=prompt_bundle.user_payload, prompt_payload_raw=prompt_bundle.user_content,
         ))
+        if stop_requested and stop_requested():
+            raise DecisionStopped
         current_player = player_config
         current_bundle = prompt_bundle
         current_tools = tools
@@ -207,7 +214,8 @@ class SharedDecisionResolver:
             started = _now_ms()
             result = await self._call_completion(decision, index, kwargs, response_condition=condition)
             ended = _now_ms()
-            result = await self._with_generation_metadata(result)
+            if not stop_requested or not stop_requested():
+                result = await self._with_generation_metadata(result)
             self._write_quality_artifacts(
                 decision_id=decision["decision_id"], attempt_index=index,
                 request_text=result.request_payload_raw or json.dumps(kwargs, ensure_ascii=True, separators=(",", ":")),
@@ -223,7 +231,7 @@ class SharedDecisionResolver:
             infrastructure_failure = not result.ok and result.error_type != "invalid_json"
             if infrastructure_failure:
                 # There is no model response to grade, and no action will be applied.
-                reason = result.error_type or "unknown"
+                reason: str | None = result.error_type or "unknown"
                 _mark_attempt(attempt, "infrastructure_failure", reason)
                 action, errors, sequence_meta = None, attempt.validation_errors, None
             else:
@@ -234,6 +242,11 @@ class SharedDecisionResolver:
                 "returned_model": (result.response_json or {}).get("model"),
                 "model_fallback_used": current_player.openrouter_model_id != player_config.openrouter_model_id}
             record_attempt(current_bundle, current_tools, result, attempt, action, reason, sequence_meta)
+            # Commit valid in-flight responses. An operator stop must not launch
+            # a corrective attempt or invent a fallback for an invalid one.
+            if (errors or infrastructure_failure) and stop_requested and stop_requested():
+                write_artifacts(None)
+                raise DecisionStopped
             if infrastructure_failure:
                 write_artifacts(None)
                 raise RuntimeError(f"Infrastructure failure; no game action applied: {result.error_type}: {result.error}")

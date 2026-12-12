@@ -42,6 +42,7 @@ def replay_actions(
     max_trade_exchanges: int = 20,
     max_auction_actions: int = 200,
     assert_decision_ids: bool = True,
+    operator_stop: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     engine = Engine(
         seed=seed,
@@ -56,7 +57,8 @@ def replay_actions(
     events: list[dict[str, Any]] = []
 
     max_auto_steps = UNCAPPED_MAX_AUTO_STEPS if max_turns is None else max(1, max_turns + len(players) + 1)
-    for entry in actions:
+    action_count = 0
+    for action_count, entry in enumerate(actions, start=1):
         decision = engine._advance(events, max_auto_steps)
         if decision is None:
             if engine.is_game_over():
@@ -72,6 +74,22 @@ def replay_actions(
         decision_meta = entry.get("decision_meta") if isinstance(entry.get("decision_meta"), dict) else None
         engine._apply_action(action_payload, events, decision_meta=decision_meta)
 
+    if operator_stop is not None:
+        event_count = operator_stop.get("event_count")
+        reason = operator_stop.get("reason")
+        if (operator_stop.get("schema_version") != "v1" or operator_stop.get("run_id") != run_id
+                or type(operator_stop.get("action_count")) is not int or operator_stop["action_count"] != action_count
+                or type(event_count) is not int or event_count < 0
+                or not isinstance(reason, str) or not reason.strip() or reason in {"TURN_LIMIT", "BANKRUPTCY"}):
+            raise ValueError("Invalid operator stop metadata.")
+        # An operator can stop after an automatic turn or at the next menu.
+        # Reach the recorded boundary without crossing an unanswered decision.
+        while len(events) < event_count and not engine.is_game_over():
+            if engine._advance(events, 1) is not None:
+                break
+        if engine.is_game_over() or len(events) != event_count:
+            raise ValueError("Operator stop does not match a live engine boundary.")
+        engine.request_stop(reason)
     if not engine.is_game_over():
         engine._advance(events, max_auto_steps)
 

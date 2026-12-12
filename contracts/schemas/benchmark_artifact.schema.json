@@ -10,6 +10,18 @@
     "rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
     "cost": { "type": ["number", "null"], "minimum": 0 },
     "coverage": { "enum": ["complete", "partial_or_missing"] },
+    "operatorStop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "run_id", "action_count", "event_count", "reason"],
+      "properties": {
+        "schema_version": { "const": "v1" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "action_count": { "$ref": "#/$defs/count" },
+        "event_count": { "$ref": "#/$defs/count" },
+        "reason": { "type": "string", "pattern": "\\S", "not": { "enum": ["TURN_LIMIT", "BANKRUPTCY"] } }
+      }
+    },
     "tokenCount": { "type": ["integer", "null"], "minimum": 0 },
     "budgetPolicy": { "enum": ["stop_immediately", "report_only"] },
     "artifactIndexEntry": {

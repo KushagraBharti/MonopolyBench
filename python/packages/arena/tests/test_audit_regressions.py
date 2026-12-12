@@ -326,6 +326,74 @@ class RecoveryClient:
         pass
 
 
+@pytest.mark.parametrize("limit", [0, 1, 2])
+def test_cli_stop_replays_only_the_recorded_action_boundary(tmp_path, monkeypatch, limit):
+    from monopoly_arena import run
+
+    client = RecoveryClient()
+
+    def make_runner(**kwargs):
+        client.runner = LlmRunner(**kwargs)
+        return client.runner
+
+    monkeypatch.setattr(run, "OpenRouterClient", lambda: client)
+    monkeypatch.setattr(run, "LlmRunner", make_runner)
+    args = ["--seed", "123", "--runs-dir", str(tmp_path), "--run-id", "stopped", "--stop-after-decisions"]
+    assert run.main([*args, str(limit)]) == 0
+    files = init_run_files(tmp_path, "stopped")
+    events = load_jsonl(files.events_path)
+    assert client.calls == len(load_jsonl(files.actions_path)) == limit
+    assert events[-1]["payload"]["reason"] == "STOP_AFTER_DECISIONS"
+    assert not _completed_run_exists(files.run_dir)
+    assert build_replay_verification_report(files)["status"] == "passed"
+    manifest = json.loads(files.artifact_manifest_path.read_text())
+    assert any(row.get("relative_path") == "operator_stop.json" and row.get("sha256")
+               for row in manifest["artifacts"])
+    stop_path = files.run_dir / "operator_stop.json"
+    stop = json.loads(stop_path.read_text())
+    assert stop["event_count"] == (len(events) - 1 if limit else 0)
+    assert stop["action_count"] == limit
+    with pytest.raises(ValueError, match="operator-stopped"):
+        _resume_run(files)
+    for field, wrong in [("run_id", "other"), ("action_count", limit + 1), ("event_count", len(events)),
+                         ("action_count", bool(limit)), ("reason", "TURN_LIMIT"), ("reason", "OTHER")]:
+        stop_path.write_text(json.dumps({**stop, field: wrong}))
+        assert build_replay_verification_report(files)["status"] == "failed"
+    stop_path.unlink()
+    assert build_replay_verification_report(files)["status"] == "failed"
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_operator_stop_keeps_paid_response_without_launching_another_call(tmp_path, valid):
+    files = init_run_files(tmp_path, "stopped-in-flight")
+    players = [build_single_player_config(player_id=f"p{i}", name=f"P{i}", openrouter_model_id="test/model")
+               for i in range(4)]
+
+    class StoppingClient(RecoveryClient):
+        async def create_chat_completion(self, **kwargs):
+            result = await super().create_chat_completion(**kwargs)
+            if not valid:
+                result.response_json["choices"] = []
+            self.runner.request_stop()
+            return result
+
+        async def get_generation(self, generation_id):
+            pytest.fail("Started a new provider request after stop")
+
+    client = StoppingClient()
+    client.runner = LlmRunner(seed=123, run_id=files.run_id, players=players, openrouter=client,
+                              run_files=files, max_turns=5, event_delay_s=0)
+    asyncio.run(client.runner.run())
+    assert client.calls == 1
+    actions = load_jsonl(files.actions_path)
+    assert len(actions) == int(valid)
+    parsed = json.loads(next(files.prompts_dir.glob("*_parsed.json")).read_text())
+    assert not parsed["retry_used"] and not parsed["fallback_used"]
+    assert parsed["final_action"] == (actions[0]["action"] if valid else None)
+    assert json.loads(files.cost_report_path.read_text())["total_actual_cost"] == 0.001
+    assert build_replay_verification_report(files)["status"] == "passed"
+
+
 def test_five_turn_run_recovers_after_known_rate_limit_with_full_call_accounting(tmp_path):
     files = init_run_files(tmp_path, "recovered-five-turn")
     players = [build_single_player_config(player_id=f"p{i}", name=f"P{i}", openrouter_model_id="test/model")

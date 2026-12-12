@@ -91,7 +91,7 @@ const examples = {
 for (const key of ["action", "action.bid_auction", "action.drop_out", "decision", "decision.jail",
   "decision.auction", "decision.post_turn", "decision.liquidation"]) examples[key] = key.split(".")[0];
 for (const key of ["artifact_manifest", "batch_config", "budget_report", "model_card", "replay_step", "replay_flag", "review_label",
-  "trace_finding", "scorecard", "usage_report", "review_cost_aggregate"]) {
+  "trace_finding", "scorecard", "usage_report", "review_cost_aggregate", "operator_stop"]) {
   examples[key] = "benchmark_artifact." + key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 }
 for (const key of ["job", "jobCards", "campaignDetailCards", "dashboardCards", "campaignCards",

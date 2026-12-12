@@ -100,6 +100,10 @@ class Engine:
     def request_stop(self, reason: str = "STOPPED") -> None:
         self._stop_reason = reason
 
+    @property
+    def event_count(self) -> int:
+        return self._seq
+
     def is_game_over(self) -> bool:
         return self.state.phase == "GAME_OVER"
 
@@ -118,6 +122,11 @@ class Engine:
         if not self._started:
             events.append(self._build_event("GAME_STARTED", self._actor_engine(), {}, turn_index=0))
             self._started = True
+        if self._stop_reason is not None:
+            # An operator can end play between an action and its follow-up menu.
+            # Keep the request event, but never require a fabricated response.
+            self._pending_decision = None
+            self._pending_turn = None
         if self._pending_decision is not None or self.is_game_over():
             return self._pending_decision
         if self._should_end_game():

@@ -71,7 +71,7 @@ def completed_run_exists(run_dir: Path) -> bool:
         "cost_report.json",
     ]
     try:
-        if not (run_dir / "state").is_dir():
+        if (run_dir / "operator_stop.json").exists() or not (run_dir / "state").is_dir():
             return False
         evidence: dict[str, dict[str, Any]] = {}
         for name in required:
@@ -193,6 +193,19 @@ def _verify_rows(
     requested = [e.get("payload", {}).get("decision_id") for e in original_events
                  if e.get("type") == "LLM_DECISION_REQUESTED"]
     action_ids = [a.get("decision_id") for a in actions]
+    stop_path = run_files.run_dir / "operator_stop.json"
+    operator_stop = None
+    if stop_path.exists():
+        try:
+            operator_stop = read_json_object(stop_path)
+        except (OSError, ValueError) as exc:
+            return _failed_reports(context, str(exc))
+        # A stop before play emits both GAME_STARTED and GAME_ENDED.
+        if operator_stop.get("event_count") != (0 if len(original_events) == 2 else len(original_events) - 1):
+            return _failed_reports(context, "Operator stop event count does not match the recorded stream")
+        if (len(original_events) >= 2 and original_events[-2].get("type") == "LLM_DECISION_REQUESTED"
+                and requested[:-1] == action_ids):
+            requested.pop()  # Only the final menu may be cancelled without an action.
     context["missing_actions"] = len(set(requested) - set(action_ids))
     context["extra_actions"] = len(set(action_ids) - set(requested)) + len(action_ids) - len(set(action_ids))
     if context["missing_actions"] or context["extra_actions"]:
@@ -207,7 +220,7 @@ def _verify_rows(
             return _failed_reports(context, "Event run identity mismatch")
     if not original_events or original_events[-1].get("type") != "GAME_ENDED":
         return _failed_reports(context, "Missing terminal GAME_ENDED event")
-    if not actions:
+    if not actions and operator_stop is None:
         return _failed_reports(context, "actions.jsonl is empty or missing")
     if not isinstance(run_config.get("seed"), int):
         return _failed_reports(context, "run_config.json missing integer seed")
@@ -226,6 +239,7 @@ def _verify_rows(
             ts_step_ms=int(run_config.get("ts_step_ms", 250)),
             max_trade_exchanges=int(run_config.get("max_trade_exchanges", 20)),
             max_auction_actions=int(run_config.get("max_auction_actions", 200)),
+            operator_stop=operator_stop,
         )
     except ValueError as exc:
         return _failed_reports(
