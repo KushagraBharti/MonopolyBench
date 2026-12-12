@@ -1,323 +1,130 @@
-import { useEffect, useMemo, useState } from 'react';
-import { NeoBadge } from '@/components/ui/NeoPrimitive';
-import { cn } from '@/components/ui/cn';
-import {
-  fetchBatch,
-  fetchBatchArtifact,
-  fetchBatchArtifacts,
-  fetchBatchModelCard,
-  fetchBatches,
-  type BatchArtifactIndex,
-  type BatchDetail,
-  type BatchListItem,
-  type BatchModelCard,
-} from '@/net/artifacts';
+import { useState } from 'react'
+import { LoadState } from '@/components/ui/LoadState'
+import { NeoBadge } from '@/components/ui/NeoPrimitive'
+import { costMetric, dollars, rate, record, records, replayPass, valueText } from '@/domain/archive'
+import { apiGet, fetchBatch, fetchModelCard, type BatchDashboard, type BatchList } from '@/net/artifacts'
+import { useResource } from '@/net/useResource'
+import { ArchiveLink, ArchivePage, ArchiveTable, ArtifactInspector, FileChoice, Metrics, ReportText } from './Archive'
 
-const parseBatchId = (): string | null => {
-  const parts = window.location.pathname.split('/').filter(Boolean);
-  return parts[0] === 'batches' ? parts[1] ?? null : null;
-};
+export function BatchDashboardPage() {
+  const id = location.pathname.split('/')[2]
+  return id ? <Batch id={decodeURIComponent(id)} /> : <BatchIndex />
+}
 
-const formatJson = (value: unknown): string => {
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-};
+function BatchIndex() {
+  const batches = useResource('/batches', apiGet<BatchList>)
+  return <ArchivePage title="Saved batches">
+    <LoadState {...batches} label="batches" />
+    {batches.data && <ArchiveTable title="Saved batches" columns={['Batch', 'Runs', 'Manifest']}
+      empty="No saved batches found." rows={batches.data.batches.map(batch => [
+        <ArchiveLink path="/batches" id={batch.batch_id} directory={batch.batch_dir} />,
+        valueText(batch.run_count),
+        <NeoBadge variant={batch.manifest_exists ? 'success' : 'neutral'}>{batch.manifest_exists ? 'Available' : 'Missing'}</NeoBadge>,
+      ])} />}
+  </ArchivePage>
+}
 
-const getArray = (value: unknown): Record<string, unknown>[] => {
-  return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object') : [];
-};
-
-const getRecord = (value: unknown): Record<string, unknown> => {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-};
-
-const numberText = (value: unknown): string => {
-  if (typeof value !== 'number') return '-';
-  return Number.isInteger(value) ? value.toLocaleString('en-US') : value.toFixed(4);
-};
-
-export const BatchDashboardPage = () => {
-  const batchId = useMemo(() => parseBatchId(), []);
-  const [batches, setBatches] = useState<BatchListItem[]>([]);
-  const [detail, setDetail] = useState<BatchDetail | null>(null);
-  const [artifacts, setArtifacts] = useState<BatchArtifactIndex | null>(null);
-  const [costReport, setCostReport] = useState<Record<string, unknown> | null>(null);
-  const [tokenReport, setTokenReport] = useState<Record<string, unknown> | null>(null);
-  const [replayReport, setReplayReport] = useState<Record<string, unknown> | null>(null);
-  const [failureSummary, setFailureSummary] = useState<Record<string, unknown> | null>(null);
-  const [traceSummary, setTraceSummary] = useState<Record<string, unknown> | null>(null);
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
-  const [modelCardState, setModelCardState] = useState<{ cardId: string; card: BatchModelCard | null } | null>(null);
-  const [status, setStatus] = useState('Loading batches...');
-  const modelCard = selectedCardId && modelCardState?.cardId === selectedCardId ? modelCardState.card : null;
-
-  useEffect(() => {
-    if (batchId) return;
-    let active = true;
-    fetchBatches()
-      .then((payload) => {
-        if (!active) return;
-        setBatches(payload.batches ?? []);
-        setStatus(payload.batches?.length ? 'Batches loaded.' : 'No batches found.');
-      })
-      .catch((err) => {
-        if (!active) return;
-        setStatus(err instanceof Error ? err.message : 'Failed to load batches.');
-      });
-    return () => {
-      active = false;
-    };
-  }, [batchId]);
-
-  useEffect(() => {
-    if (!batchId) return;
-    let active = true;
-    const load = async () => {
-      setStatus('Loading batch artifacts...');
-      const [batchDetail, artifactIndex, cost, token, replay, failure, trace] = await Promise.all([
-        fetchBatch(batchId),
-        fetchBatchArtifacts(batchId),
-        fetchBatchArtifact<Record<string, unknown>>(batchId, 'cost_report').catch(() => null),
-        fetchBatchArtifact<Record<string, unknown>>(batchId, 'token_report').catch(() => null),
-        fetchBatchArtifact<Record<string, unknown>>(batchId, 'replay_report').catch(() => null),
-        fetchBatchArtifact<Record<string, unknown>>(batchId, 'failure_summary').catch(() => null),
-        fetchBatchArtifact<Record<string, unknown>>(batchId, 'trace_summary').catch(() => null),
-      ]);
-      if (!active) return;
-      setDetail(batchDetail);
-      setArtifacts(artifactIndex);
-      setCostReport(cost?.kind === 'json' ? cost.content : null);
-      setTokenReport(token?.kind === 'json' ? token.content : null);
-      setReplayReport(replay?.kind === 'json' ? replay.content : null);
-      setFailureSummary(failure?.kind === 'json' ? failure.content : null);
-      setTraceSummary(trace?.kind === 'json' ? trace.content : null);
-      setSelectedCardId(artifactIndex.model_cards[0]?.card_id ?? null);
-      setStatus('Batch loaded.');
-    };
-    void load().catch((err) => {
-      if (active) setStatus(err instanceof Error ? err.message : 'Failed to load batch.');
-    });
-    return () => {
-      active = false;
-    };
-  }, [batchId]);
-
-  useEffect(() => {
-    if (!batchId || !selectedCardId) return;
-    let active = true;
-    const cardId = selectedCardId;
-    fetchBatchModelCard(batchId, selectedCardId)
-      .then((card) => {
-        if (active) setModelCardState({ cardId, card });
-      })
-      .catch(() => {
-        if (active) setModelCardState({ cardId, card: null });
-      });
-    return () => {
-      active = false;
-    };
-  }, [batchId, selectedCardId]);
-
-  if (!batchId) {
-    return (
-      <div className="min-h-screen bg-neo-bg text-black p-6 overflow-y-auto brutal-scroll">
-        <header className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-4 border-b-2 border-black pb-4">
-          <div>
-            <a href="/" className="inline-flex min-h-8 items-center text-xl font-black uppercase tracking-normal">
-              Monopoly<span className="text-neo-pink">Bench</span>
-            </a>
-            <div className="text-[11px] font-mono text-gray-500 mt-1">Batch artifacts and model cards</div>
-          </div>
-          <NeoBadge variant="info">{status}</NeoBadge>
-        </header>
-        <main className="mx-auto mt-5 grid max-w-screen-2xl grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {batches.map((batch) => (
-            <a
-              key={batch.batch_id}
-              href={`/batches/${encodeURIComponent(batch.batch_id)}`}
-              className="border-2 border-black bg-white rounded-[3px] shadow-neo p-4 hover:-translate-y-px hover:shadow-neo-lg transition-all"
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="text-sm font-black uppercase">{batch.batch_id}</div>
-                <NeoBadge variant={batch.manifest_exists ? 'success' : 'warning'}>
-                  {batch.manifest_exists ? 'manifest' : 'partial'}
-                </NeoBadge>
-              </div>
-              <div className="mt-3 text-[11px] font-mono text-gray-500 break-all">{batch.batch_dir}</div>
-              <div className="mt-3 text-2xl font-mono font-black">{batch.run_count ?? '-'}</div>
-              <div className="text-[9px] font-black uppercase text-gray-500">runs</div>
-            </a>
-          ))}
-          {batches.length === 0 ? (
-            <div className="rounded-[6px] border-2 border-dashed border-black/20 bg-white/70 p-5 text-sm text-gray-500">
-              No batch artifact directories found.
-            </div>
-          ) : null}
-        </main>
+function Batch({ id }: { id: string }) {
+  const path = '/batches/' + encodeURIComponent(id)
+  const request = useResource(path, fetchBatch)
+  const batch = request.data
+  return <ArchivePage title="Batch" id={id}
+    actions={batch && <a className="bench-link lg:hidden" href="#files">View files</a>}>
+    <LoadState {...request} label="batch" />
+    {batch && <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+      <div className="min-w-0 space-y-4">
+        {batch.config.batch_type === 'mixed'
+          ? <Components batch={batch} />
+          : <BatchResults batch={batch} />}
       </div>
-    );
-  }
-
-  const leaderboardRows = getArray(getRecord(detail?.leaderboard).rankings);
-  const replayStatusCounts = getRecord(replayReport?.status_counts);
-  const stateReplayStatusCounts = getRecord(replayReport?.state_status_counts);
-  const artifactReplayStatusCounts = getRecord(replayReport?.artifact_status_counts);
-  const costTotals = getRecord(costReport);
-  const tokenTotals = getRecord(tokenReport?.totals);
-  const failureCounts = getRecord(failureSummary?.by_finding_type);
-  const traceCounts = getRecord(traceSummary?.by_finding_type);
-
-  return (
-    <div className="flex min-h-screen w-full flex-col overflow-y-auto bg-neo-bg text-black lg:h-screen lg:flex-row lg:overflow-hidden">
-      <aside className="flex w-full flex-col border-b-2 border-black bg-white lg:h-full lg:w-80 lg:border-b-0 lg:border-r-2">
-        <header className="p-3 border-b-2 border-black bg-neo-bg/70">
-          <a href="/batches" className="inline-flex min-h-8 items-center text-base font-black uppercase tracking-normal">
-            Batches
-          </a>
-          <div className="mt-2 text-[11px] font-mono break-all text-gray-500">{batchId}</div>
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <Metric label="Runs" value={String(getRecord(detail?.manifest).run_count ?? '-')} />
-            <Metric label="Replay Pass" value={numberText(replayReport?.pass_rate)} />
-            <Metric label="State Pass" value={numberText(replayReport?.state_pass_rate)} />
-            <Metric label="Artifact Pass" value={numberText(replayReport?.artifact_pass_rate)} />
-          </div>
-        </header>
-        <section className="p-3 border-b border-black/10">
-          <div className="text-[10px] font-black uppercase mb-2">Model Cards</div>
-          <div className="space-y-1.5">
-            {(artifacts?.model_cards ?? []).map((card) => (
-              <button
-                key={card.card_id}
-                type="button"
-                onClick={() => setSelectedCardId(card.card_id)}
-                className={cn(
-                  'w-full text-left border rounded-[2px] px-2 py-1.5 text-[10px] font-mono',
-                  selectedCardId === card.card_id ? 'border-black bg-neo-yellow/20' : 'border-black/15 bg-white'
-                )}
-              >
-                {card.card_id}
-              </button>
-            ))}
-          </div>
-        </section>
-        <section className="flex-1 min-h-0 overflow-y-auto p-3 brutal-scroll">
-          <div className="text-[10px] font-black uppercase mb-2">Artifacts</div>
-          <div className="space-y-1.5">
-            {(artifacts?.artifacts ?? []).map((artifact) => (
-              <div key={artifact.name} className="flex items-center justify-between gap-2 border border-black/10 rounded-[2px] px-2 py-1 bg-white">
-                <span className="text-[10px] font-mono truncate">{artifact.name}</span>
-                <NeoBadge variant={artifact.exists ? 'success' : 'neutral'}>{artifact.kind}</NeoBadge>
-              </div>
-            ))}
-          </div>
-        </section>
-      </aside>
-
-      <main className="min-w-0 flex-1 overflow-y-auto brutal-scroll p-4 lg:p-5">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-black pb-4">
-          <div>
-            <h1 className="text-2xl font-black uppercase tracking-normal">Batch Dashboard</h1>
-            <div className="text-[11px] font-mono text-gray-500 mt-1">{status}</div>
-          </div>
-          <div className="flex gap-2">
-            <NeoBadge variant="info">render-only</NeoBadge>
-            <NeoBadge variant="neutral">prompt unchanged</NeoBadge>
-          </div>
-        </header>
-
-        <section className="mt-5 grid grid-cols-1 md:grid-cols-4 gap-3">
-          <Metric label="Actual Cost" value={numberText(costTotals.total_actual_cost)} />
-          <Metric label="Prompt Tokens" value={numberText(tokenTotals.prompt_tokens)} />
-          <Metric label="Completion Tokens" value={numberText(tokenTotals.completion_tokens)} />
-          <Metric
-            label="Replay Passed"
-            value={`${String(replayStatusCounts.passed ?? 0)} / ${String(stateReplayStatusCounts.passed ?? 0)} / ${String(
-              artifactReplayStatusCounts.passed ?? 0
-            )}`}
-          />
-        </section>
-
-        <section className="mt-5 grid grid-cols-1 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] gap-4">
-          <div className="border-2 border-black rounded-[3px] bg-white shadow-neo overflow-hidden">
-            <div className="px-3 py-2 border-b-2 border-black bg-neo-bg/70 text-[10px] font-black uppercase">Leaderboard</div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-[11px]">
-                <thead className="bg-black text-white uppercase text-[9px]">
-                  <tr>
-                    <th className="px-3 py-2">Model</th>
-                    <th className="px-3 py-2">Games</th>
-                    <th className="px-3 py-2">Win Rate</th>
-                    <th className="px-3 py-2">Avg Net</th>
-                    <th className="px-3 py-2">Cost</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {leaderboardRows.map((row, index) => (
-                    <tr key={`${row.model_id ?? index}`} className="border-b border-black/10">
-                      <td className="px-3 py-2 font-mono">{String(row.model_id ?? 'unknown')}</td>
-                      <td className="px-3 py-2 font-mono">{numberText(row.game_count)}</td>
-                      <td className="px-3 py-2 font-mono">{numberText(row.win_rate)}</td>
-                      <td className="px-3 py-2 font-mono">{numberText(row.average_final_net_worth)}</td>
-                      <td className="px-3 py-2 font-mono">{numberText(row.total_cost)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="border-2 border-black rounded-[3px] bg-white shadow-neo overflow-hidden">
-            <div className="px-3 py-2 border-b-2 border-black bg-neo-bg/70 text-[10px] font-black uppercase">Trace / Failure</div>
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-1 gap-3 p-3">
-              <SummaryBlock title="Failures" values={failureCounts} />
-              <SummaryBlock title="Trace" values={traceCounts} />
-            </div>
-          </div>
-        </section>
-
-        <section className="mt-5 grid grid-cols-1 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] gap-4">
-          <div className="border-2 border-black rounded-[3px] bg-white shadow-neo overflow-hidden">
-            <div className="px-3 py-2 border-b-2 border-black bg-neo-bg/70 text-[10px] font-black uppercase">Model Card JSON</div>
-            <pre className="p-3 text-[11px] font-mono whitespace-pre-wrap max-h-[460px] overflow-auto brutal-scroll">
-              {modelCard ? formatJson(modelCard.json) : 'Select a model card.'}
-            </pre>
-          </div>
-          <div className="border-2 border-black rounded-[3px] bg-white shadow-neo overflow-hidden">
-            <div className="px-3 py-2 border-b-2 border-black bg-neo-bg/70 text-[10px] font-black uppercase">Model Card Markdown</div>
-            <pre className="p-3 text-[11px] font-mono whitespace-pre-wrap max-h-[460px] overflow-auto brutal-scroll">
-              {modelCard?.markdown ?? 'Select a model card.'}
-            </pre>
-          </div>
-        </section>
-      </main>
-    </div>
-  );
-};
-
-const Metric = ({ label, value }: { label: string; value: string }) => (
-  <div className="border border-black/15 bg-white rounded-[2px] px-3 py-2">
-    <div className="text-[9px] uppercase font-black text-gray-500">{label}</div>
-    <div className="text-lg font-mono font-black">{value}</div>
-  </div>
-);
-
-const SummaryBlock = ({ title, values }: { title: string; values: Record<string, unknown> }) => {
-  const rows = Object.entries(values);
-  return (
-    <div>
-      <div className="text-[10px] font-black uppercase mb-2">{title}</div>
-      <div className="space-y-1.5">
-        {rows.map(([key, value]) => (
-          <div key={key} className="flex items-center justify-between gap-2 border border-black/10 rounded-[2px] px-2 py-1">
-            <span className="text-[10px] font-mono truncate">{key}</span>
-            <span className="text-[10px] font-mono font-black">{numberText(value)}</span>
-          </div>
-        ))}
-        {rows.length === 0 ? <div className="text-sm text-gray-500">No rows.</div> : null}
+      <div id="files" className="min-w-0 space-y-4">
+        {batch.model_cards.length > 0 && <ModelCards path={path} cards={batch.model_cards} />}
+        <ArtifactInspector path={path} entries={batch.artifacts} embedded={{
+          batch_config: batch.config, batch_manifest: batch.manifest, leaderboard: batch.leaderboard,
+          replay_report: batch.replay_report, trace_summary: batch.trace_summary, failure_summary: batch.failure_summary,
+        }} />
       </div>
+    </div>}
+  </ArchivePage>
+}
+
+function Components({ batch }: { batch: BatchDashboard }) {
+  return <ArchiveTable title="Component batches" columns={['Batch', 'Type']} empty="No component batches recorded."
+    rows={records(batch.config.components).map(component => {
+      const id = String(component.run_index_jsonl ?? '').split(/[\\/]/).at(-2)
+      return [
+        id && id !== '.' && id !== '..' ? <ArchiveLink path="/batches" id={id} /> : valueText(component.run_index_jsonl),
+        valueText(component.component_type).replaceAll('_', ' '),
+      ]
+    })} />
+}
+
+function BatchResults({ batch }: { batch: BatchDashboard }) {
+  const { config, manifest, leaderboard, token_report: tokens, replay_report: replay } = batch
+  const micro = config.batch_type === 'micro_suite' || manifest.batch_type === 'micro_suite'
+  const totals = record(tokens?.totals)
+  const rows = records(leaderboard.rankings)
+  return <>
+    <Metrics items={[
+      ['Runs', manifest.run_count], costMetric(batch.cost_report ?? {}),
+      ['Type', micro ? 'Micro suite' : config.batch_type === 'full_game' ? 'Full game' : '—'],
+      [tokens?.token_coverage === 'partial_or_missing' ? 'Partial tokens' : 'Reported tokens', totals.total_tokens ?? tokens?.known_token_subtotal],
+      ['Prompt tokens', totals.prompt_tokens], ['Completion tokens', totals.completion_tokens],
+    ]} />
+    {replay && <Metrics items={[
+      ['Replay passed', replayPass(replay)], ['State passed', replayPass(replay, 'state')],
+      ['Artifacts passed', replayPass(replay, 'artifact')],
+    ]} />}
+    <ArchiveTable title="Leaderboard" empty="No leaderboard available."
+      columns={micro ? ['Model', 'Scenarios', 'Done', 'Finish rate', 'Avg score'] : ['Model', 'Seats', 'Win rate', 'Avg net', 'Cost']}
+      rows={rows.map(row => micro ? [
+        valueText(row.model_id), valueText(row.scenario_count), valueText(row.completed_count),
+        rate(row.completion_rate), valueText(row.average_score),
+      ] : [
+        valueText(row.model_id), valueText(row.game_count), rate(row.win_rate),
+        valueText(row.average_final_net_worth), dollars(row.total_cost),
+      ])} />
+    {!micro && <div className="grid gap-4 md:grid-cols-2">
+      <Findings title="Failures" summary={batch.failure_summary} />
+      <Findings title="Trace" summary={batch.trace_summary} />
+    </div>}
+    {!micro && !replay && <p className="text-sm">No replay report available.</p>}
+  </>
+}
+
+function Findings({ title, summary }: { title: string; summary: Record<string, unknown> | null | undefined }) {
+  const counts = record(summary?.by_finding_type ?? summary?.by_type)
+  return <section className="neo-card min-w-0 px-3 py-2">
+    <h2 className="text-xs font-black uppercase">{title}</h2>
+    {Object.keys(counts).length ? <dl className="mt-2 divide-y divide-black/10 text-xs">
+      {Object.entries(counts).map(([key, n]) => <div key={key} className="flex justify-between gap-2 py-1 font-mono">
+        <dt className="wrap-anywhere">{key}</dt><dd className="font-bold">{valueText(n)}</dd>
+      </div>)}
+    </dl> : <p className="mt-1 text-xs text-gray-600">{summary ? 'No findings recorded.' : 'No summary available.'}</p>}
+  </section>
+}
+
+function ModelCards({ path, cards }: { path: string; cards: BatchDashboard['model_cards'] }) {
+  const [selected, setSelected] = useState(cards[0].card_id)
+  const [markdown, setMarkdown] = useState(false)
+  return <section className="neo-card min-w-0 overflow-hidden">
+    <FileChoice label="Model card" value={selected} change={setSelected}>
+      {cards.map(({ card_id }) => <option key={card_id} value={card_id}>{card_id}</option>)}
+    </FileChoice>
+    <div className="flex gap-2 border-b-2 border-black bg-neo-bg/70 px-3 pb-3">
+      <button className="bench-link" aria-pressed={!markdown} onClick={() => setMarkdown(false)}>JSON</button>
+      <button className="bench-link" aria-pressed={markdown} onClick={() => setMarkdown(true)}>Markdown</button>
     </div>
-  );
-};
+    <div className="min-h-[min(24rem,60vh)]">
+      <ModelCard key={selected} path={path} selected={selected} markdown={markdown} />
+    </div>
+  </section>
+}
+
+function ModelCard({ path, selected, markdown }: { path: string; selected: string; markdown: boolean }) {
+  const card = useResource(path + '/model_cards/' + encodeURIComponent(selected), fetchModelCard)
+  if (!card.data) return <LoadState {...card} label={selected} />
+  return markdown
+    ? <ReportText key="md" title="Model card Markdown" text={card.data.markdown ?? 'No Markdown file available.'} />
+    : <ReportText key="json" title="Model card JSON" text={JSON.stringify(card.data.json, null, 2)} />
+}

@@ -5,17 +5,13 @@ import type {
   BatchArtifact,
   BatchArtifactIndex,
   BatchDetail,
-  BatchList,
   BatchModelCard,
-  ModelDetail,
   LegacyReplayStep,
   ReplayFlag,
   TraceFinding,
   ReviewLabel,
   ReviewQueueItem,
   ReviewSummary,
-  RunDetail,
-  RunList,
   SnapshotIndex,
   StateSnapshot,
 } from '@/net/contracts';
@@ -51,7 +47,7 @@ export type {
   UsageReport,
 } from '@/net/contracts';
 
-const apiGet = async <T>(path: string, signal?: AbortSignal): Promise<T> =>
+export const apiGet = async <T>(path: string, signal?: AbortSignal): Promise<T> =>
   readJson<T>(await fetch(`${getApiBaseUrl()}${path}`, { signal }));
 
 const apiPost = async <T>(path: string, body: unknown): Promise<T> => {
@@ -62,14 +58,6 @@ const apiPost = async <T>(path: string, body: unknown): Promise<T> => {
   });
   return readJson<T>(res);
 };
-
-export const fetchRuns = (): Promise<RunList> => apiGet('/runs');
-
-export const fetchRun = (runId: string): Promise<RunDetail> =>
-  apiGet(`/runs/${encodeURIComponent(runId)}`);
-
-export const fetchModel = (modelId: string): Promise<ModelDetail> =>
-  apiGet(`/models/${encodeURIComponent(modelId)}`);
 
 const runPath = (id: string) => `/runs/${encodeURIComponent(id)}`;
 
@@ -163,22 +151,35 @@ export const saveReviewLabel = (
 ): Promise<{ label: ReviewLabel; summary: ReviewSummary }> =>
   apiPost(`/runs/${encodeURIComponent(runId)}/review/labels`, body);
 
-export const fetchBatches = (): Promise<BatchList> => apiGet('/batches');
+const reports = ['cost_report', 'token_report', 'replay_report', 'failure_summary', 'trace_summary'] as const;
+export type BatchDashboard = BatchDetail & BatchArtifactIndex & Partial<Record<typeof reports[number], Report | null>>;
 
-export const fetchBatch = (batchId: string): Promise<BatchDetail> =>
-  apiGet(`/batches/${encodeURIComponent(batchId)}`);
+export async function fetchBatch(path: string, signal: AbortSignal): Promise<BatchDashboard> {
+  const detail = await apiGet<BatchDetail | BatchDashboard>(path + '?compact=true', signal);
+  if (path !== '/batches/' + encodeURIComponent(detail.batch_id)) throw new Error('Unexpected batch.');
+  if ('artifacts' in detail) return detail;
 
-export const fetchBatchArtifacts = (batchId: string): Promise<BatchArtifactIndex> =>
-  apiGet(`/batches/${encodeURIComponent(batchId)}/artifacts`);
+  // Older APIs ignore compact. Only request reports the index actually lists.
+  const index = await apiGet<BatchArtifactIndex>(path + '/artifacts', signal);
+  if (index.batch_id !== detail.batch_id) throw new Error('Unexpected batch index.');
+  const available = reports.filter(name => index.artifacts.some(item => item.name === name && item.exists));
+  const entries = await Promise.all(available.map(async name => {
+    const report = await apiGet<BatchArtifact<Report>>(path + '/artifacts/' + name, signal);
+    if (report.kind !== 'json' || report.artifact !== name || report.batch_id !== detail.batch_id) {
+      throw new Error('Unexpected batch report for ' + name);
+    }
+    return [name, report.content];
+  }));
+  return { ...detail, ...index, ...Object.fromEntries(entries) };
+}
 
-export const fetchBatchArtifact = <T = unknown>(
-  batchId: string,
-  artifactName: string
-): Promise<BatchArtifact<T>> =>
-  apiGet(`/batches/${encodeURIComponent(batchId)}/artifacts/${encodeURIComponent(artifactName)}`);
-
-export const fetchBatchModelCard = (batchId: string, cardId: string): Promise<BatchModelCard> =>
-  apiGet(`/batches/${encodeURIComponent(batchId)}/model_cards/${encodeURIComponent(cardId)}`);
+export async function fetchModelCard(path: string, signal: AbortSignal) {
+  const card = await apiGet<BatchModelCard>(path, signal);
+  if (path !== `/batches/${encodeURIComponent(card.batch_id)}/model_cards/${encodeURIComponent(card.card_id)}`) {
+    throw new Error('Unexpected model card for this batch.');
+  }
+  return card;
+}
 
 export type ResearchArtifactEntry = {
   name: string;
@@ -228,35 +229,15 @@ export type MicroResearchReportDetail = {
   label_summary: Record<string, unknown>;
 };
 
-export type ResearchArtifact<T = unknown> = {
-  artifact: string;
-  kind: string;
-  content?: T;
-  rows?: T[];
-  text?: string;
-};
-
-export const fetchCampaigns = (): Promise<{ campaigns: CampaignListItem[] }> => apiGet('/campaigns');
-
-export const fetchCampaign = (campaignId: string): Promise<CampaignDetail> =>
-  apiGet(`/campaigns/${encodeURIComponent(campaignId)}`);
-
-export const fetchCampaignArtifacts = (campaignId: string): Promise<{ campaign_id: string; artifacts: ResearchArtifactEntry[] }> =>
-  apiGet(`/campaigns/${encodeURIComponent(campaignId)}/artifacts`);
-
-export const fetchCampaignArtifact = <T = unknown>(campaignId: string, artifactName: string): Promise<ResearchArtifact<T>> =>
-  apiGet(`/campaigns/${encodeURIComponent(campaignId)}/artifacts/${encodeURIComponent(artifactName)}`);
-
-export const fetchMicroResearchReports = (): Promise<{ reports: MicroResearchReportListItem[] }> =>
-  apiGet('/micro/research-reports');
-
-export const fetchMicroResearchReport = (reportId: string): Promise<MicroResearchReportDetail> =>
-  apiGet(`/micro/research-reports/${encodeURIComponent(reportId)}`);
-
-export const fetchMicroResearchArtifacts = (
-  reportId: string
-): Promise<{ report_id: string; artifacts: ResearchArtifactEntry[] }> =>
-  apiGet(`/micro/research-reports/${encodeURIComponent(reportId)}/artifacts`);
-
-export const fetchMicroResearchArtifact = <T = unknown>(reportId: string, artifactName: string): Promise<ResearchArtifact<T>> =>
-  apiGet(`/micro/research-reports/${encodeURIComponent(reportId)}/artifacts/${encodeURIComponent(artifactName)}`);
+export async function fetchArtifactText(path: string, signal: AbortSignal) {
+  const data = await apiGet<Report>(path, signal);
+  const owner = data.batch_id ?? data.campaign_id ?? data.report_id;
+  if (typeof data.artifact !== 'string' || typeof owner !== 'string' ||
+      !path.endsWith(`/${encodeURIComponent(owner)}/artifacts/${encodeURIComponent(data.artifact)}`)) {
+    throw new Error('Unexpected file for this selection.');
+  }
+  if (data.kind === 'json' && 'content' in data) return JSON.stringify(data.content, null, 2);
+  if (data.kind === 'jsonl' && Array.isArray(data.rows)) return JSON.stringify(data.rows, null, 2);
+  if (typeof data.text === 'string') return data.text;
+  throw new Error('Missing artifact content.');
+}
