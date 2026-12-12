@@ -232,8 +232,7 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
     pending = requested.pop() if stop and events[-2]["type"] == "LLM_DECISION_REQUESTED" else None
     # A game can finish without reaching a single decision. The live writer
     # creates journals lazily. Missing records otherwise invalidate the export.
-    needs_decisions = bool(requested) or (run / "decisions.jsonl").is_file() or (run / "actions.jsonl").is_file()
-    journal = read_rows(run, "decisions.jsonl", hashes) if needs_decisions else ()
+    journal = read_rows(run, "decisions.jsonl", hashes) if requested or (run / "decisions.jsonl").exists() else ()
     for line, d in enumerate(journal, 1):
         key = _identifier(d, "decision_id")
         identity = tuple(d.get(k) for k in ("player_id", "turn_index", "decision_type", "openrouter_model_id"))
@@ -275,7 +274,7 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
             raise ValueError(f"{pending}: stopped request and start differ")
     if (starts or actions) and starts.keys() != decisions.keys():
         raise ValueError(f"{run_id}: incomplete start/resolution join")
-    if (requested or stop) and requested != list(decisions):
+    if requested != list(decisions):
         raise ValueError(f"{run_id}: incomplete request/resolution join")
     status = _source_status(run, events, hashes) if actions else {}
     for event in events:
@@ -297,8 +296,10 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
             raise ValueError(f"{run_id}: inconsistent decision for {event['event_id']}")
         event["source_decision_id"] = direct or cause
 
-    applied = list(read_rows(run, "actions.jsonl", hashes)) if actions and needs_decisions else []
+    applied = []
     if actions:
+        if decisions or (run / "actions.jsonl").exists():
+            applied = list(read_rows(run, "actions.jsonl", hashes))
         _check_actions(applied, decisions, run_id)
     return ResearchLogs(run_id, events, decisions, applied, hashes, started, status, pending)
 

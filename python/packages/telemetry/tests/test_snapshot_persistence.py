@@ -333,6 +333,7 @@ def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
                           "attempts": [{"validation_errors": ["Missing tool call"], "assistant_content": "A bluff."},
                                        {"validation_errors": ["Provider refused the response"]}]})
 
+    files.replay_steps_path.touch()
     result = write_trace_failure_artifacts(files)
     findings = read_jsonl_strict(files.trace_findings_path) + read_jsonl_strict(files.failure_findings_path)
     assert len({f["finding_id"] for f in findings}) == len(findings)
@@ -374,6 +375,8 @@ def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
     path = stopped.run_dir / "operator_stop.json"
     stopped.write_json_artifact(path, marker)
     assert write_trace_failure_artifacts(stopped)["trace_summary"]["unanswered_request"] == "open"
+    end, = read_jsonl_strict(stopped.review_queue_path)
+    assert end["decision_id"] is None and all((stopped.run_dir / p).is_file() for p in end["artifact_paths"].values())
     stopped.write_decision(dict(request, run_id=stopped.run_id, turn_index=1, phase="decision_started"))
     assert write_trace_failure_artifacts(stopped)["failure_summary"]["total_findings"] == 0
     assert not json.loads(stopped.decision_index_path.read_bytes())["decisions"]
