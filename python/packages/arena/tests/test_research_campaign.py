@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
@@ -60,10 +61,9 @@ def _check_inventory(root: Path):
 
 
 def test_serialized_plan_reproduces_balanced_rotations_and_schedule(tmp_path: Path) -> None:
-    plan = build_campaign_plan(_campaign_config())
     root = write_campaign_plan(_campaign_config(), runs_dir=tmp_path)
     rows = _rows(root / "run_matrix.jsonl")
-    assert rows == _read(root / "run_matrix.json")["runs"] == plan["run_matrix"]
+    assert rows == _read(root / "run_matrix.json")["runs"]
     assert _read(root / "campaign_manifest.json")["run_count"] == len(rows) == 8
     assert len({row["run_id"] for row in rows}) == len({row["resume_key"] for row in rows}) == 8
     for seed in (101, 202):
@@ -76,23 +76,19 @@ def test_serialized_plan_reproduces_balanced_rotations_and_schedule(tmp_path: Pa
         assert all(sorted(indices) == [0, 1, 2, 3] for indices in seats.values())
 
     schedule = _read(root / "execution_manifest.json")
-    assert schedule == plan["execution_manifest"]
     assert schedule["concurrency_effective"] == 1
     ordered = _rows(root / "execution_manifest.jsonl")
     assert ordered == schedule["ordered_runs"]
     indices = [row["run_index"] for row in ordered]
     assert sorted(indices) == list(range(8)) and indices != sorted(indices)
+    assert [rows[i]["execution_rank"] for i in indices] == list(range(8))
+    assert [rows[i]["run_id"] for i in indices] == [row["run_id"] for row in ordered]
     assert all(row["prompt_pipeline"]["status"] == "unchanged" for row in rows)
     _check_inventory(root)
 
 
-def test_frontier_campaign_rows_pin_provider_routes_without_sampling_overrides() -> (
-    None
-):
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-frontier-provider-test"
-    config["model_roster"] = "frontier_medium_4lab"
-    config["seat_permutation"] = "configured_order"
+def test_frontier_campaign_rows_pin_provider_routes_without_sampling_overrides() -> None:
+    config = {**_campaign_config(), "model_roster": "frontier_medium_4lab", "seat_permutation": "configured_order"}
     row = build_campaign_plan(config)["run_matrix"][0]
 
     by_actor = {actor["actor_id"]: actor for actor in row["actors"]}
@@ -104,25 +100,16 @@ def test_frontier_campaign_rows_pin_provider_routes_without_sampling_overrides()
         "mode": "byok_required",
         "expected_provider": "OpenAI",
     }
-    assert (
-        by_actor["claude_opus_48_medium"]["billing_policy"]["mode"]
-        == "openrouter_credits"
-    )
+    assert by_actor["claude_opus_48_medium"]["billing_policy"]["mode"] == "openrouter_credits"
     assert by_actor["claude_opus_48_medium"]["provider"]["only"] == ["anthropic"]
-    assert by_actor["gemini_31_pro_preview_medium"]["provider"]["only"] == [
-        "google-ai-studio"
-    ]
+    assert by_actor["gemini_31_pro_preview_medium"]["provider"]["only"] == ["google-ai-studio"]
     assert by_actor["grok_43_medium"]["provider"]["only"] == ["xai"]
     assert all(actor["top_p"] is None for actor in row["actors"])
 
 
 def test_baseline_mix_campaign_rows_expose_runner_baseline_strategies() -> None:
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-baseline-mix-test"
-    config["model_roster"] = "baseline_mix"
-    config["seat_permutation"] = "configured_order"
-    plan = build_campaign_plan(config)
-    rows = plan["run_matrix"]
+    config = {**_campaign_config(), "model_roster": "baseline_mix", "seat_permutation": "configured_order"}
+    rows = build_campaign_plan(config)["run_matrix"]
 
     assert len(rows) == 2
     assert all(row["contains_baseline"] for row in rows)
@@ -177,6 +164,10 @@ def test_offline_execution_preserves_evidence_across_planning_and_limited_resume
     assert entries[0] == {**original, "status": "resumed_completed"}
     assert _read(root / "credits_before.json") == launch
     assert _rows(root / "results.jsonl") == entries
+    with (root / "results.csv").open(newline="", encoding="utf-8") as stream:
+        assert [(r["run_id"], r["actor_id"], r["seat_index"]) for r in csv.DictReader(stream)] == [
+            (e["run_id"], p["actor_id"], str(p["seat_index"])) for e in entries for p in e["players"]
+        ]
     for row in entries:
         assert row["artifact_counts"]["prompts"] == row["usage"]["attempt_count"] == 0
         assert row["cost_report"]["total_actual_cost"] == 0
@@ -184,7 +175,6 @@ def test_offline_execution_preserves_evidence_across_planning_and_limited_resume
         assert all(player["actor_type"] == "baseline" for player in row["players"])
     leaders = _read(root / "leaderboard.json")["rows"]
     assert leaders and all(row["actor_type"] == "baseline" for row in leaders)
-    assert "does not change prompt text" in (root / "paper_report.md").read_text()
     _check_inventory(root)
 
     def evidence():

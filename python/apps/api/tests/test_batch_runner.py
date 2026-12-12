@@ -7,7 +7,7 @@ import pytest
 from runner_scripts import tool
 
 from monopoly_arena import OpenRouterResult
-from monopoly_arena.batch_artifacts import budget_preflight_estimate, should_stop_for_budget
+from monopoly_arena.batch_artifacts import batch_costs, should_stop_for_budget
 from monopoly_arena.batch_run import run_batch
 from monopoly_arena.paths import default_players_config_path
 from monopoly_telemetry.writer_jsonl import read_jsonl_strict
@@ -175,7 +175,7 @@ def test_batch_budget_preflight_uses_historical_actual_costs() -> None:
         {"cost_report": {"total_actual_cost": 0.5}},
     ]
 
-    preflight = budget_preflight_estimate(config, entries)
+    preflight = batch_costs(entries).preflight(config)
 
     assert preflight["source"] == "historical_max_actual_run_cost"
     assert preflight["cost_coverage"] == "complete"
@@ -184,6 +184,8 @@ def test_batch_budget_preflight_uses_historical_actual_costs() -> None:
     assert preflight["remaining_budget"] == 0.5
     assert preflight["would_exceed_remaining_budget"] is True
     assert should_stop_for_budget(config, entries) == "remaining_budget_0.5_less_than_historical_max_run_cost_0.6"
+    baseline["usage"]["attempt_count"] = 1
+    assert should_stop_for_budget(config, entries) == "incomplete_cost_coverage_cannot_verify_remaining_budget"
     del baseline["usage"]["attempt_count"]
     assert should_stop_for_budget(config, entries) == "incomplete_cost_coverage_cannot_verify_remaining_budget"
     for invalid in (False, -1, float("nan"), float("inf"), 10**400):

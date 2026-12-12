@@ -293,7 +293,9 @@ def write_batch_static_artifacts(
     _write_json(paths["seat_manifest"], _seat_manifest(config, specs))
     _write_json(paths["model_pricing_snapshot"], pricing_snapshot)
     if not paths["budget_report"].exists():
-        _write_json(paths["budget_report"], _budget_report(config, [], credits_before=credits_before))
+        _write_json(paths["budget_report"], _budget_report(
+            config, batch_costs([]), token_budget_preflight_estimate(config, []), credits_before=credits_before,
+        ))
 
 
 def write_batch_dynamic_artifacts(
@@ -327,7 +329,9 @@ def write_batch_dynamic_artifacts(
     for name, report in (("trace_summary", traces), ("failure_summary", failures)):
         summary = {key: value for key, value in report.items() if key != "models"}
         _write_json(paths[name], {**summary, f"{name}_version": f"batch_{name}_v2"})
-    usage = _batch_usage_summary(run_entries)
+    costs = batch_costs(run_entries)
+    tokens = token_budget_preflight_estimate(config, run_entries)
+    usage = _batch_usage_summary(run_entries, costs, tokens)
     _write_json(paths["cost_report"], usage["cost_report"])
     _write_json(paths["token_report"], usage["token_report"])
     _write_json(paths["usage_summary"], usage)
@@ -346,7 +350,8 @@ def write_batch_dynamic_artifacts(
         paths["budget_report"],
         _budget_report(
             config,
-            run_entries,
+            costs,
+            tokens,
             credits_before=credits_before,
             credits_after=credits_after,
             stop_reason=budget_stop_reason,
@@ -410,26 +415,54 @@ def build_run_entry(
     }
 
 
-def batch_actual_cost(run_entries: list[dict[str, Any]]) -> float:
-    """Sum known charges; this is a lower bound when cost coverage is incomplete."""
+@dataclass(frozen=True)
+class BatchCosts:
+    """Known spend is a lower bound when any started run lacks complete billing."""
+    known: float
+    complete: bool
+    history: list[float]
+
+    @property
+    def actual(self) -> float | None:
+        return self.known if self.complete else None
+
+    @property
+    def coverage(self) -> str:
+        return "complete" if self.complete else "partial_or_missing"
+
+    def preflight(self, config: dict[str, Any]) -> dict[str, Any]:
+        budget = config.get("cost_budget")
+        remaining = round(float(budget) - self.known, 10) if isinstance(budget, (int, float)) else None
+        estimate = max(self.history, default=None)
+        return {
+            "source": "historical_max_actual_run_cost" if estimate is not None else "unavailable_no_known_prior_run_cost",
+            "cost_coverage": self.coverage,
+            "remaining_budget_is_upper_bound": not self.complete,
+            "estimated_next_run_cost": estimate,
+            "historical_run_costs": self.history,
+            "remaining_budget": remaining,
+            "would_exceed_remaining_budget": estimate is not None and remaining is not None and estimate > remaining,
+            "local_tokenizer_estimates_used": False,
+        }
+
+
+def batch_costs(run_entries: list[dict[str, Any]]) -> BatchCosts:
     total = 0.0
+    complete = True
+    history = []
     for entry in run_entries:
-        value = _run_actual_cost(entry)
-        if value is None:
-            value = nonnegative_amount(_dict(entry.get("cost_report")).get("known_cost_subtotal"))
-        if value is not None:
-            total += value
-    return round(total, 10)
-
-
-def batch_cost_coverage(run_entries: list[dict[str, Any]]) -> str:
-    for entry in run_entries:
-        if str(entry.get("status", "")).startswith("not_started"):
-            continue
         report = _dict(entry.get("cost_report"))
-        if _run_actual_cost(entry) is None or report.get("cost_coverage", "complete") != "complete":
-            return "partial_or_missing"
-    return "complete"
+        actual = _run_actual_cost(entry)
+        if not str(entry.get("status", "")).startswith("not_started"):
+            if actual is None or report.get("cost_coverage", "complete") != "complete":
+                complete = False
+        if actual is None:
+            total += nonnegative_amount(report.get("known_cost_subtotal")) or 0.0
+        else:
+            total += actual
+            if actual > 0:
+                history.append(actual)
+    return BatchCosts(round(total, 10), complete, history)
 
 
 def token_usage(usage: dict[str, Any]) -> tuple[int, bool]:
@@ -491,14 +524,13 @@ def should_stop_for_budget(config: dict[str, Any], run_entries: list[dict[str, A
         amount = nonnegative_amount(budget)
         if amount is None:
             raise ValueError("cost_budget must be a finite nonnegative number")
-        stop = recorded_cost_stop(amount, batch_actual_cost(run_entries),
-                                  complete=batch_cost_coverage(run_entries) == "complete")
+        costs = batch_costs(run_entries)
+        stop = recorded_cost_stop(amount, costs.known, complete=costs.complete)
         if stop:
             return stop
-        preflight = budget_preflight_estimate(config, run_entries)
-        estimate = preflight.get("estimated_next_run_cost")
-        remaining = preflight.get("remaining_budget")
-        if isinstance(estimate, (int, float)) and isinstance(remaining, (int, float)) and estimate > remaining:
+        preflight = costs.preflight(config)
+        if preflight["would_exceed_remaining_budget"]:
+            estimate, remaining = preflight["estimated_next_run_cost"], preflight["remaining_budget"]
             return f"remaining_budget_{remaining}_less_than_historical_max_run_cost_{estimate}"
     if token_budget is not None:
         token_preflight = token_budget_preflight_estimate(config, run_entries)
@@ -506,39 +538,11 @@ def should_stop_for_budget(config: dict[str, Any], run_entries: list[dict[str, A
                                    complete=token_preflight["token_coverage"] == "complete")
         if stop:
             return stop
-        token_estimate = token_preflight.get("estimated_next_run_tokens")
-        token_remaining = token_preflight.get("remaining_token_budget")
-        if (
-            isinstance(token_estimate, (int, float))
-            and isinstance(token_remaining, (int, float))
-            and token_estimate > token_remaining
-        ):
+        if token_preflight["would_exceed_remaining_token_budget"]:
+            token_estimate = token_preflight["estimated_next_run_tokens"]
+            token_remaining = token_preflight["remaining_token_budget"]
             return f"remaining_token_budget_{token_remaining}_less_than_historical_max_run_tokens_{token_estimate}"
     return None
-
-
-def budget_preflight_estimate(config: dict[str, Any], run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    budget = config.get("cost_budget")
-    actual = batch_actual_cost(run_entries)
-    remaining = round(float(budget) - actual, 10) if isinstance(budget, (int, float)) else None
-    historical_costs = [
-        float(cost)
-        for cost in (_run_actual_cost(entry) for entry in run_entries)
-        if isinstance(cost, (int, float)) and float(cost) > 0
-    ]
-    estimate = max(historical_costs) if historical_costs else None
-    return {
-        "source": "historical_max_actual_run_cost" if estimate is not None else "unavailable_no_known_prior_run_cost",
-        "cost_coverage": batch_cost_coverage(run_entries),
-        "remaining_budget_is_upper_bound": batch_cost_coverage(run_entries) != "complete",
-        "estimated_next_run_cost": estimate,
-        "historical_run_costs": historical_costs,
-        "remaining_budget": remaining,
-        "would_exceed_remaining_budget": bool(
-            estimate is not None and remaining is not None and estimate > remaining
-        ),
-        "local_tokenizer_estimates_used": False,
-    }
 
 
 def token_budget_preflight_estimate(config: dict[str, Any], run_entries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -739,7 +743,7 @@ def _participant_receipt(entry: dict[str, Any], model_id: str) -> dict[str, Any]
     attempts = usage.get("attempt_count")
     if (not receipt and not billed and type(attempts) is int and attempts == 0
             and report.get("attempt_count", 0) == 0 and _run_actual_cost(entry) == 0
-            and batch_cost_coverage([entry]) == "complete" and usage.get("cost_coverage", "complete") == "complete"):
+            and report.get("cost_coverage", "complete") == "complete" and usage.get("cost_coverage", "complete") == "complete"):
         return {"cost": 0.0, "decision_count": 0, "total_tokens": 0}
     cost = nonnegative_amount(receipt.get("cost"))
     if cost != nonnegative_amount(billed.get("cost")) or any(
@@ -849,7 +853,8 @@ def _statistical_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     for entry in games:
         count, valid = _run_token_usage(entry)
         tokens.append((entry.get("seed"), count if valid else None))
-        costs.append((entry.get("seed"), _run_actual_cost(entry) if batch_cost_coverage([entry]) == "complete" else None))
+        coverage = _dict(entry.get("cost_report")).get("cost_coverage", "complete")
+        costs.append((entry.get("seed"), _run_actual_cost(entry) if coverage == "complete" else None))
     return {
         "schema_version": "v1", "statistical_summary_version": "statistical_summary_v2",
         "metrics_version": METRICS_VERSION, "outcome_unit": "completed_game", "cluster_unit": "seed",
@@ -890,7 +895,7 @@ def _batch_replay_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _batch_cost_report(run_entries: list[dict[str, Any]], costs: BatchCosts) -> dict[str, Any]:
     by_model: dict[str, dict[str, Any]] = {}
     by_run: dict[str, Any] = {}
     for entry in run_entries:
@@ -938,44 +943,21 @@ def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     for row in by_model.values():
         if row["cost"] is not None:
             row["cost"] = round(float(row["cost"]), 10)
-    actual = batch_actual_cost(run_entries)
-    coverage = batch_cost_coverage(run_entries)
     return {
         "schema_version": "v1",
         "usage_accounting_version": "batch_usage_accounting_v1",
         "source": "openrouter_actuals_only",
         "local_tokenizer_estimates_used": False,
-        "total_actual_cost": actual if coverage == "complete" else None,
-        "known_cost_subtotal": actual,
-        "cost_coverage": coverage,
+        "total_actual_cost": costs.actual,
+        "known_cost_subtotal": costs.known,
+        "cost_coverage": costs.coverage,
         "by_run": by_run,
         "by_model": by_model,
     }
 
 
 def _batch_token_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    totals = {
-        "prompt_tokens": 0,
-        "input_tokens": 0,
-        "completion_tokens": 0,
-        "output_tokens": 0,
-        "total_tokens": 0,
-        "native_prompt_tokens": 0,
-        "native_completion_tokens": 0,
-        "native_total_tokens": 0,
-        "reasoning_tokens": 0,
-        "cached_tokens": 0,
-    }
-    for entry in run_entries:
-        usage = _dict(entry.get("usage"))
-        run_totals = _dict(usage.get("totals"))
-        for key in totals:
-            if isinstance(run_totals.get(key), (int, float)):
-                totals[key] += int(run_totals[key])
-        if not isinstance(run_totals.get("input_tokens"), (int, float)) and isinstance(run_totals.get("prompt_tokens"), (int, float)):
-            totals["input_tokens"] += int(run_totals["prompt_tokens"])
-        if not isinstance(run_totals.get("output_tokens"), (int, float)) and isinstance(run_totals.get("completion_tokens"), (int, float)):
-            totals["output_tokens"] += int(run_totals["completion_tokens"])
+    totals = dict.fromkeys(_TOKEN_FIELDS, 0)
     by_model: dict[str, dict[str, Any]] = {}
     by_run: dict[str, dict[str, Any]] = {}
     for entry in run_entries:
@@ -983,6 +965,7 @@ def _batch_token_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
         usage = _dict(entry.get("usage"))
         run_totals = _dict(usage.get("totals"))
         by_run[run_id] = _usage_token_row(run_totals)
+        _add_token_row(totals, by_run[run_id])
         for model_id, row in _dict(usage.get("by_model")).items():
             current = by_model.setdefault(str(model_id), _empty_token_row())
             _add_token_row(current, _usage_token_row(_dict(row)))
@@ -997,9 +980,10 @@ def _batch_token_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _batch_usage_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    cost = _batch_cost_report(run_entries)
-    tokens = token_budget_preflight_estimate({}, run_entries)
+def _batch_usage_summary(
+    run_entries: list[dict[str, Any]], costs: BatchCosts, tokens: dict[str, Any],
+) -> dict[str, Any]:
+    cost = _batch_cost_report(run_entries, costs)
     return {
         "schema_version": "v1",
         "usage_accounting_version": "batch_usage_summary_v1",
@@ -1021,21 +1005,15 @@ def _batch_usage_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _empty_token_row() -> dict[str, Any]:
-    return {
-        "prompt_tokens": 0,
-        "input_tokens": 0,
-        "completion_tokens": 0,
-        "output_tokens": 0,
-        "total_tokens": 0,
-        "native_prompt_tokens": 0,
-        "native_completion_tokens": 0,
-        "native_total_tokens": 0,
-        "reasoning_tokens": 0,
-        "cached_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-    }
+_TOKEN_FIELDS = (
+    "prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens",
+    "native_prompt_tokens", "native_completion_tokens", "native_total_tokens", "reasoning_tokens", "cached_tokens",
+)
+
+
+def _empty_token_row() -> dict[str, int]:
+    # The v1 report exposes cache details only at the model and run levels.
+    return dict.fromkeys((*_TOKEN_FIELDS, "cache_read_tokens", "cache_write_tokens"), 0)
 
 
 def _usage_token_row(source: dict[str, Any]) -> dict[str, Any]:
@@ -1052,24 +1030,21 @@ def _usage_token_row(source: dict[str, Any]) -> dict[str, Any]:
 
 
 def _add_token_row(target: dict[str, Any], row: dict[str, Any]) -> None:
-    for key, value in row.items():
-        if isinstance(value, (int, float)):
-            target[key] = int(target.get(key) or 0) + int(value)
+    for key in target:
+        target[key] += row[key]
 
 
 def _budget_report(
     config: dict[str, Any],
-    run_entries: list[dict[str, Any]],
+    costs: BatchCosts,
+    token_preflight: dict[str, Any],
     *,
     credits_before: dict[str, Any],
     credits_after: dict[str, Any] | None = None,
     stop_reason: str | None = None,
 ) -> dict[str, Any]:
-    total_actual = batch_actual_cost(run_entries)
     budget_value = config.get("cost_budget")
     budget = float(budget_value) if isinstance(budget_value, (int, float)) else DEFAULT_BATCH_BUDGET
-    preflight = budget_preflight_estimate(config, run_entries)
-    token_preflight = token_budget_preflight_estimate(config, run_entries)
     return {
         "schema_version": "v1",
         "budget_report_version": "budget_report_v1",
@@ -1077,18 +1052,18 @@ def _budget_report(
         "token_budget": token_limit(config),
         "cost_budget_unit": config.get("cost_budget_unit"),
         "budget_policy": config.get("budget_policy"),
-        "total_actual_cost": total_actual if batch_cost_coverage(run_entries) == "complete" else None,
-        "known_cost_subtotal": total_actual,
-        "cost_coverage": batch_cost_coverage(run_entries),
-        "remaining_budget_is_upper_bound": batch_cost_coverage(run_entries) != "complete",
+        "total_actual_cost": costs.actual,
+        "known_cost_subtotal": costs.known,
+        "cost_coverage": costs.coverage,
+        "remaining_budget_is_upper_bound": not costs.complete,
         "total_estimated_cost": None,
         "total_unknown_cost": None,
         "total_actual_tokens": token_preflight["actual_tokens"],
         "known_token_subtotal": token_preflight["known_token_subtotal"],
         "token_coverage": token_preflight["token_coverage"],
-        "remaining_budget": round(budget - total_actual, 10),
+        "remaining_budget": round(budget - costs.known, 10),
         "remaining_token_budget": token_preflight["remaining_token_budget"],
-        "preflight": preflight,
+        "preflight": costs.preflight(config),
         "token_preflight": token_preflight,
         "stop_policy": "stop_when_cost_coverage_incomplete_or_actuals_meet_budget_or_preflight_exceeds_remaining_budget",
         "stop_reason": stop_reason,
