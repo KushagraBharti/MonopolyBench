@@ -295,7 +295,7 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
     <header><h3 id={`cell-${cell.cell_index}`} tabIndex={-1}>Game {number}{board ? <small> · Board {board}</small> : null}</h3><StatusPill label={statusLabel} tone={statusTone} /></header>
     {watchHref ? <a className="cb-job-board" href={watchHref} tabIndex={-1} aria-hidden="true">
       {game?.snapshot ? <BoardThumbnail snapshot={game.snapshot} active={game.status === 'running' || game.status === 'paused'} playerModels={playerModels(game.config)} />
-        : <div className="cloud-placeholder">{waitingText(game?.status ?? cell.job_status)}</div>}
+        : <div className="cloud-placeholder">{waitingText(game?.status ?? cell.job_status, game?.snapshot_kind)}</div>}
     </a> : <div className="cloud-placeholder" aria-hidden="true">Not started</div>}
     {cell.models_by_seat ? <SeatTokens models={cell.models_by_seat} labelled /> : null}
     {game ? <p className="cb-meta">{[

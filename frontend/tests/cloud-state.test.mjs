@@ -33,6 +33,14 @@ test('a new run clears stale highlights and inspector evidence, and Stop rejects
   assert.equal(next.llmIoSelectedDecisionId, null)
   assert.equal(next.previousSnapshot, null)
   assert.deepEqual(next.events, [])
+  // A fresh JSON copy after polling or a metadata-only commit is still
+  // the same board. A move during the same turn is a different position.
+  const move = { ...snapshot, players: [{ cash: 100 }] }
+  game.setSnapshot(move)
+  game.setSnapshot(structuredClone(move))
+  assert.equal(useGameStore.getState().previousSnapshot, snapshot)
+  game.setSnapshot({ ...move, players: [{ cash: 90 }] })
+  assert.equal(useGameStore.getState().previousSnapshot, move)
   game.pushEvent(event(1, 'run-b'))
   game.pushEvent(event(1, 'run-b'))
   game.pushEvent(event(2, 'run-a'))
@@ -52,7 +60,7 @@ test('first visit bounds oversized history, then reconnect and recovery retain t
   const recovered = mergeCloudView(next, message({ commit_seq: 7, recovery_generation: 1, reset: true, snapshot: null, events: [event(602)] }))
   assert.equal(recovered.snapshot, initial.snapshot)
   assert.deepEqual(recovered.events.slice(-4).map(e => e.seq), [599, 600, 601, 602])
-  assert.deepEqual(Object.fromEntries(new URLSearchParams(liveQuery(recovered))), { after: '7', generation: '1' })
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(liveQuery(recovered))), { after: '7', generation: '1', snapshots: 'changes' })
   // An incomplete delivery must leave the reconnect URL on the last verified commit.
   const resumed = { commit_seq: 8, recovery_generation: 1, last_event_seq: 604, events: [event(603), event(604)] }
   for (const damage of [{ events: [] }, { events: [event(604)] }, { last_event_seq: 605 }, { commit_seq: 9 }]) {
@@ -60,8 +68,9 @@ test('first visit bounds oversized history, then reconnect and recovery retain t
   }
   const complete = mergeCloudView(recovered, message(resumed))
   assert.deepEqual(complete.events.slice(-3).map(e => e.seq), [602, 603, 604])
-  const receipt = mergeCloudView(complete, message({ ...resumed, commit_seq: 9, events: [] }))
-  assert.equal(liveQuery(receipt), 'after=9&generation=1')
+  const receipt = mergeCloudView(complete, message({ ...resumed, commit_seq: 9, events: [], snapshot: null }))
+  assert.equal(new URLSearchParams(liveQuery(receipt)).get('after'), '9')
+  assert.equal(receipt.snapshot, complete.snapshot)
   assert.deepEqual(receipt.events, complete.events)
   assert.equal(mergeCloudView(undefined, message({ last_event_seq: 1, events: [] })), undefined)
 })
@@ -78,7 +87,7 @@ test('stale commits, older generations and foreign data never update either job 
   for (const change of [
     { commit_seq: 5 }, { commit_seq: 4, recovery_generation: 3 },
     { commit_seq: 999, recovery_generation: 1, reset: true },
-    { snapshot: { run_id: 'run-b' } }, { events: [event(2, 'run-b')] },
+    { snapshot: { run_id: 'run-b' } }, { snapshot: undefined }, { events: [event(2, 'run-b')] },
     { run_id: 'run-b', snapshot: null, events: [] },
   ]) {
     assert.equal(receive({ ...first, commit_seq: 6, ...change }), false, JSON.stringify(change))

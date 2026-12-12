@@ -279,10 +279,13 @@ def test_live_tail_opens_at_one_committed_boundary_then_streams_normally(setup_c
     with client.websocket_connect(url) as socket:
         assert socket.receive_json()["type"] == "HELLO"
         assert socket.receive_json()["events"] == events
-    with client.websocket_connect(url + "?tail=1&after=1&generation=0") as socket:
-        assert socket.receive_json()["type"] == "HELLO"
-        for commit in (2, 3, 4):
-            assert socket.receive_json()["commit_seq"] == commit
+    for options, repeated in (("", snapshot), ("&snapshots=changes", None)):
+        with client.websocket_connect(url + "?tail=1&after=1&generation=0" + options) as socket:
+            assert socket.receive_json()["type"] == "HELLO"
+            resumed = [socket.receive_json() for _ in range(3)]
+            assert [m["commit_seq"] for m in resumed] == [2, 3, 4]
+            assert [m["events"] for m in resumed] == [[{"seq": 502}], [], [{"seq": 503}]]
+            assert [m["snapshot"] for m in resumed] == [snapshot, repeated, repeated]
 
     # Polling must not promote a different board while the stream retries.
     checkpoint = store.root / journal.last()["snapshot_path"]

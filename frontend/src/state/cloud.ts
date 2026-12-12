@@ -9,7 +9,8 @@ export const MAX_PANEL_EVENTS = 500
 
 /** First visit needs only the visible history. Reconnects resume every missing commit. */
 export function liveQuery(view?: CloudView) {
-  return view ? `after=${view.commit}&generation=${view.generation}` : `tail=${MAX_PANEL_EVENTS}`
+  const cursor = view ? `after=${view.commit}&generation=${view.generation}` : `tail=${MAX_PANEL_EVENTS}`
+  return `${cursor}&snapshots=changes`
 }
 
 /** A rejected envelope must not update any other panel's presentation state. */
@@ -17,7 +18,7 @@ export function mergeCloudView(previous: CloudView | undefined, message: CloudCo
   if (typeof message.run_id !== 'string' || !message.run_id) return previous
   if (!Number.isSafeInteger(message.commit_seq) || message.commit_seq < 1 ||
       !Number.isSafeInteger(message.recovery_generation) || message.recovery_generation < 0) return previous
-  if (message.snapshot && message.snapshot.run_id !== message.run_id) return previous
+  if (message.snapshot !== null && message.snapshot?.run_id !== message.run_id) return previous
   if (!Array.isArray(message.events) || message.events.some(event =>
     event?.run_id !== message.run_id || !Number.isSafeInteger(event.seq) || event.seq < 0)) return previous
   if (previous) {

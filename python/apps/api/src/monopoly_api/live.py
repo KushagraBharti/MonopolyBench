@@ -207,11 +207,19 @@ async def live(websocket: WebSocket, job_id: str, store: JobStore, auth: Auth, h
     tailer, queue, cutoff = hub.subscribe(job)
     if cursor > cutoff:
         cursor, generation = 0, -1
+    changes_only = websocket.query_params.get("snapshots") == "changes"
+    previous_board: dict[str, Any] | None = None
 
     async def send(batch: dict[str, Any]) -> None:
-        nonlocal cursor, generation
+        nonlocal cursor, generation, previous_board
         reset = generation != batch["recovery_generation"]
-        await asyncio.wait_for(websocket.send_json({**batch, "type": "SNAPSHOT" if reset else "EVENT", "reset": reset}), 5)
+        # The first board on each connection and every recovery reset stand
+        # alone. Never change the batch shared with other viewers.
+        message = {**batch, "type": "SNAPSHOT" if reset else "EVENT", "reset": reset}
+        if changes_only and not reset and batch["snapshot"] == previous_board:
+            message["snapshot"] = None
+        await asyncio.wait_for(websocket.send_json(message), 5)
+        previous_board = batch["snapshot"]
         cursor, generation = batch["commit_seq"], batch["recovery_generation"]
 
     async def stream() -> None:

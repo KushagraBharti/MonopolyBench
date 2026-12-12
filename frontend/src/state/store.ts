@@ -92,6 +92,9 @@ export const useGameStore = create<StoreState>((set) => ({
     if (previous && (snapshot.run_id !== previous.run_id || (previous.turn_index > 0 && snapshot.turn_index === 0))) {
       return { ...clearedView, snapshot, logResetId: state.logResetId + 1 }
     }
+    // The poll and the first frame on a reconnected socket can carry the
+    // same checkpoint. Preserve the last distinct board in the inspector.
+    if (previous?.turn_index === snapshot.turn_index && JSON.stringify(previous) === JSON.stringify(snapshot)) return state
     return { previousSnapshot: previous, snapshot }
   }),
   pushEvent: event => set(state => {

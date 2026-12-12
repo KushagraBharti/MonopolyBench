@@ -106,8 +106,13 @@ export function cellJobId(cell: Tile) {
   return cell.game?.job_id ?? cell.job_id
 }
 
-/** Placeholder text for a game with no saved board yet. */
-export function waitingText(status: string | null | undefined) {
+export function boardUnavailable(job?: CloudJob | null) {
+  return job?.snapshot_kind === 'committed' && !job.snapshot
+}
+
+/** A missing committed checkpoint is different from a game that never started. */
+export function waitingText(status: string | null | undefined, kind?: CloudJob['snapshot_kind']) {
+  if (kind === 'committed') return 'Saved board unavailable.'
   if (status === 'queued') return 'Waiting for a slot. Board appears after the first saved move.'
   if (status === 'cancelled' || status === 'failed') return 'Stopped before the first saved move.'
   return 'Board appears after the first saved move.'

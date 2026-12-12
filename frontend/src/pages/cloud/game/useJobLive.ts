@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { CLOUD_API, type CloudJob, type CloudLive } from '@/net/jobs'
 import { liveQuery, useCloudStore, type CloudView } from '@/state/cloud'
 import { useGameStore } from '@/state/store'
+import { boardUnavailable } from '../cloudUi'
 export { MAX_PANEL_EVENTS } from '@/state/cloud'
 
 export type LiveConnection = 'connecting' | 'live' | 'reconnecting' | 'closed'
@@ -51,6 +52,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
     let socket: WebSocket | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
     let pendingPaint: number | null = null
+    let shownEvents: CloudView['events'] | undefined
     let failures = 0
     polledCommit.current = null
 
@@ -58,11 +60,12 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
 
     const project = (view: CloudView) => {
       if (view.snapshot && (polledCommit.current === null || view.commit >= polledCommit.current)) {
-        // Catching up to the poll must not replace the inspector's previous board with a copy.
-        if (polledCommit.current !== view.commit) useGameStore.getState().setSnapshot(view.snapshot)
+        useGameStore.getState().setSnapshot(view.snapshot)
         polledCommit.current = null
         setPolledAhead(false)
       }
+      if (shownEvents === view.events) return
+      shownEvents = view.events
       // Event seq starts at 0; a later first event means older history was trimmed.
       setHistoryLimited(view.events.length > 0 && view.events[0].seq > 0)
       useGameStore.setState({ events: view.events.slice().reverse() })
@@ -159,6 +162,5 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
     }
   }, [job, id, connection])
 
-  const missingBoard = job?.snapshot_kind === 'committed' && !job.snapshot
-  return { connection, error, historyLimited, eventsSynchronized: !missingBoard && !polledAhead && connection === 'live' }
+  return { connection, error, historyLimited, eventsSynchronized: !boardUnavailable(job) && !polledAhead && connection === 'live' }
 }

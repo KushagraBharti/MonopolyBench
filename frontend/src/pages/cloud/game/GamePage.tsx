@@ -5,7 +5,7 @@ import { Inspector } from '@/components/panels/Inspector'
 import { useGameStore } from '@/state/store'
 import { StatusPill } from '../CloudShell'
 import { useJobAction } from '../useJobAction'
-import { ACTION_LABELS, downloadWait, exportFailed, jobHome, jobStatus, jobTitle, playerModels, usePoll, waitingText } from '../cloudUi'
+import { ACTION_LABELS, boardUnavailable, downloadWait, exportFailed, jobHome, jobStatus, jobTitle, playerModels, usePoll, waitingText } from '../cloudUi'
 import { ActivityTimeline } from './ActivityTimeline'
 import { BoardCenter } from './BoardCenter'
 import { PlayerLineup } from './PlayerLineup'
@@ -88,10 +88,11 @@ export function GamePage() {
   const home = job ? jobHome(job) : { href: '/games', label: 'Games' }
   const gameOver = snapshot?.phase === 'GAME_OVER'
   // Queued games show a preview board with no turn in progress.
-  const turnHolder = job && snapshot && isActiveStatus(job.status) && job.status !== 'queued' && !gameOver ? snapshot.active_player_id : null
+  const unavailable = boardUnavailable(job)
+  const turnHolder = job && snapshot && !unavailable && isActiveStatus(job.status) && job.status !== 'queued' && !gameOver ? snapshot.active_player_id : null
   const winnerId = job && (job.status === 'completed' || job.status === 'finalizing') ? job.outcome?.winner_player_id ?? null : null
   const terminal = job ? TERMINAL.has(job.status) : false
-  const catchingUp = connection === 'live' && !eventsSynchronized
+  const catchingUp = connection === 'live' && !eventsSynchronized && !unavailable
   // A first committed move can arrive well before the next five-second poll.
   const queuedWithMoves = job?.status === 'queued' && events.length > 0
   useEffect(() => {
@@ -101,7 +102,7 @@ export function GamePage() {
   const notices: { text: string; tone: 'warn' | 'idle' | 'bad' }[] = []
   if (error) notices.push({ text: error, tone: 'bad' })
   if (liveError) notices.push({ text: liveError, tone: 'bad' })
-  if (job?.snapshot_kind === 'committed' && !job.snapshot) notices.push({
+  if (unavailable) notices.push({
     text: 'The latest saved board is unavailable. Retrying…', tone: 'warn',
   })
   if (actionError) notices.push({ text: actionError, tone: 'bad' })
@@ -155,7 +156,7 @@ export function GamePage() {
           playerLabels={labels}
           highlightState={{ deedHighlight, eventHighlight: null, decisionHighlight: null }}
           centerContent={<BoardCenter job={job} snapshot={snapshot} seats={seats} events={events} eventsSynchronized={eventsSynchronized} />}
-        /> : <div className="mbg-placeholder">{job ? waitingText(job.status) : error ? 'Couldn’t load this game.' : 'Loading…'}</div>}
+        /> : <div className="mbg-placeholder">{job ? waitingText(job.status, job.snapshot_kind) : error ? 'Couldn’t load this game.' : 'Loading…'}</div>}
       </section>
 
       <section className="mbg-feeds" aria-labelledby="mba-title">

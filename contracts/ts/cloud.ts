@@ -36,6 +36,7 @@ interface LiveIdentity {
 export interface CloudCommit extends LiveIdentity {
   type: 'SNAPSHOT' | 'EVENT'
   commit_seq: number; recovery_generation: number; last_event_seq?: number | null
+  /** With snapshots=changes a null snapshot keeps the last board on this connection. */
   snapshot: StateSnapshot | null; events: Event[]; reset: boolean
 }
 export type CloudLive = (LiveIdentity & { type: 'HELLO' }) | CloudCommit
