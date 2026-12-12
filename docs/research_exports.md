@@ -28,7 +28,7 @@ Version 3 of the game and negotiation exports separates five fields in `source_s
 
 The 28 original event hashes and counts agree with their reports. The [failed report](../saved_games/frontier-191-mock-83265-81ed4937-openai-gpt-5-5/run/replay_report.json) first diverges at zero-based index 669 on the validity and error fields of a model response. Its format supplies no separate state verdict. Retain this failure in the audit and exclude it from claims needing verified replay. A hash match binds the saved original stream to a report. It cannot authenticate the replay implementation or the provenance of every request.
 
-## Expanded game metrics v3
+## Expanded game metrics v4
 
 The [per-game analysis](../python/packages/telemetry/src/monopoly_telemetry/expanded_metrics.py) reads a complete journal, a summary and the board contract. It refuses to replace a report. For later use choose a fresh directory with `python/.venv/bin/python -B scripts/analyze_saved_game.py "$GAME" --output-dir "$FRESH_DIRECTORY"`.
 
@@ -36,10 +36,13 @@ The [per-game analysis](../python/packages/telemetry/src/monopoly_telemetry/expa
 |---|---|
 | Did a player buy a deed directly? | Match the purchase to the same player's debit and amount. Distinguish direct, auction, trade and zero-price creditor receipts in `property_acquisitions.csv`. Reconcile auction purchases to final awards. |
 | Did a counter revise the offer? | Compare both bundles from the original initiator's side. Changing speaker or reordering the same deeds is insufficient. Preserve the author of the final submitted offer. |
+| Who dealt with whom? | Use the two rows in `trade_player_episodes.csv` for role-specific exposure. In v4 `other_player_id` is relative to the row player. Join on `trade_id` **within run and version** for terms and outcomes in `trade_episodes.csv`. The original counterparty stays fixed on the episode. |
 | Was the proposal accepted? | Count completed trades, including expirations. Show censored proposals separately. Use closed observed auctions for win and participation rates. |
 | Who repaid a loan? | Follow the lien through each transfer. Record the originating and paying players. Only uninterrupted ownership counts toward same-owner cycle cost. A return to the bank closes a lien without a payoff. |
 | What did servicing cost? | Sum recorded release charges above principal for the paying holder and interest charged separately on received trade bundles. A fee reported only at bundle level stays at player level. |
 | Did cash recover? | Begin at the engine opening balance. Count each player's cash events through the first recovery of each pre-shock balance. Report censored shocks separately. Require the final ledger to agree with the run summary. |
+
+The v3 player projection assigned two meanings to `counterparty_player_id`. For an A proposal countered by B, the row for B could name A as both original parties. The [two-role fixture](../python/packages/telemetry/tests/test_expanded_metrics.py) now stores just the keys and roles in that table, 96 bytes versus 1,122 in v3. The trade and player summary tables match v3 byte for byte on this fixture. When migrating older player rows, use the original episode for party IDs.
 
 The archived twenty-game cohort has 944 `PROPERTY_PURCHASED` events. The event name alone cannot distinguish 475 direct purchases, 72 auction wins and 397 creditor receipts. The first stored balance happened to equal the opening balance in all 28 archived games. The fixture below covers a later first snapshot. These generic projection issues need separate evidence before attributing an error to a paper's independent calculation.
 
