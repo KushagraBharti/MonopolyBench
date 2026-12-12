@@ -38,6 +38,7 @@ class MicroRunConfig:
     reasoning: dict[str, Any] | None = None
     prompt_condition: str = "live_game"
     run_id: str | None = None
+    provider: dict[str, Any] | None = None
 
 
 async def run_scenario(
@@ -73,6 +74,7 @@ async def run_fixture(
         openrouter_model_id=config.openrouter_model_id,
         system_prompt=_system_prompt_for_condition(config.prompt_condition),
         reasoning=config.reasoning,
+        provider=config.provider,
     )
     run_id = config.run_id or generate_micro_run_id(
         scenario_id=scenario["scenario_id"],
@@ -152,6 +154,7 @@ async def run_fixture(
             "openrouter_model_id": player_config.openrouter_model_id,
             "model_display_name": player_config.model_display_name,
             "reasoning": player_config.reasoning,
+            "provider": player_config.provider,
         },
         "prompt_condition": config.prompt_condition,
         "outcome": {
@@ -183,6 +186,7 @@ async def run_fixture(
             "openrouter_model_id": player_config.openrouter_model_id,
             "model_display_name": player_config.model_display_name,
             "reasoning": player_config.reasoning,
+            "provider": player_config.provider,
         },
         "result": {
             "retry_used": bool(outcome.retry_used),

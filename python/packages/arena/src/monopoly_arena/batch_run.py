@@ -12,15 +12,14 @@ from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import read_jsonl_strict, write_jsonl
 
 from .batch_artifacts import (
-    DEFAULT_SEAT_MODE,
     BatchRunSpec,
     batch_artifact_manifest,
     batch_paths,
-    batch_type_for,
     build_batch_run_specs,
     build_run_entry,
     nonnegative_amount,
     normalized_batch_config,
+    positive_integer,
     recorded_cost_stop,
     recorded_token_stop,
     should_stop_for_budget,
@@ -32,7 +31,7 @@ from .batch_artifacts import (
 from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient, read_openrouter_metadata
 from .paths import artifact_id, default_players_config_path, resolve_repo_path, resolve_repo_root
-from .player_config import build_player_configs
+from .player_config import build_player_configs, default_provider_for_model, normalize_provider, normalize_reasoning
 from .replay_verification import completed_run_exists
 
 
@@ -43,9 +42,9 @@ async def run_batch(
     openrouter_factory: Callable[[], Any] | None = None,
 ) -> Path:
     batch_id = artifact_id(config.get("batch_id", config.get("output_dir", "batch")))
-    batch_type = batch_type_for(config)
-    token_limit(config)
     runs_root = resolve_repo_path(str(runs_dir)) if runs_dir else resolve_repo_root() / "runs"
+    normalized_config = normalized_batch_config(config, batch_id=batch_id, runs_root=runs_root)
+    batch_type = normalized_config["batch_type"]
     if batch_type in {"micro_suite", "mixed"}:
         # Screen the entire selection before even the full-game component can spend.
         catalog = importlib.import_module("monopoly_microbench.catalog")
@@ -81,48 +80,27 @@ async def run_batch(
             config, batch_id=batch_id, suite_id=suite_id, sources=sources,
             runs_root=runs_root, model_configs=model_configs, openrouter_factory=openrouter_factory,
         )
-    seeds = [int(seed) for seed in config.get("seeds", []) if isinstance(seed, (int, float))]
-    matches = int(config.get("matches", len(seeds) if seeds else 0))
     players_path = config.get("players")
-    max_turns = int(config.get("max_turns", 200))
-    max_trade_exchanges = int(config.get("max_trade_exchanges", 20))
-    max_auction_actions = int(config.get("max_auction_actions", 200))
+    max_turns = normalized_config["max_turns"]
+    max_trade_exchanges = positive_integer(config, "max_trade_exchanges", 20)
+    max_auction_actions = positive_integer(config, "max_auction_actions", 200)
     players_file = (
         resolve_repo_path(str(players_path))
         if players_path
         else default_players_config_path()
     )
 
-    if matches <= 0:
-        raise ValueError("Batch matches must be >= 1.")
-    if not seeds:
-        raise ValueError("Batch config must include a non-empty seeds list.")
-
+    normalized_config["players"] = str(players_file)
     players = build_player_configs(requested_players=None, config_path=players_file)
     factory = openrouter_factory or OpenRouterClient
-    seat_mode = str(config.get("seat_permutation") or DEFAULT_SEAT_MODE)
-    batch_seed = int(config["batch_seed"]) if config.get("batch_seed") is not None else seeds[0]
-    normalized_config = normalized_batch_config(
-        {
-            **config,
-            "matches": matches,
-            "seeds": seeds,
-            "players": str(players_file),
-            "seat_permutation": seat_mode,
-            "batch_seed": batch_seed,
-            "max_turns": max_turns,
-        },
-        batch_id=batch_id,
-        runs_root=runs_root,
-    )
     paths = batch_paths(runs_root, batch_id)
     specs = build_batch_run_specs(
         batch_id=batch_id,
-        seeds=seeds,
-        matches=matches,
+        seeds=normalized_config["seeds"],
+        matches=normalized_config["matches"],
         players=players,
-        seat_mode=seat_mode,
-        batch_seed=batch_seed,
+        seat_mode=normalized_config["seat_permutation"],
+        batch_seed=normalized_config["batch_seed"],
         max_turns=max_turns,
         max_trade_exchanges=max_trade_exchanges,
         max_auction_actions=max_auction_actions,
@@ -319,7 +297,6 @@ async def _run_micro_suite_batch(
     continue_on_failure = bool(config.get("continue_on_failure", False))
     for model_config in model_configs:
         model_id = str(model_config["openrouter_model_id"])
-        reasoning = model_config.get("reasoning") if isinstance(model_config.get("reasoning"), dict) else None
         for scenario_id in selected_scenarios:
             if budget_stop_reason:
                 break
@@ -331,7 +308,8 @@ async def _run_micro_suite_batch(
                         scenario_id=scenario_id,
                         openrouter_model_id=model_id,
                         prompt_condition=prompt_condition,
-                        reasoning=reasoning,
+                        reasoning=model_config["reasoning"],
+                        provider=model_config["provider"],
                         run_id=run_id,
                     ),
                     json.loads(sources[scenario_id]),
@@ -358,7 +336,8 @@ async def _run_micro_suite_batch(
                 "suite_id": suite_id,
                 "scenario_id": scenario_id,
                 "model_id": model_id,
-                "reasoning": reasoning,
+                "reasoning": model_config["reasoning"],
+                "provider": model_config["provider"],
                 "prompt_condition": prompt_condition,
                 "result": result,
             }
@@ -424,15 +403,20 @@ def _existing_runs(
 
 
 def _micro_models(config: dict[str, Any]) -> list[dict[str, Any]]:
-    values = config.get("model_ids", config.get("models"))
-    if values is None:
+    # Published configs have both the short ID list and the detailed models.
+    # Reusing one must preserve the routing and reasoning used on the wire.
+    values = config.get("models", config.get("model_ids"))
+    default_reasoning = normalize_reasoning(config.get("reasoning"))
+    default_provider = normalize_provider(config.get("provider"))
+    if "models" not in config and "model_ids" not in config:
         players_path = config.get("players")
         players_file = resolve_repo_path(str(players_path)) if players_path else default_players_config_path()
         return [
             {
                 "openrouter_model_id": player.openrouter_model_id,
                 "model_display_name": player.model_display_name,
-                "reasoning": player.reasoning,
+                "reasoning": default_reasoning if "reasoning" in config else player.reasoning,
+                "provider": default_provider or player.provider,
             }
             for player in build_player_configs(requested_players=None, config_path=players_file)
         ]
@@ -441,16 +425,22 @@ def _micro_models(config: dict[str, Any]) -> list[dict[str, Any]]:
     models = []
     for value in values:
         entry = _dict(value)
-        model_id = value if isinstance(value, str) else (
-            entry.get("openrouter_model_id") or entry.get("model_id") or entry.get("id")
-        )
+        aliases = [entry[key] for key in ("openrouter_model_id", "model_id", "id") if key in entry]
+        model_id = aliases[0] if aliases else value
         if not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("Invalid micro-suite model id.")
-        reasoning = entry.get("reasoning") if isinstance(entry.get("reasoning"), dict) else config.get("reasoning")
-        model = {"openrouter_model_id": model_id, "reasoning": _dict(reasoning) or None}
+        if any(alias != model_id for alias in aliases):
+            raise ValueError("Conflicting micro-suite model ids.")
+        model = {
+            "openrouter_model_id": model_id,
+            "reasoning": normalize_reasoning(entry.get("reasoning", default_reasoning)),
+            "provider": normalize_provider(entry.get("provider", default_provider)) or default_provider_for_model(model_id),
+        }
         if entry:
             model["model_display_name"] = entry.get("model_display_name") or entry.get("display_name")
         models.append(model)
+    if "models" in config and "model_ids" in config and config["model_ids"] != [m["openrouter_model_id"] for m in models]:
+        raise ValueError("Micro-suite model_ids do not match the configured models.")
     return models
 
 

@@ -53,6 +53,7 @@ def build_batch_run_specs(
 ) -> list[BatchRunSpec]:
     if not seeds:
         raise ValueError("Batch config must include a non-empty seeds list.")
+    seat_mode = _seat_mode(seat_mode)
     specs: list[BatchRunSpec] = []
     for index in range(matches):
         seed = seeds[index % len(seeds)]
@@ -190,34 +191,63 @@ def token_limit(config: dict[str, Any]) -> int | None:
     return value
 
 
+def _seat_mode(mode: Any) -> str:
+    normalized = mode.lower().strip() if isinstance(mode, str) else ""
+    if normalized == "none":
+        return "configured_order"
+    if normalized not in {"configured_order", "latin_square", "full", "seeded_random"}:
+        raise ValueError(f"Unsupported seat_permutation mode: {mode}")
+    return normalized
+
+
+def positive_integer(config: dict[str, Any], key: str, default: int) -> int:
+    value = config.get(key, default)
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    return value
+
+
 def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root: Path) -> dict[str, Any]:
+    batch_type = batch_type_for(config)
+    seeds = config.get("seeds", [])
+    if not isinstance(seeds, list) or any(type(seed) is not int for seed in seeds):
+        raise ValueError("Batch seeds must be a list of integers.")
+    if batch_type == "full_game" and not seeds:
+        raise ValueError("Batch config must include a non-empty seeds list.")
+    batch_seed = config.get("batch_seed")
+    if batch_seed is None:
+        batch_seed = seeds[0] if seeds and batch_type != "micro_suite" else 0
+    if type(batch_seed) is not int:
+        raise ValueError("batch_seed must be an integer")
     cost_budget = nonnegative_amount(config.get("cost_budget", DEFAULT_BATCH_BUDGET))
     if cost_budget is None:
         raise ValueError("cost_budget must be a finite nonnegative number")
     policy = str(config.get("budget_policy") or "stop_immediately")
     if policy not in {"stop_immediately", "report_only"}:
         raise ValueError("Unknown batch budget_policy")
-    concurrency = config.get("concurrency", DEFAULT_BATCH_CONCURRENCY)
+    for key in ("resume", "continue_on_failure"):
+        if key in config and not isinstance(config[key], bool):
+            raise ValueError(f"{key} must be a boolean")
     return {
         "schema_version": "v1",
         "batch_protocol_version": BATCH_PROTOCOL_VERSION,
         "batch_id": artifact_id(batch_id),
-        "batch_type": batch_type_for(config),
-        "seeds": [int(seed) for seed in config.get("seeds", []) if isinstance(seed, (int, float))],
-        "matches": int(config.get("matches", 0)),
+        "batch_type": batch_type,
+        "seeds": list(seeds),
+        "matches": positive_integer(config, "matches", len(seeds) or 1),
         "players": config.get("players"),
-        "seat_permutation": str(config.get("seat_permutation") or DEFAULT_SEAT_MODE),
-        "batch_seed": int(config.get("batch_seed") or 0),
-        "max_turns": int(config.get("max_turns") or 200),
+        "seat_permutation": _seat_mode(config.get("seat_permutation", DEFAULT_SEAT_MODE)),
+        "batch_seed": batch_seed,
+        "max_turns": positive_integer(config, "max_turns", 200),
         "batch_artifact_dir": str(runs_root / "batches" / batch_id),
         "run_artifact_root": str(runs_root),
         "cost_budget": cost_budget,
         "cost_budget_unit": str(config.get("cost_budget_unit") or "usd_openrouter_reported"),
         "budget_policy": policy,
         "token_budget": token_limit(config),
-        "concurrency": int(concurrency) if isinstance(concurrency, (int, float)) else DEFAULT_BATCH_CONCURRENCY,
-        "resume": bool(config.get("resume", True)),
-        "continue_on_failure": bool(config.get("continue_on_failure", False)),
+        "concurrency": positive_integer(config, "concurrency", DEFAULT_BATCH_CONCURRENCY),
+        "resume": config.get("resume", True),
+        "continue_on_failure": config.get("continue_on_failure", False),
         "replay_after_run": bool(config.get("replay_after_run", True)),
         "build_scorecard_after_run": bool(config.get("build_scorecard_after_run", True)),
         "build_trace_after_run": bool(config.get("build_trace_after_run", True)),
@@ -547,33 +577,28 @@ def _players_for_seat_mode(
     max_trade_exchanges: int,
     max_auction_actions: int,
 ) -> tuple[list[PlayerConfig], str, dict[str, Any]]:
-    normalized = mode.lower().strip()
-    if normalized == "none":
-        normalized = "configured_order"
     seed_material = {
         "batch_id": batch_id,
         "batch_seed": batch_seed,
         "game_seed": game_seed,
         "run_index": run_index,
-        "mode": normalized,
+        "mode": mode,
         "model_ids": model_ids,
         "max_turns": max_turns,
         "max_trade_exchanges": max_trade_exchanges,
         "max_auction_actions": max_auction_actions,
     }
-    if normalized == "configured_order":
+    if mode == "configured_order":
         return list(players), "configured_order:0", seed_material
-    if normalized == "full":
+    if mode == "full":
         permutations = list(itertools.permutations(players))
         selected = list(permutations[run_index % len(permutations)])
         return selected, f"full:{run_index % len(permutations)}", seed_material
-    if normalized == "seeded_random":
+    if mode == "seeded_random":
         selected = list(players)
         seed_int = _deterministic_int(seed_material)
         random.Random(seed_int).shuffle(selected)
         return selected, f"seeded_random:{run_index}", seed_material
-    if normalized != "latin_square":
-        raise ValueError(f"Unsupported seat_permutation mode: {mode}")
     offset = run_index % len(players)
     selected = list(players[offset:]) + list(players[:offset])
     return selected, f"latin_square:{offset}", seed_material
@@ -595,6 +620,7 @@ def _model_config(players: list[PlayerConfig]) -> dict[str, Any]:
                 "openrouter_model_id": player.openrouter_model_id,
                 "model_display_name": player.model_display_name,
                 "reasoning": player.reasoning,
+                "provider": player.provider,
                 "system_prompt_logged": False,
             }
             for player in players

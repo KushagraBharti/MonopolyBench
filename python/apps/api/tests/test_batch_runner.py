@@ -15,10 +15,12 @@ from monopoly_arena.paths import default_players_config_path
 class DeterministicOpenRouter:
     def __init__(self, prices=(0.0,), *, tokens=(10,)):
         self.calls = 0
+        self.routes = []
         self.prices = prices
         self.tokens = tokens
 
     async def create_chat_completion(self, *, tools, **kwargs):
+        self.routes.append((kwargs["model"], kwargs.get("provider"), kwargs.get("reasoning")))
         legal = [tool["function"]["name"] for tool in tools]
         preferred = ("buy_property", "start_auction", "end_turn", "reject_trade")
         action_name = next((name for name in preferred if name in legal), legal[0])
@@ -276,6 +278,11 @@ def test_batch_rejects_invalid_caps_and_destinations_before_client_creation(tmp_
         pytest.fail("created client before validating configuration")
 
     monkeypatch.setattr("monopoly_arena.run.OpenRouterClient", no_client)
+    for option, value in (("--max-turns", "0"), ("--max-trade-exchanges", "-1"),
+                          ("--max-auction-actions", "0"), ("--stop-after-decisions", "-1")):
+        with pytest.raises(SystemExit) as error:
+            main(["--seed", "1", "--runs-dir", str(tmp_path), option, value])
+        assert error.value.code == 2
     base = {"seeds": [11], "scenario_ids": SCENARIOS, "model_ids": ["test/model"]}
     for kind in ("micro_suite", "full_game", "mixed"):
         for invalid in ("5", False, 1.0, 1.5, -1, float("nan"), float("inf")):
@@ -384,10 +391,15 @@ def test_micro_batch_uses_recorded_spend_before_another_scenario(tmp_path, budge
 def test_mixed_batch_keeps_full_game_expenses_in_the_shared_cap(tmp_path):
     client = DeterministicOpenRouter([0.5])
     config = {"batch_type": "mixed", "model_ids": ["test/model"], "scenario_ids": SCENARIOS,
-              "cost_budget": 0.5, "seeds": [11], "max_turns": 2}
+              "cost_budget": 0.5, "seeds": [11], "max_turns": 2, "seat_permutation": " None "}
     index = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
     full, micro = [Path(json.loads(line)["run_index_jsonl"]) for line in index.read_text().splitlines()]
-    assert json.loads(full.read_text())["status"] == "completed"
+    game = json.loads(full.read_text())
+    assert game["status"] == "completed"
+    assert json.loads((full.parent / "seat_manifest.json").read_text())["permutation_mode"] == "configured_order"
+    assert json.loads((Path(game["run_dir"]) / "seat_assignment.json").read_text())["permutation_mode"] == "configured_order"
+    for component in (full, micro):
+        assert json.loads((component.parent / "batch_config.json").read_text())["seat_permutation"] == "configured_order"
     assert micro.read_text() == ""
     assert json.loads((micro.parent / "budget_report.json").read_text())["stop_reason"]
 
@@ -406,6 +418,46 @@ def test_mixed_batch_screens_all_fixtures_before_spending_on_full_games(tmp_path
     config.update(budget_policy="stop_immediately", prompt_condition="unsupported")
     with pytest.raises(ValueError, match="prompt_condition"):
         asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
+    config.update(prompt_condition="live_game")
+    for override in (
+        {"seeds": [11, 1.75]}, {"seeds": [11, True]}, {"seeds": [11, "12"]}, {"batch_seed": False},
+        {"matches": 1.25}, {"max_turns": 0}, {"concurrency": 0}, {"seat_permutation": "typo"},
+        {"continue_on_failure": "false"}, {"reasoning": "medium"}, {"provider": []},
+        {"model_ids": ["test/m", {"id": "test/n", "reasoning": {"effort": "wat"}}]},
+        {"models": [{"model_id": "test/m", "provider": {"only": "not-a-list"}}]},
+        {"model_ids": [{"model_id": "test/m", "id": "test/n"}]}, {"models": ["test/n"]},
+    ):
+        with pytest.raises(ValueError):
+            asyncio.run(run_batch({**config, **override}, runs_dir=tmp_path,
+                                  openrouter_factory=lambda: pytest.fail("created client")))
+    assert not list(tmp_path.iterdir())
+
+
+def test_micro_batch_preserves_explicit_and_players_file_routes_on_disk_and_in_calls(tmp_path):
+    players = json.loads(default_players_config_path().read_text())["players"]
+    for index, row in enumerate(players):
+        row["provider"] = {"only": [f"test-{index}"], "allow_fallbacks": False}
+    players_path = tmp_path / "players.json"
+    players_path.write_text(json.dumps(players))
+    explicit = {"openrouter_model_id": "test/model", "provider": {"order": ["first", "second"]},
+                "reasoning": {"effort": "high"}}
+    for name, selection, expected in (
+        ("file", {"players": str(players_path)}, players),
+        ("explicit", {"model_ids": ["test/model"], "models": [explicit]}, [explicit]),
+        ("default", {"model_ids": ["test/model"], "provider": explicit["provider"],
+                     "reasoning": explicit["reasoning"]}, [explicit]),
+    ):
+        config = {"batch_type": "micro_suite", "batch_id": name, "scenario_ids": SCENARIOS[:1], **selection}
+        client = DeterministicOpenRouter()
+        index = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+        assert client.routes == [(m["openrouter_model_id"], m["provider"], m["reasoning"]) for m in expected]
+        models = json.loads((index.parent / "model_config.json").read_text())["models"]
+        assert models == json.loads((index.parent / "batch_config.json").read_text())["models"]
+        entries = [json.loads(line) for line in index.read_text().splitlines()]
+        for model, entry, source in zip(models, entries, expected, strict=True):
+            summary = json.loads((Path(entry["run_dir"]) / "summary.json").read_text())
+            assert model["provider"] == entry["provider"] == source["provider"]
+            assert entry["result"]["model"]["provider"] == summary["player"]["provider"] == source["provider"]
 
 
 def test_failed_micro_scenario_without_usage_records_unknown_spend_before_raising(tmp_path):

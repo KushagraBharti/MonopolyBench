@@ -97,17 +97,24 @@ async def _run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return count
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m monopoly_arena.run")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--players", type=str, default=None, help="Path to players.json (defaults to API config).")
     parser.add_argument("--runs-dir", type=str, default=None, help="Runs output dir (defaults to repo_root/runs).")
     parser.add_argument("--run-id", type=str, default=None, help="Override run id (default is deterministic).")
-    parser.add_argument("--max-turns", type=int, default=20)
+    parser.add_argument("--max-turns", type=_positive_int, default=20)
     parser.add_argument("--event-delay-s", type=float, default=0.0)
     parser.add_argument("--ts-step-ms", type=int, default=250)
-    parser.add_argument("--max-trade-exchanges", type=int, default=20)
-    parser.add_argument("--max-auction-actions", type=int, default=200)
+    parser.add_argument("--max-trade-exchanges", type=_positive_int, default=20)
+    parser.add_argument("--max-auction-actions", type=_positive_int, default=200)
     parser.add_argument("--stop-after-decisions", type=int, default=None)
     args = parser.parse_args(argv)
     if args.stop_after_decisions is not None and args.stop_after_decisions < 0:

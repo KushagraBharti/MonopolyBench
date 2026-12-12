@@ -239,6 +239,7 @@ export interface MicroResult {
   model: {
     openrouter_model_id: string;
     model_display_name: string;
+    provider?: Record<string, unknown> | null;
     reasoning?: Record<string, unknown> | null;
   };
   prompt_condition: MicroPromptCondition;

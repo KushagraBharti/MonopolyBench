@@ -342,8 +342,14 @@ def test_cli_stop_replays_only_the_recorded_action_boundary(tmp_path, monkeypatc
     assert run.main([*args, str(limit)]) == 0
     files = init_run_files(tmp_path, "stopped")
     events = load_jsonl(files.events_path)
-    assert client.calls == len(load_jsonl(files.actions_path)) == limit
+    actions = load_jsonl(files.actions_path)
+    assert client.calls == len(actions) == limit
+    if limit:
+        assert actions[0]["action"]["action"] == "buy_property"
+        assert client.runner.get_snapshot()["board"][9]["owner_id"] == actions[0]["actor_player_id"]
     assert events[-1]["payload"]["reason"] == "STOP_AFTER_DECISIONS"
+    completion = json.loads((files.run_dir / "completion.json").read_text())
+    assert completion["finalized"] is True and completion["complete"] is False
     assert not _completed_run_exists(files.run_dir)
     assert build_replay_verification_report(files)["status"] == "passed"
     manifest = json.loads(files.artifact_manifest_path.read_text())
