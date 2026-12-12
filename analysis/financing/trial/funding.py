@@ -8,6 +8,9 @@ from monopoly_arena.financing import OUTPUT_CAP, parse_choice
 
 # Earlier reconciled expenditure rounded up to the next cent. No approval carries over.
 HISTORICAL_USD = Decimal("8.37")
+# OpenRouter's standard BYOK rate after any account allowance. A local
+# collector cannot establish how much allowance other workloads have used.
+BYOK_FEE = Decimal("0.05")
 UNIT = Decimal("1e-18")
 MAX_AMOUNT = Decimal("100000000")
 FIELDS = {"name", "model", "endpoint", "provider", "byok", "prompt", "completion", "reserve_usd"}
@@ -115,6 +118,8 @@ def check_exposure(e, route):
     cached = max(money(prices.get(k, 0)) for k in ("input_cache_read", "input_cache_write"))
     reasoning = money(prices.get("internal_reasoning", 0))
     minimum = context * max(prompt, cached) + output * max(completion, reasoning) + money(prices.get("request", 0))
+    if route["byok"]:
+        minimum += minimum * BYOK_FEE
     require(minimum <= money(route["reserve_usd"]), "Reserve below published full-request exposure")
 
 
@@ -168,8 +173,12 @@ def interpret(route, menu, status, raw, error, seen):
     if error or status != 200 or data.get("error"):
         return Result("transport", None, None, max(reserve, charge), generation)
     if (data.get("provider") != route["provider"] or data.get("model") != route["model"]
-            or byok != route["byok"] or (byok and credit != 0)):
+            or byok != route["byok"]):
         return Result("route_mismatch", None, None, max(reserve, charge), generation)
+    if byok and credit:
+        # Do not assume a second charge is a fee or admit it under the
+        # frozen zero-credit rule. This is distinct from a change of payer.
+        return Result("byok_credit_charge", None, None, max(reserve, charge), generation)
     if charge > reserve:
         return Result("over_reserve", None, charge, Decimal(0), generation)
     action, outcome = parse_choice(data, menu)

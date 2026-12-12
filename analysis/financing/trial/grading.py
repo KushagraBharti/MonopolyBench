@@ -3,7 +3,7 @@ from .. import study
 from .funding import require
 
 UNKNOWN = {"unstarted", "paused", "budget", "missing_receipt", "unverified", "transport",
-           "route_mismatch", "duplicate_generation", "over_reserve"}
+           "route_mismatch", "byok_credit_charge", "duplicate_generation", "over_reserve"}
 OBSERVED = {"paid", "declared", "invalid_action", "invalid_response", "incomplete_response", "refusal"}
 
 
