@@ -303,7 +303,7 @@ async def _run_micro_suite_batch(
             run_id = f"{batch_id}-{_safe_micro_id(model_id)}-{scenario_id}"
             failure = None
             try:
-                result = await micro_runner.run_fixture(
+                run = await micro_runner.run_fixture(
                     micro_runner.MicroRunConfig(
                         scenario_id=scenario_id,
                         openrouter_model_id=model_id,
@@ -316,6 +316,7 @@ async def _run_micro_suite_batch(
                     runs_dir=runs_root,
                     openrouter_factory=factory,
                 )
+                result = run.result
                 status = "completed"
                 error = None
             except Exception as exc:

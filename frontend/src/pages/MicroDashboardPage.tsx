@@ -300,12 +300,13 @@ export const MicroDashboardPage = () => {
         })
         if (signal.aborted) return
         // Older streams may return only the run ID.
-        const resolved = result ?? (await fetchMicroRun(run_id)).result
+        const resolved = result ?? (await fetchMicroRun(run_id, signal)).result
         if (signal.aborted) return
         if (!resolved || resolved.run_id !== run_id || resolved.scenario_id !== id) {
           throw new Error('Missing or mismatched scenario result.')
         }
         setLatestRun(resolved)
+        setStreamStatus('complete')
         update(id, previous => ({
           ...previous,
           status: 'complete',
@@ -327,6 +328,7 @@ export const MicroDashboardPage = () => {
           if (signal.aborted) return
           setStreamStatus(event.wave_index ? `wave ${event.wave_index}` : event.state)
           if (event.task_count != null) setBatchTotal(event.task_count)
+          if (event.batch_id) setBatchId(event.batch_id)
         },
         onScenarioStarted: event => update(event.scenario_id, previous => previous),
         onDelta: event => update(event.scenario_id, previous => applyDelta(previous, event)),
@@ -344,6 +346,7 @@ export const MicroDashboardPage = () => {
       })
       if (signal.aborted) return
       setBatchId(batch.batch_id)
+      setStreamStatus('complete')
       setLeaderboard(batch.leaderboard)
     } catch (err) {
       if (!signal.aborted) {

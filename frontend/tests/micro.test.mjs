@@ -40,6 +40,23 @@ test('a fragmented stream preserves Unicode, event order and a final result with
   assert.deepEqual(received, ['started', '☃'])
 })
 
+test('a disconnect after the final result keeps the saved run or batch', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const event = url.includes('batches') ? 'batch_result' : 'result'
+    const record = event === 'batch_result' ? { batch_id: 'batch' } : { run_id: 'one' }
+    let delivered = false
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (delivered) return controller.error(new Error('Lost the trailing status'))
+        delivered = true
+        controller.enqueue(new TextEncoder().encode('event: ' + event + '\ndata: ' + JSON.stringify(record) + '\n\n'))
+      },
+    }))
+  })
+  assert.equal((await runMicroScenarioStream({ scenario_id: 'example' }, {}, api)).run_id, 'one')
+  assert.equal((await runMicroBatchStream({}, {}, api)).batch_id, 'batch')
+})
+
 test('batch rejection surfaces the validation reason and never retries a launch', async t => {
   const request = t.mock.method(globalThis, 'fetch', async () => new Response('event: error\ndata: {"message":"Selection quarantined"}\n\n'))
   await assert.rejects(runMicroBatchStream({}, {}, api), /Selection quarantined/)

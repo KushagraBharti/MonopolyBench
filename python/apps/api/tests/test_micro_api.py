@@ -61,13 +61,18 @@ def test_catalog_routes_and_missing_scenario(client):
     assert client.post("/micro/run", json={"scenario_id": "does-not-exist"}).status_code == 404
 
 
-def test_micro_run_and_stream_agree_on_isolated_artifacts(client, tmp_path):
+def test_micro_run_and_stream_agree_on_isolated_artifacts(client, tmp_path, monkeypatch):
+    def corrected():
+        return Script("invented", "buy_property")
+
+    monkeypatch.setattr(api_main, "OpenRouterClient", corrected)
     request = {"scenario_id": VERMONT, "openrouter_model_id": MODEL, "name": "Alpha", "reasoning": {"effort": "medium"}}
-    direct = client.post("/micro/run", json=request).json()
+    direct = client.post("/micro/run?view=review", json=request).json()
     events = _events(client.post("/micro/run/stream", json=request))
     assert [data["type"] for name, data in events if name == "llm_delta"] == ["reasoning_delta", "tool_arguments_delta"]
     assert events[-2][0] == "result" and events[-1] == ("status", {"state": "complete"})
     streamed = events[-2][1]
+    assert set(streamed) == {"run_id", "result"}
     assert direct["run_id"] != streamed["run_id"]
     for run in (direct, streamed):
         run_id = run["run_id"]
@@ -80,6 +85,14 @@ def test_micro_run_and_stream_agree_on_isolated_artifacts(client, tmp_path):
         assert payload["decision_bundle"]["final_action"]["action"] == "buy_property"
         assert payload["result"]["score"]["total"] >= 0.5
         assert payload["artifact_paths"]["result"].endswith("result.json")
+        if run is direct:
+            review = run["review"]
+            schema_validator("micro_result.schema.json").evolve(schema={"$ref": "micro_result.schema.json#/$defs/review"}).validate(review)
+            assert review["validation_errors"] == payload["decision_bundle"]["attempts"][0]["validation_errors"]
+            assert "invented" in review["validation_errors"][0]
+            assert review["result_path"] == payload["artifact_paths"]["result"]
+            assert review["summary_path"] == payload["artifact_paths"]["summary"]
+            assert review["prompt_count"] == len(payload["artifact_paths"]["prompts"]) > 0
         assert (tmp_path / "runs" / "micro" / run_id / "scenario.json").exists()
         assert not (tmp_path / "runs" / run_id).exists()
         assert (tmp_path / "quality_check" / "micro" / run_id).exists()

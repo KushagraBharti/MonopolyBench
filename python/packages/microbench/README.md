@@ -59,7 +59,9 @@ FastAPI exposes the thin adapter endpoints:
 - `GET /micro/scenarios/{scenario_id}`
 - `GET /micro/suites`
 - `GET /micro/suites/{suite_id}`
-- `POST /micro/run`
+- `POST /micro/run` returns the saved run ID and result. Add `?view=review`
+  to include validation notes, paths and the prompt file count in the same
+  response. The default response and saved files are unchanged.
 - `GET /micro/runs/{run_id}`
 - `POST /micro/batches`
 - `GET /micro/batches/{batch_id}`
