@@ -83,6 +83,8 @@ Arena writes `runs/batches/<batch_id>/`. Inspect `batch_config.json` first.
 - A `mixed` batch lists components in its config and `run_index.jsonl`. Follow each path for its reports. The micro component checks earlier full-game spending against shared limits.
 - With `stop_immediately`, an exhausted cap or incomplete coverage for an active limit stops further scheduling. Full-game preflight can also stop when historical usage exceeds the remaining allowance. `report_only` records usage without enforcing these stops. A token cap is a nonnegative integer or null. Zero is an active limit.
 
+For a local long campaign interrupted during reporting, run the same execution command with `--max-runs 0` under the original executable treatment. The runner verifies existing games, repairs stale totals and republishes the inventory without starting another cell. A dry run only checks the plan. Missing launch observations stay unavailable. Restore any missing game directories before resuming.
+
 | Files when applicable | Contents |
 | --- | --- |
 | `run_index.json`, `run_index.jsonl`, `batch_manifest.json`, `artifact_manifest.json` | Run locations, links and file inventory. Historical micro inventories can omit hashes and relative paths |

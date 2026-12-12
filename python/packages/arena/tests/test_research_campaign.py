@@ -313,18 +313,40 @@ class _BillingAccount(_Account):
         return OpenRouterResult(True, 200, response, None, None, response["id"])
 
 
-def _billing_run(root, account):
+def _billing_run(root, account, **options):
     config = {**_campaign_config(), "model_roster": "frontier_medium_4lab", "max_turns": 1,
               "seat_permutation": "configured_order", "continue_on_failure": True}
-    result = asyncio.run(run_campaign(config, runs_dir=root, openrouter_factory=account, force_execute=True))
+    result = asyncio.run(run_campaign(config, runs_dir=root, openrouter_factory=account, force_execute=True, **options))
     rows = _rows(Path(result["campaign_dir"]) / "results.jsonl")
     return result, Path(rows[0]["run_dir"])
 
 
-def test_confirmed_billing_allows_the_requested_move(tmp_path):
+def test_confirmed_billing_allows_the_requested_move(tmp_path, monkeypatch):
+    import monopoly_arena.long_campaign as campaign
+
     account = _BillingAccount(True)
+    partial, _ = _billing_run(tmp_path, account, max_runs=1)
+    folder = Path(partial["campaign_dir"])
+    assert _read(folder / "execution_result.json")["completed_count"] == 1
+
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted before report publication")
+
+    with monkeypatch.context() as m:
+        m.setattr(campaign, "_write_campaign_dynamic_artifacts", interrupted)
+        with pytest.raises(OSError, match="report publication"):
+            _billing_run(tmp_path, account)
+    observations = {p: p.read_bytes() for p in folder.glob("*.json") if p.name.startswith(
+        ("credits_", "endpoint_snapshot_", "execution_preflight_snapshot")
+    )}
+    assert len(observations) == 5 and account.calls == 4
     result, run = _billing_run(tmp_path, account)
     assert result["completed_count"] == 2 and result["actual_cost"] == 1.04
+    assert _read(folder / "execution_result.json")["completed_count"] == 2
+    assert _read(folder / "budget_report.json")["actual_cost"] == 1.04
+    assert _read(folder / "run_results.json")["runs"] == _rows(folder / "results.jsonl")
+    assert all(path.read_bytes() == body for path, body in observations.items())
+    _check_inventory(folder)
     assert account.calls == 4
     first = _rows(run / "actions.jsonl")[0]
     assert first["action"]["action"] == "buy_property" and first["decision_meta"]["valid"]
