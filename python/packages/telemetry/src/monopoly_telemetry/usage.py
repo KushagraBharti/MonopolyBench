@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .execution_cost import call_cost, generation_id_from_response, reported_amount, token_count
+from .execution_cost import call_cost, generation_id_from_response, matches_generation, reported_amount, token_count
 from .run_files import RunFiles, evidence_paths
 from .writer_jsonl import decode_json, read_jsonl_strict, write_jsonl
 
@@ -372,8 +372,8 @@ def _generation_data(raw: dict[str, Any]) -> dict[str, Any]:
     metadata = raw.get("openrouter_generation")
     if not isinstance(metadata, dict) or metadata.get("status") != "ok":
         return {}
-    data = metadata.get("data")
-    return data if isinstance(data, dict) else {}
+    data = _dict(metadata.get("data"))
+    return data if matches_generation(data, generation_id_from_response(raw)) else {}
 
 
 def _generation_native_total(generation_data: dict[str, Any]) -> int | None:

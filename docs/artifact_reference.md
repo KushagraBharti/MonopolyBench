@@ -47,7 +47,9 @@ A deliberate stop can pass replay verification while `completion.json` has `comp
 
 HTTP requests and model generations have separate IDs. When a body omits the generation ID, the client checks the `X-Generation-Id` header. The transport keeps received metadata after an interrupted HTTP 200 response and never retries that POST itself. A partial tool call cannot be applied. The [OpenRouter stream](https://openrouter.ai/docs/api_reference/streaming) uses [SSE framing](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream). Only CR and LF delimit lines. Unicode separators inside JSON remain part of the text.
 
-`usage_accounting_v3` uses reported OpenRouter values. A reported zero is evidence. Generation metadata can fill missing values. For BYOK, upstream inference charges are added when BYOK is explicit or the gateway charge is zero. Check raw usage before comparing reasoning and completion counts across providers.
+`usage_accounting_v3` uses reported OpenRouter values. A reported zero is evidence. For BYOK, upstream inference charges are added when BYOK is explicit or the gateway charge is zero. A BYOK fee without an upstream amount still needs a lookup even when native token counts are present.
+
+Generation metadata can fill missing values only for the matching completion. An explicit ID mismatch stays visible in `openrouter_generation` as `generation_id_mismatch` and supplies neither prices nor tokens. Older responses that omit the ID remain readable. Missing charges stay missing and block further paid requests under a budget. Check raw usage before comparing reasoning and completion counts across providers.
 
 | Files | Unit |
 | --- | --- |

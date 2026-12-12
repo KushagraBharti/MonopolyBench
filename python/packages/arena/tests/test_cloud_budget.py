@@ -125,6 +125,9 @@ def test_recovered_charge_includes_later_generation_cost_even_after_replay(tmp_p
             assert first.ok and first.call_id == intent["call_id"]
             assert json.loads((recovered.directory / f"{first.call_id}.intent.json").read_text())["payload"] == payload
             assert store.rows("SELECT state, total_cost FROM calls") == [{"state": "responded", "total_cost": 0.25}]
+            # A reused provider ID cannot attach this lookup to an earlier stage.
+            store.execute("""INSERT INTO calls(call_id,job_id,decision_id,resolver_stage,state,generation_id,
+                usage_cost,total_cost,cost_status) VALUES('prior',?,'prior',0,'responded','gen',0,0,'known')""", (target,))
             await recovered.get_generation("gen")
             with pytest.raises(OperationalPause) as exc:
                 recovered.boundary()
@@ -140,5 +143,5 @@ def test_recovered_charge_includes_later_generation_cost_even_after_replay(tmp_p
 
     asyncio.run(run())
     assert requests == ["POST", "GET"]
-    assert store.rows("SELECT total_cost FROM calls") == [{"total_cost": 1}]
+    assert store.rows("SELECT total_cost FROM calls ORDER BY rowid") == [{"total_cost": 1}, {"total_cost": 0}]
     assert store.job(target)["status"] == "queued" and not store.rows("SELECT * FROM pauses")

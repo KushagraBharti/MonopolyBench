@@ -829,12 +829,18 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
         "byok_flag_only_in_generation": ({"cost": 0}, byok),
         "upstream_without_flag": ({"cost": 0, "cost_details": {"upstream_inference_cost": 1.25}}, {}),
         "byok_without_upstream": ({"cost": 0}, {"is_byok": True, "total_cost": 0}),
-        "byok_flag_only_in_completion": ({"cost": 0, "is_byok": True}, {"upstream_inference_cost": 1.25}),
+        "byok_flag_only_in_completion": ({"cost": 0, "is_byok": True, "native_prompt_tokens": 13},
+                                         {"upstream_inference_cost": 1.25, "native_tokens_prompt": 90}),
+        "another_generation": ({}, {"id": "gen-unrelated", "total_cost": 9.75, "native_tokens_prompt": 912}),
+        "complete_byok": ({"cost": 0.25, "is_byok": True, "native_tokens": {"prompt_tokens": 0},
+                           "cost_details": {"upstream_inference_cost": 1}}, {}),
+        "invalid_credit": ({"cost": False, "native_completion_tokens": 3}, {"total_cost": 1.25}),
         "unpriced": ({}, {}),
     }
     modes = list(receipts)
-    missing_modes = {"unpriced", "byok_without_upstream"}
+    missing_modes = {"unpriced", "byok_without_upstream", "another_generation"}
     posted = {}
+    lookups = []
 
     def response(request):
         if request.method == "GET":
@@ -842,6 +848,7 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
                 return httpx.Response(200, json={"data": []})
             generation = request.url.params["id"]
             mode = posted[generation]
+            lookups.append(generation)
             data = {"id": generation, **receipts[mode][1]}
             return httpx.Response(200, json=data if mode == "flat_generation" else {"data": data})
 
@@ -857,13 +864,13 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
     use_transport(monkeypatch, httpx.MockTransport(response))
     asyncio.run(play(store, job["job_id"], execution))
     assert set(posted.values()) == set(modes)
+    assert lookups == [key for key, mode in posted.items() if mode != "complete_byok"]
     charges = store.rows("SELECT * FROM calls WHERE job_id=?", (job["job_id"],))
     assert {call["generation_id"] for call in charges} == set(posted)
-    for call in charges:
-        mode = posted[call["generation_id"]]
-        missing = mode in missing_modes
-        assert call["cost_status"] == ("missing" if missing else "known"), mode
-        assert call["total_cost"] == (None if missing else 1.25), mode
+    assert {call["generation_id"]: (call["cost_status"], call["total_cost"]) for call in charges} == {
+        generation: ("missing", None) if mode in missing_modes else ("known", 1.25)
+        for generation, mode in posted.items()
+    }
 
     retry_export_after_disk_full(store, job, monkeypatch)
     export = exported_game(store, job, tmp_path / "exported")
@@ -871,12 +878,24 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
     usage = json.loads((export / "run/usage.json").read_text())
     attempts = read_jsonl_strict(export / "run/usage_attempts.jsonl")
     assert {r["generation_id"] for r in attempts} == set(posted)
+    for row in attempts:
+        if posted[row["generation_id"]] == "another_generation":
+            assert row["cost"] is None and row["native_prompt_tokens"] is None
+        if posted[row["generation_id"]] == "byok_flag_only_in_completion":
+            assert row["native_prompt_tokens"] == 13
+    observations = [attempt["raw_response"]["openrouter_generation"]
+                    for row in read_jsonl_strict(export / "run/decisions.jsonl")
+                    for attempt in row.get("attempts", [])
+                    if posted.get(attempt["raw_response"].get("id")) == "another_generation"]
+    assert observations and all(o["status"] == "error" and o["error_type"] == "generation_id_mismatch"
+                                and o["data"]["total_cost"] == 9.75 for o in observations)
     missing = sum(mode in missing_modes for mode in posted.values())
     known = len(posted) - missing
     totals = execution_cost(charges)
     assert totals["known_total"] == usage["known_cost_subtotal"] == 1.25 * known
-    credits = sum(mode in {"credits", "flat_generation", "completion_total"} for mode in posted.values())
-    assert totals["provider_charge"] == 1.25 * (known - credits)
+    credits = sum(mode in {"credits", "flat_generation", "completion_total", "invalid_credit"} for mode in posted.values())
+    assert totals["openrouter_charge"] == 1.25 * credits + 0.25 * list(posted.values()).count("complete_byok")
+    assert totals["provider_charge"] == totals["known_total"] - totals["openrouter_charge"]
     assert totals["missing_calls"] == usage["missing_cost_attempt_count"] == missing
     assert usage["totals"]["cost"] is None
 
