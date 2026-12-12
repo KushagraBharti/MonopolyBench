@@ -95,26 +95,37 @@ def test_cloud_export_resumes_and_retains_existing_verified_game(tmp_path, monke
         if req.full_url.endswith("/api/exports"):
             return io.BytesIO(json.dumps([entry]).encode())
         requests.append(req.get_header("Range"))
-        response = io.BytesIO(data[12:])
-        response.status = 206
+        start = (15 if len(requests) == 1 else 12) if requests[-1] else 0
+        response = io.BytesIO(data[start:])
+        response.status = 206 if start else 200
+        response.headers = {"Content-Range": f"bytes {start}-{len(data)-1}/{len(data)}"}
         return response
 
     monkeypatch.setattr(cloud_export, "urlopen", request)
     monkeypatch.setattr(sys, "argv", ["export", "--dest", str(destination), "--url", "https://test.invalid",
                                       "--token", "local-fixture"])
+    with pytest.raises(ValueError, match="byte range"):
+        cloud_export.main()
+    assert partial.read_bytes() == data[:12]
     cloud_export.main()
     cloud_export.main()
-    assert requests == ["bytes=12-"] and not partial.exists()
+    assert requests == ["bytes=12-"] * 2 and not partial.exists()
     target = destination / "single" / "run"
     assert verify_inventory(target) == manifest
+    # A full-sized interrupted copy with a bad directory must not wedge every retry.
+    entry.update(run_id="second", export_id="def")
+    damaged = destination / ".def.zip.partial"
+    damaged.write_bytes(b"?" * len(data))
+    cloud_export.main()
+    assert not damaged.exists() and verify_inventory(destination / "single/second") == manifest
     entry["manifest_sha256"] = "different"
     with pytest.raises(ValueError, match="Existing local package differs"):
         cloud_export.main()
-    assert verify_inventory(target) == manifest
+    assert verify_inventory(destination / "single/second") == verify_inventory(target) == manifest
     entry.update(campaign_id="group", cell_index="../..")
     with pytest.raises(ValueError, match="Unsafe inventory path"):
         cloud_export.main()
-    assert requests == ["bytes=12-"]
+    assert requests == ["bytes=12-", "bytes=12-", None]
 
 
 def test_failed_report_replacement_keeps_prior_rows(tmp_path):

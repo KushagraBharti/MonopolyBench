@@ -7,9 +7,59 @@ import shutil
 import tempfile
 from urllib.request import Request, urlopen
 from urllib.parse import urlparse
+import zipfile
+import zlib
 
 from .export import unpack_verified
 from .inventory import verify_inventory, safe_path
+
+
+def _download(url: str, headers: dict[str, str], partial: Path, size: int, offset: int) -> bool:
+    """Return whether any local bytes were reused. Keep a short read for the next invocation."""
+    if offset == size:
+        return True
+    if offset:
+        headers = {**headers, "Range": f"bytes={offset}-"}
+    with urlopen(Request(url, headers=headers), timeout=60) as response:
+        if response.status == 200:
+            offset = 0  # A server may ignore Range and return a fresh full body.
+        elif response.status != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{size - 1}/{size}":
+            raise ValueError("Export byte range differs from the requested remainder")
+        with partial.open("ab" if offset else "wb") as handle:
+            shutil.copyfileobj(response, handle)
+    received = partial.stat().st_size
+    if received != size:
+        raise ValueError(f"Incomplete export ({received} of {size} bytes). Run again to resume.")
+    return bool(offset)
+
+
+def _restore(url: str, headers: dict[str, str], partial: Path, target: Path, size: int, digest: str) -> None:
+    if partial.is_symlink():
+        raise ValueError("Cannot resume an export through a symlink")
+    if type(size) is not int or size <= 0:
+        raise ValueError("Invalid export size")
+    offset = partial.stat().st_size if partial.exists() else 0
+    if offset > size:
+        offset = 0
+    while True:
+        resumed = _download(url, headers, partial, size, offset)
+        with tempfile.TemporaryDirectory(dir=partial.parent) as temporary:
+            staging = Path(temporary) / "game"
+            staging.mkdir()
+            try:
+                manifest = unpack_verified(partial, staging)
+                if manifest["tree_sha256"] != digest:
+                    raise ValueError("Downloaded manifest differs from server inventory")
+            except (zipfile.BadZipFile, zlib.error, EOFError, FileNotFoundError, ValueError):
+                partial.unlink(missing_ok=True)
+                if not resumed:
+                    raise
+                offset = 0  # Retry once without the suspect prefix.
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(staging, target)
+        partial.unlink()
+        return
 
 
 def main() -> None:
@@ -52,26 +102,8 @@ def main() -> None:
                 raise ValueError(f"Existing local package differs: {target}")
             continue
         partial = args.dest / f".{export_id}.zip.partial"
-        if partial.is_symlink():
-            raise ValueError("Cannot resume an export through a symlink")
-        offset = partial.stat().st_size if partial.exists() else 0
-        if offset > entry["bytes"]:
-            offset = 0
-        request_headers = {**headers, **({"Range": f"bytes={offset}-"} if offset else {})}
-        if offset != entry["bytes"]:
-            with urlopen(Request(args.url.rstrip("/")+f"/api/exports/{entry['export_id']}/download", headers=request_headers), timeout=60) as response:
-                mode = "ab" if offset and response.status == 206 else "wb"
-                with partial.open(mode) as handle:
-                    shutil.copyfileobj(response, handle)
-        with tempfile.TemporaryDirectory(dir=args.dest) as temporary:
-            staging = Path(temporary) / "game"
-            staging.mkdir()
-            manifest = unpack_verified(partial, staging)
-            if manifest["tree_sha256"] != entry["manifest_sha256"]:
-                raise ValueError("Downloaded manifest differs from server inventory")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(staging, target)
-        partial.unlink()
+        url = args.url.rstrip("/") + f"/api/exports/{export_id}/download"
+        _restore(url, headers, partial, target, entry["bytes"], entry["manifest_sha256"])
         print(target)
 
 

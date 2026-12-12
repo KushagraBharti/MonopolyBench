@@ -201,7 +201,8 @@ uv run python -m monopoly_telemetry.cloud_export \
 ```
 
 The command reads `MB_EXPORT_TOKEN`, resumes partial downloads, verifies every
-file and the tree hash, and never overwrites an existing game. Add `--include-smoke`
+file and the tree hash, and never overwrites an existing game. Run it again after
+a short transfer. A damaged cached ZIP gets one fresh download. Add `--include-smoke`
 to download smoke packages. Analyze a copy of an exported game to keep the
 downloaded inventory valid.
 

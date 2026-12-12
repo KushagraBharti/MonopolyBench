@@ -54,9 +54,14 @@ def write_inventory(root: Path) -> dict[str, Any]:
 
 def verify_inventory(root: Path) -> dict[str, Any]:
     manifest = json.loads((root / "storage_manifest.json").read_text())
-    if manifest.get("manifest_version") != "storage_manifest_v1":
+    if not isinstance(manifest, dict) or manifest.get("manifest_version") != "storage_manifest_v1":
         raise ValueError("Unsupported storage manifest")
-    paths = [safe_path(f["path"]) for f in manifest["files"]]
+    entries = manifest.get("files")
+    if not isinstance(entries, list) or any(
+        not isinstance(f, dict) or not isinstance(f.get("path"), str) for f in entries
+    ):
+        raise ValueError("Invalid package inventory")
+    paths = [safe_path(f["path"]) for f in entries]
     if len(set(paths)) != len(paths):
         raise ValueError("Duplicate inventory paths")
     actual = inventory(root)
