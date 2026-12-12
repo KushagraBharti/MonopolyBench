@@ -2,7 +2,7 @@
 
 Run journals are the evidence. The trace and summary tables are projections. Keep a game's original archive and its version labels when comparing old and new tables. These corrections do not alter an action, game event, model input or historical release.
 
-## Trace analyzer v2 and failure taxonomy v3
+## Trace analyzer v3 and failure taxonomy v4
 
 The JSON envelopes and review label format remain v1. The [trace analyzer](../python/packages/telemetry/src/monopoly_telemetry/analysis.py) records its versions and source digests in the summaries. Finding IDs are unique **within one run and version**. Include both in joins. Do not transfer historical reviewer labels by row number.
 
@@ -16,6 +16,14 @@ The JSON envelopes and review label format remain v1. The [trace analyzer](../py
 - A valid operator stop can leave a final unanswered menu with or without a decision start. Diagnostic traces retain its ID in `unanswered_request`, include the marker hash and count no resolution or failure for it. The separate replay report checks the engine boundary. Exclude these runs from completed-game analyses.
 
 For a concrete discrepancy, inspect the first railway game's `run/events.jsonl` at sequence 124. Player p4 countered an offer initiated by p1. Its historical negotiation table attributes the counter to p1. At sequence 1455 the mortgage principal is 200 while the old asset-flow value is null. Across the twenty archived railway games, the 66 fallback decisions produced 132 historical failure rows and 198 queue entries labelled fallback. These are downstream duplication errors. They do not imply extra provider requests or change the study's liquidation denominator.
+
+### What went wrong on an attempt?
+
+Distinguish the resolver's observation from what reached it. [OpenRouter documents](https://openrouter.ai/docs/api_reference/errors-and-debugging) failures within an otherwise successful HTTP response. In 28 saved games, 47 attempts have `reason=missing_tool_call`. Check `raw_response.error`, each choice's error and finish fields, then the client error and status. Of the 47, 16 contain explicit provider errors on HTTP 200, three have `error_type=invalid_json` and two reached a length limit. The other 26 have none of these markers. A valid response with a length marker alone is still valid. All 21 affected first attempts were retried successfully. In the twenty railway games the fourteen provider errors also account for the entire difference between the cost conventions below.
+
+For example, in railway game 20 at turn 84, decision 274, inspect both attempts on line 550 of `run/decisions.jsonl`. The first response has a 502 error inside HTTP 200. The second yielded a valid move. Counting a rules failure here would misdescribe a later step in a liquidation. Counting two decisions would inflate exposure.
+
+The [taxonomy](../contracts/taxonomy/failure_taxonomy.json) assigns one diagnostic per failed attempt. Inspect `details` for the recorded outcome, reason, validation errors and delivery evidence. Six attempts in the older eight games have two field errors apiece. A failed attempt does not support the eventual applied action or events. A deterministic fallback and an unsuccessful retry are **decision-level** outcomes. Filter by type and join on run, decision and zero-based attempt index before computing a rate. A count of findings has no single denominator.
 
 ## Eligibility of saved evidence
 
@@ -48,7 +56,7 @@ The v3 player projection assigned two meanings to `counterparty_player_id`. For 
 
 The archived twenty-game cohort has 944 `PROPERTY_PURCHASED` events. The event name alone cannot distinguish 475 direct purchases, 72 auction wins and 397 creditor receipts. The first stored balance happened to equal the opening balance in all 28 archived games. The fixture below covers a later first snapshot. These generic projection issues need separate evidence before attributing an error to a paper's independent calculation.
 
-## Standard analysis v5
+## Standard analysis v6
 
 The [runbook](../analysis/analysis_automated.md) replaces the in-place refresh workflow. The CLI builds a fresh archive outside the input tree. The cloud finalizer already wraps its staging directory in a ZIP. It includes the analysis once. The standalone CLI still produces a separate analysis ZIP. Generated files and original evidence have different roles.
 
@@ -59,6 +67,8 @@ The first file for each turn is a checkpoint. In game 1, `state/turn_0216.json` 
 Across those 28 sources, 4,645 canonical checkpoints and 20 later terminal observations are distinct from 10,667 decision snapshots. All 15,332 saved boards account for 32 houses and 12 hotels including the bank. Terminal cash, bankruptcy and all four reported asset estimates agree for 112 player records. These are direct field reconciliations. The v3 standardizer additionally checks stock conservation across included checkpoints, the board contract and each closing deed against the projected event ledger. Equal prices can hide a changed deed in a balance-only check.
 
 Across all 28 saved games the 12,469 usage rows match recorded attempt identities. Of those, 1,604 lack both cost and total tokens. There are 144 rows flagged for deterministic fallback on 72 distinct decisions. These are field counts, independent of the new tables. Use `fallback_rows` for distinct fallback decisions in a seat and `fallback_model_calls` for calls to an alternate configured model. Every reported total requires complete coverage. Known subtotals and missing counts survive at both seat and turn level. The original summary can report a partial token subtotal. Do not add reasoning tokens to a provider's total.
+
+Version 6 adds `resolver_outcome`, `resolver_reason`, `response_model_id` and `delivery_issue` to `per_call_usage`. An interrupted physical call cannot inherit its replacement's outcome. `invalid_attempts` counts recorded validation errors at the attempt level, including delivery problems. For seat comparisons use `participant_model_id`. Inspect `requested_model_id` and `response_condition` for the original request and `response_model_id` for the literal response identifier when available. In 1,908 of 3,790 older rows the returned ID differs from the usage ledger's ID, often by a version or date. That alone does not establish a fallback.
 
 ### Which cost did a saved game record?
 

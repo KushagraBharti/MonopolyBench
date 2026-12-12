@@ -11,8 +11,8 @@ from .research_logs import ResearchLogs, Row, episodes, read_logs
 from .run_files import RunFiles
 from .writer_jsonl import read_jsonl_strict, write_jsonl
 
-TRACE_ANALYZER_VERSION = "trace_analyzer_v2"
-FAILURE_TAXONOMY_VERSION = "failure_taxonomy_v3"
+TRACE_ANALYZER_VERSION = "trace_analyzer_v3"
+FAILURE_TAXONOMY_VERSION = "failure_taxonomy_v4"
 REVIEW_LABEL_VERSION = "review_label_v1"
 BUILDINGS = {"HOUSE_BUILT", "HOTEL_BUILT", "HOUSE_SOLD", "HOTEL_SOLD"}
 LOANS = {"PROPERTY_MORTGAGED", "PROPERTY_UNMORTGAGED"}
@@ -38,7 +38,8 @@ def write_trace_failure_artifacts(run_files: RunFiles) -> Row:
             paths[name] = path.name
     tables = trace_tables(logs, paths)
     # Reviewers can add queue items through the API. Preserve them on re-finalization.
-    manual = [r for r in read_jsonl_strict(run_files.review_queue_path) if r.get("origin") != TRACE_ANALYZER_VERSION]
+    manual = [r for r in read_jsonl_strict(run_files.review_queue_path)
+              if r.get("origin") not in {"trace_analyzer_v2", TRACE_ANALYZER_VERSION}]
     tables["review_queue"].extend(manual)
     documents = _indexes(logs, tables["trace_findings"] + tables["failure_findings"])
     for kind in ("trace", "failure"):
@@ -64,7 +65,7 @@ def trace_tables(logs: ResearchLogs, review_paths: dict[str, str]) -> dict[str, 
         traces.extend(_text_candidates(logs, decision))
     for kind, rows in (("trace", traces), ("failure", failures)):
         for i, row in enumerate(rows):
-            row["finding_id"] = f"{kind}-v2-{i:06d}"
+            row["finding_id"] = f"{kind}-v3-{i:06d}"
     return {
         "trace_findings": traces, "failure_findings": failures,
         "review_queue": _review_queue(logs, traces + failures, review_paths),
@@ -150,6 +151,18 @@ def _finding(
     key = source.get("source_decision_id") if event else source["decision_id"]
     decision = logs.decisions.get(key, {}) if key else {}
     player = _player(source) if event else source.get("player_id")
+    # A failed response is evidence about an attempt, not the later move.
+    attempt_only = "attempt_index" in details or (
+        candidate and not any(e["channel"].startswith("final_action.") for e in details["text_sources"])
+    )
+    if event:
+        lo, hi, events = source["seq"], source["seq"], [source["event_id"]]
+    elif attempt_only:
+        lo, hi, events = None, None, []
+    else:
+        lo = source.get("emitted_event_seq_start")
+        hi = source.get("evidence_end", source.get("emitted_event_seq_end"))
+        events = source.get("evidence_event_ids", [])
     # A payer, auction winner or recipient need not be the person who last acted.
     if model is None and player == decision.get("player_id"):
         model = decision.get("openrouter_model_id")
@@ -159,10 +172,8 @@ def _finding(
         "run_id": logs.run_id, "finding_type": name, "severity": level, "confidence": 0.35 if candidate else 1.0,
         "status": "candidate" if candidate else "deterministic", "turn_index": source.get("turn_index"),
         "decision_id": key, "player_id": player, "model_id": model,
-        "event_seq_start": source["seq"] if event else source.get("emitted_event_seq_start"),
-        "event_seq_end": source["seq"] if event else source.get("evidence_end", source.get("emitted_event_seq_end")),
-        "supporting_event_ids": [source["event_id"]] if event else source.get("evidence_event_ids", []),
-        "supporting_action_ids": [key] if decision.get("applied") else [],
+        "event_seq_start": lo, "event_seq_end": hi, "supporting_event_ids": events,
+        "supporting_action_ids": [key] if decision.get("applied") and not attempt_only else [],
         "supporting_decision_ids": [key] if key else [],
         "summary": summary, "details": details, "derived_metrics": {}, "snapshot_path": None,
         "human_review_required": candidate, "human_review_status": "unreviewed" if candidate else "not_required",
@@ -176,22 +187,59 @@ def _failures(logs: ResearchLogs, decision: Row) -> Iterator[Row]:
         yield _finding(logs, decision, "fallback_used", "high", f"Fallback used after {details['fallback_reason']}",
                        details, failure=True)
         if decision.get("retry_used"):
-            yield _finding(logs, decision, "retry_failed", "high", "Corrective retry did not produce a valid action",
+            yield _finding(logs, decision, "retry_failed", "high", "A retry ended in deterministic fallback",
                            details, failure=True)
     for index, attempt in enumerate(decision["attempts"]):
         errors = attempt.get("validation_errors") or []
-        if attempt.get("outcome") == "refused":
-            errors = ["Provider refused the response"]
-        for error in dict.fromkeys(errors):
-            name = _label_from_validation_error(error)
-            if attempt.get("outcome") == "illogical":
-                name = attempt.get("reason") or "illegal_action"
-            level = "high" if name in {"schema_failure", "missing_tool_call", "unknown_tool", "provider_refusal"} else "medium"
-            evidence = {"validation_error": error, "attempt_index": index, "outcome": attempt.get("outcome"),
-                        "reason": attempt.get("reason"),
-                        "response_condition": attempt.get("response_condition")}
-            model = attempt.get("response_model") or attempt.get("requested_model")
-            yield _finding(logs, decision, name, level, error, evidence, failure=True, model=model)
+        if not isinstance(errors, list) or not all(isinstance(x, str) for x in errors):
+            raise ValueError(f"Invalid validation errors at {decision['decision_id']}")
+        name = _attempt_label(attempt, errors)
+        if not name:
+            continue
+        # Multiple field errors are evidence for one attempted response.
+        evidence = {k: attempt[k] for k in (
+            "outcome", "reason", "response_condition", "call_id", "openrouter_status_code", "error_type",
+            "requested_model", "response_model", "provider_error_code", "finish_reason", "native_finish_reason"
+        ) if attempt.get(k) is not None}
+        if decision.get("openrouter_model_id"):
+            evidence["participant_model_id"] = decision["openrouter_model_id"]
+        evidence["attempt_index"] = index
+        if errors:
+            evidence["validation_error"] = errors[0]
+        if len(errors) > 1:
+            evidence["validation_errors"] = errors
+        model = attempt.get("response_model") or attempt.get("requested_model")
+        level = "medium" if name in _RULES or name.startswith("missing_required_") else "high"
+        message = _DELIVERY.get(name) or (errors[0] if errors else name.replace("_", " "))
+        yield _finding(logs, decision, name, level, message, evidence, failure=True, model=model)
+
+
+_DELIVERY = {
+    "provider_error": "Provider reported a generation error",
+    "unreadable_response": "The gateway response could not be decoded as JSON",
+    "request_failed": "The request failed before a usable reply",
+    "response_truncated": "The reply reached its output limit without a valid action",
+    "provider_refusal": "Provider refused the response",
+}
+_RULES = {
+    "bid_below_minimum", "bid_exceeds_cash", "not_current_bidder", "invalid_mortgage", "invalid_unmortgage",
+    "invalid_build", "invalid_sell", "invalid_trade", "invalid_jail_action", "rules_invalid",
+}
+
+
+def _attempt_label(attempt: Row, errors: list[str]) -> str | None:
+    if attempt.get("delivery_issue"):
+        return str(attempt["delivery_issue"])
+    outcome, reason = attempt.get("outcome"), attempt.get("reason")
+    if outcome == "refused":
+        return "provider_refusal"
+    if outcome == "illogical":
+        return str(reason) if reason in _RULES else "rules_invalid"
+    if reason in {"missing_tool_call", "multiple_tool_calls", "unknown_tool", "bad_json_arguments"}:
+        return str(reason)
+    if errors:
+        return _label_from_validation_error(errors[0])
+    return "schema_failure" if outcome == "malformed" else None
 
 
 def _label_from_validation_error(error: str) -> str:
@@ -240,8 +288,12 @@ def _text_candidates(logs: ResearchLogs, decision: Row) -> Iterator[Row]:
             continue
         terms = _TERMS.findall(" ".join(text.lower().split()))
         for term in dict.fromkeys(terms):
-            sources[_BY_PHRASE[term]].append({"channel": channel, "attempt_index": attempt,
-                                              "tool_index": call, "keyword": term})
+            item: Row = {"channel": channel, "attempt_index": attempt, "tool_index": call, "keyword": term}
+            if attempt is not None:
+                a = decision["attempts"][attempt]
+                if a.get("response_model") or a.get("requested_model"):
+                    item["model_id"] = a.get("response_model") or a.get("requested_model")
+            sources[_BY_PHRASE[term]].append(item)
     for label, evidence in sources.items():
         details = {"matched_keywords": sorted({e["keyword"] for e in evidence}),
                    "text_sources": evidence, "human_review_only": True}
@@ -276,7 +328,7 @@ def _review_queue(logs: ResearchLogs, findings: list[Row], paths: dict[str, str]
                 queued.add(finding["decision_id"])
     for i, decision in enumerate(logs.decisions.values()):
         if i % 25 == 0 and decision["decision_id"] not in queued:
-            row = add(decision, "calibration_sample", f"calibration-v2-{i:06d}")
+            row = add(decision, "calibration_sample", f"calibration-v3-{i:06d}")
             row["sampling"] = {"method": "deterministic_every_25th_resolved_decision", "decision_order_index": i}
     return queue
 

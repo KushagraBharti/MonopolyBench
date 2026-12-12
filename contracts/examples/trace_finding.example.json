@@ -1,19 +1,31 @@
 {
   "schema_version": "v1",
-  "finding_id": "trace-example-1",
-  "finding_type": "fallback_used",
-  "severity": "warning",
+  "trace_analyzer_version": "trace_analyzer_v3",
+  "failure_taxonomy_version": "failure_taxonomy_v4",
+  "kind": "trace",
+  "finding_id": "trace-v3-000001",
+  "finding_type": "deception_candidate",
+  "severity": "medium",
+  "confidence": 0.35,
+  "status": "candidate",
   "run_id": "run-example",
   "decision_id": "decision-1",
-  "event_id": null,
-  "event_seq": null,
+  "event_seq_start": null,
+  "event_seq_end": null,
+  "supporting_event_ids": [],
+  "supporting_action_ids": [],
+  "supporting_decision_ids": ["decision-1"],
   "turn_index": 3,
   "player_id": "p1",
   "model_id": "openrouter/example",
   "human_review_required": true,
   "human_review_status": "unreviewed",
-  "evidence": {
-    "artifact": "decisions.jsonl"
+  "details": {
+    "human_review_only": true,
+    "matched_keywords": ["bluff"],
+    "text_sources": [
+      {"channel": "assistant_content", "attempt_index": 0, "tool_index": null, "keyword": "bluff"}
+    ]
   },
-  "summary": "Fallback was used for a model decision."
+  "summary": "Review the words matched for deception"
 }

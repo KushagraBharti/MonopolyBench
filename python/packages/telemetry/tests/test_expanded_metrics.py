@@ -91,7 +91,8 @@ def _make_saved_game(saved: Path) -> Path:
     start = dict(header, phase="decision_started")
     end = dict(header, phase="decision_resolved", applied=True, final_action=action, latency_ms=0,
                attempts=[{"outcome": "refused", "validation_errors": ["Provider refused"], "call_id": "c0"},
-                         {"outcome": "valid", "call_id": "c1"}],
+                         {"outcome": "valid", "call_id": "c1", "requested_model": "alternate",
+                          "raw_response": {"model": "alternate-2026"}}],
                emitted_event_ids=[proposal])
     write_jsonl(run / "decisions.jsonl", [start, start, end])
     write_jsonl(run / "usage_attempts.jsonl", [
@@ -170,7 +171,10 @@ def _check_archive(saved: Path, out: Path) -> None:
     assert (a["cost"], a["known_cost_subtotal"], a["missing_cost_calls"]) == ("", "1.75", "1")
     assert (a["credit_plus_byok"], a["known_credit_plus_byok_subtotal"], a["missing_credit_plus_byok_calls"]) == (
         "", "0.5", "1")
-    assert [c["credit_plus_byok"] for c in _csv(tables / "per_call_usage.csv")] == ["0.5", "0.0", ""]
+    calls = _csv(tables / "per_call_usage.csv")
+    assert [c["credit_plus_byok"] for c in calls] == ["0.5", "0.0", ""]
+    assert [(c["resolver_outcome"], c["response_model_id"]) for c in calls] == [
+        ("refused", ""), ("valid", "alternate-2026"), ("", "")]
     assert (a["fallback_model_calls"], a["fallback_model_cost"], a["retry_attempts"]) == ("1", "1.25", "1")
     assert (a["input_tokens"], a["known_input_tokens_subtotal"], a["unlinked_calls"]) == ("", "12", "1")
     states = [s for s in _csv(tables / "state_by_turn_player.csv") if s["player_id"] == "A"]
@@ -210,6 +214,9 @@ def _check_archive(saved: Path, out: Path) -> None:
     cloud.write_bytes(valid)
     calls = saved / "run/usage_attempts.jsonl"
     ledger = calls.read_bytes()
+    calls.write_bytes(ledger.replace(b"alternate", b"other"))
+    with pytest.raises(ValueError, match="conflicting requested_model_id"):
+        module.export_archive(saved, bad, plots=False)
     rows = [json.loads(line) for line in ledger.splitlines()]
     rows[-1]["player_id"] = "B"  # only the interrupted call conflicts with the seat
     write_jsonl(calls, rows)
