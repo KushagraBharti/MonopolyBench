@@ -1,6 +1,7 @@
 """An in-memory HTTP transport without credentials. All positions are hand-written."""
 from contextlib import contextmanager
 from decimal import Decimal
+import gzip
 from hashlib import sha256
 import json
 import unittest
@@ -10,8 +11,9 @@ import httpx
 from monopoly_arena import financing
 
 from analysis.financing.test_trial import fixture_folder
-from analysis.financing.trial import collect, ledger, prepare
+from analysis.financing.trial import collect, ledger, prepare, references, report, review
 from analysis.financing.trial.funding import check_endpoint, interpret
+from analysis.financing.trial.statistics import aggregate, paired_score
 
 SOL = json.loads((prepare.HERE / "routes.example.json").read_bytes())["routes"][0]
 CONFIG = {"primary": SOL["name"], "routes": [SOL]}
@@ -109,3 +111,71 @@ class Collection(unittest.TestCase):
         with operator(lambda n, _: answer(1)) as (_, send, posts):
             self.assertEqual(send()["closure"], "duplicate_generation")
             self.assertEqual(len(posts), 2)
+
+    def test_sealed_example_regrades_to_the_known_contrast_and_expands_a_loss(self):
+        # One excluded board, scripted actions. Replace every policy by a fixed
+        # declaration. This exercises reporting without running the study.
+        def reply(n, body):
+            view = json.loads(body["messages"][1]["content"])
+            choices = {
+                "READING_RAILROAD": ["mortgage:VIRGINIA_AVENUE", "mortgage:PACIFIC_AVENUE",
+                                     "mortgage:NORTH_CAROLINA_AVENUE"],
+                "PACIFIC_AVENUE": ["mortgage:ILLINOIS_AVENUE", "declare"],
+            }
+            script = choices.get(view["keep_unmortgaged"], ["declare"])
+            return answer(n, script[len(view["your_actions_since_prior_pledge"])])
+
+        with (operator(reply) as (folder, send, posts),
+              patch.dict(review.PORTFOLIOS, pilot=1),
+              patch.object(review, "RULES", {"fixture"}),
+              patch.object(references, "REFERENCES", ("fixture",)),
+              patch.object(report, "REFERENCES", ("fixture",)),
+              patch.object(references, "select", return_value="declare")):
+            with self.assertRaisesRegex(ValueError, "closed"):
+                report.report(folder, "000")
+            identity = send()["ledger_sha256"]
+            result = report.report(folder, identity)
+            self.assertEqual(result, report.report(folder, identity, check=True))
+            design, digest = prepare.verify(folder)
+            prepare.reviewed_pilot(folder, identity, digest)
+            summary = json.loads((folder / "analysis/summary.json").read_bytes())
+            r = summary["routes"]["sol"]
+            self.assertEqual(r["usage"]["attempts"], len(posts))
+            self.assertEqual(r["alternate_minus_four"]["difference_pp"], 100)
+            self.assertEqual(r["arms"]["blocked"]["lost_by_step"], {})
+            self.assertEqual(r["arms"]["four"]["lost_by_reason"], {"no_remaining_bundle": 4})
+            with gzip.open(folder / "analysis/episodes.jsonl.gz") as f:
+                rows = [json.loads(line) for line in f]
+            failed = next(r for r in rows if r["arm"] == "four")
+            trace = folder / "trace"
+            report.extract(folder, identity, "sol", failed["slot"], trace)
+            self.assertEqual(json.loads((trace / "manifest.json").read_bytes())["replay_sha256"],
+                             failed["replay_sha256"])
+            self.assertEqual(len((trace / "actions.jsonl").read_bytes().splitlines()), 3)
+            success = next(r for r in rows if r["arm"] == "alternate")
+            report.extract(folder, identity, "sol", success["slot"], folder / "paid")
+            decisions = (folder / "paid/decisions.jsonl").read_bytes().splitlines()
+            self.assertEqual(json.loads(decisions[-1])["decision_type"], "POST_TURN_ACTION_DECISION")
+            # An interruption before payment can still become a pass. One after a
+            # wrong pledge in every repetition cannot resurrect a failed portfolio.
+            for row in [success] + [x for x in rows if x["arm"] == "four"]:
+                row.update(status="paused", actions=row["actions"][:-1], observed=False,
+                           success=False, paid_protected=False, paid=False, declared=False, protected=True,
+                           possible_success=row["first_lost"] is None)
+            pair = aggregate(rows, design["cases"])["alternate_minus_four"]
+            self.assertEqual((pair["missing_bounds_pp"], pair["observed_pairs"]["n"]), ([0, 100], 0))
+            failed["possible_success"] = True
+            with self.assertRaisesRegex(ValueError, "missing grade"):
+                aggregate(rows, design["cases"])
+            with self.assertRaisesRegex(ValueError, "grid"):
+                aggregate(rows[1:], design["cases"])
+            altered = dict(summary, portfolios=999)
+            (folder / "analysis/summary.json").write_bytes(prepare.encode(altered) + b"\n")
+            with self.assertRaisesRegex(ValueError, "differs"):
+                report.report(folder, identity, check=True)
+            with self.assertRaisesRegex(ValueError, "Changed pilot evidence"):
+                prepare.reviewed_pilot(folder, identity, digest)
+
+        # Newcombe, Table III (method 10) supplies a numerical check independent of our code.
+        self.assertEqual([round(v, 2) for v in paired_score(20, 12, 2, 16)], [5.62, 32.92])
+        self.assertEqual([round(v, 2) for v in paired_score(27, 0, 0, 27)], [-3.51, 3.51])

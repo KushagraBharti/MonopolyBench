@@ -51,12 +51,36 @@ A missing receipt retains its full reservation, even if the process died before 
 
 A completed schedule or a billing stop seals the phase automatically. A deliberate early termination is irreversible. To abandon a paused phase run `"$P" -B -m "$T.collect" close "$R/pilot"`. Record the closed ledger digest in a separate location. The database keeps raw data private. Its hash detects subsequent changes only in comparison with this independent record.
 
-## Confirmation
+## Grade a closed phase
 
-Only after complete pilot closure, offline replay, review of raw pilot failures and a decision to keep the protocol unchanged, set `PILOT` to the reviewed pilot ledger digest. Reconcile spending. Set `CAP` to the separately authorized cumulative ceiling. Use the same root, source and configuration.
+The following offline commands apply to both phases. Use the SHA-256 recorded at closure as `LEDGER`. Start with `PHASE=pilot`. After confirmation repeat this section with `PHASE=confirm` and that phase's digest. Run `grade` once, preserve the printed manifest hash separately, then use `verify` to reproduce all output bytes in a temporary directory. Keep the original Python, zlib and source versions.
 
 ```sh
-"$P" -B -m "$T.prepare" draw "$R" --phase confirm
+PHASE=pilot
+D="$R/$PHASE"
+"$P" -B -m "$T.report" grade "$D" --ledger-sha256 "${LEDGER:?}"
+"$P" -B -m "$T.report" verify "$D" --ledger-sha256 "${LEDGER:?}"
+"$P" -B analysis/financing/trial/review.py "$D/analysis/review.zip"
+```
+
+- Start at `analysis/report.md`. Check both directions of the length contrast and the missing-outcome bounds. The primary route, paired tables, uncapped scores, movement, usage and cost reconciliation are in `summary.json`. A missing receipt is distinct from a recorded transport failure. `observed_sum` excludes missing values. A missing measurement leaves `total` null. Reasoning and completion counts may overlap.
+- `episodes.jsonl.gz` contains one row per scheduled episode including unstarted slots. `attempts.jsonl.gz` lists physical attempts, keyed by route, zero-based schedule slot and step. `references.jsonl.gz` contains deterministic controls once per display. Read `review_queue.json` for failures, attempts with missing observations, a separate list of unstarted slots and seeded samples of ordinary and blocked cases.
+- The local ZIP contains the full cases, schedule, routes under aliases with model and endpoint, board, action traces and a standalone checker. Its comparisons use no engine, provider library or main grader. The checker verifies arithmetic, design constraints, stopping, schedule coverage and paired counts. It cannot authenticate which actor supplied a trace, the randomness of the draw or the provenance of the historical exclusions. Keep this ZIP private until separate release approval. The receipt ledger, exact prompts, replies, generation IDs and charges stay outside it.
+
+Review raw failures and a sample of ordinary responses. For each attempted slot choose `ROUTE` and `SLOT` from the queue. A trace destination must be new.
+
+```sh
+"$P" -B -m "$T.report" extract "$D" --ledger-sha256 "${LEDGER:?}" --route "${ROUTE:?}" --slot "${SLOT:?}" --out "$D/traces/$ROUTE-$SLOT"
+```
+
+Inspect the events, applied actions, engine decisions, original request and reply bytes, then the snapshots. The supplied prior pledge has no respondent request. A post-payment decision may appear at the end but receives no reply. Reconstruct the opening from the saved debt fixture and `game.Position`. A normal seed-only game replay cannot install its special starting cash and deeds. A response missing after a crash has a reservation and metadata only.
+
+## Confirmation
+
+Only after complete pilot closure, verified analysis, review of raw pilot failures and a decision to keep the protocol unchanged, set `PILOT` to the reviewed pilot ledger digest. The draw checks the sealed pilot files. Human review and permission remain separate. Reconcile spending. Set `CAP` to the separately authorized cumulative ceiling. Use the same root, source and configuration.
+
+```sh
+"$P" -B -m "$T.prepare" draw "$R" --phase confirm --accept-pilot "${PILOT:?}"
 "$P" -B -m "$T.prepare" verify "$R/confirm"
 "$P" -B -m "$T.collect" freeze "$R/confirm" --routes "$R/routes.json" --accept-pilot "${PILOT:?}" --ceiling-usd "${CAP:?}"
 ```
@@ -68,4 +92,4 @@ Review and obtain approval of the **new** plan digest. Set `CONFIRM_PLAN` to tha
 "$P" -B -m "$T.collect" status "$R/confirm"
 ```
 
-The confirmation draw excludes the sibling pilot automatically. The operator checks the pilot ledger again and includes its spend. A failed draw or substantive amendment requires a documented new protocol, fresh pilot and all applicable exclusions. Do not pool phases.
+Repeat [grading](#grade-a-closed-phase) with the confirmation ledger. The confirmation draw excludes the sibling pilot automatically. The operator checks the pilot ledger again and includes its spend. A failed draw or substantive amendment requires a documented new protocol, fresh pilot and all applicable exclusions. Do not pool phases.

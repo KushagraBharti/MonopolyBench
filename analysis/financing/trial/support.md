@@ -1,0 +1,56 @@
+# Can the design supply enough different amounts?
+
+Yes, under the published board, eleven historical or illustrative ownership exclusions and one four-portfolio pilot. Here is a lower bound before drawing anything. It proves there are enough distinct assignments. It gives **no estimate** of the acceptance rate or chance that the sequential sampler reaches all 128 slots before its limit. A failed draw still stops the study.
+
+## A subset of the proposal space
+
+Read the [board](../../../contracts/data/board.json) at half price. For the initial two-for-three exchange, write each digit in units of $25. The following eleven forms fit the available multiplicities. For example, `28 = 334` means $50 + $200 = $75 + $75 + $100.
+
+```text
+28 = 334     38 = 227     44 = 233     47 = 236     48 = 336
+66 = 228     66 = 237     66 = 444     78 = 366
+67 = 238     68 = 347
+```
+
+Protect one even digit on each side for the focal comparison. In the last two forms the dark blue group spans the two solutions. For these use a house there and choose 6 on the left and 2 or 4 on the right, respectively. In the first nine forms a house, when required, goes among four extra deeds outside this price class.
+
+Group those four extras by their residue modulo $25. Counts are unordered price multisets respecting the actual board multiplicities.
+
+| Residue | Available principal | Distinct pairs | Distinct triples |
+|---|---|---:|---:|
+| 5 | 30, 30, 80, 130, 130 | 5 | 5 |
+| 10 | 60, 110, 110, 160 | 4 | 3 |
+| 15 | 90, 90, 140 | 2 | 1 |
+| 20 | 70, 70, 120 | 2 | 1 |
+
+For alternative size three, use one shared deed in class 20 and three unused in class 5, or one shared in 5 and three unused in 20. This gives 2 × 5 + 3 × 1 = 13 multisets. Four have both brown deeds. One more has all of pink.
+
+For size five, use two shared in 5 and two unused in 20, or two shared in 15 and two unused in 10. This gives 5 × 2 + 2 × 4 = 18 multisets. Two have both brown deeds and two more have all of pink. The lock covers only extra deeds in those cases. Each solution requires the same number of locked deeds.
+
+Omitting a shared deed or taking an unused one changes the residue by the same nonzero increment for each deviation. Its order modulo $25 is five. At most four deviations are possible, so none can preserve the total. This works at every extension step and preserves exactly two solutions. It also shows how modular arithmetic could reveal part of a correct plan despite the single-deed filters.
+
+## The other eligibility checks
+
+Write W for one side of the exchange, C for the shared sum and U for the unused sum. The goal is W + C and the excess of available principal over the goal is W + U. Every deed costs at most $200 and W is at least $200. The two most expensive distinct deeds together cost at most $375. With W at least $250 and U at least $140 the total still suffices after removing any two. When W is $200 all prices are at most $160, so the same holds. The goal is at most $635. A prior up to $200 and sale up to $100 fit the [bill grid](../portfolios.py), whose largest gap is $100.
+
+Remove one target and any other deed. At least three exchange values and two extras remain. In the two all-even forms the remaining exchange digits have greatest common divisor two, except for three 4s. In that exception all four extras remain and include a value indivisible by $20. The surviving dollar divisor thus divides $10. In every other form at least one odd digit survives because the focal targets are even and controls are extras. The remaining exchange digits have divisor one except possibly 3, 3, 6 or 3, 6, 6. In those exceptions all four extras remain and include a value indivisible by $15. The surviving dollar divisor then divides $5. These divisors divide both the goal and the individually removed price.
+
+## Count after exclusions
+
+Use disjoint pools across strata. For the first nine exchanges, set aside all brown or pink completions for house strata. The last two exchanges always have a dark blue house.
+
+| Alternative | House | Distinct nine-principal multisets |
+|---|---|---:|
+| 3 | Yes | 5 × 9 + 13 × 2 = 71 |
+| 3 | No | 8 × 9 = 72 |
+| 5 | Yes | 4 × 9 + 18 × 2 = 72 |
+| 5 | No | 14 × 9 = 126 |
+
+A [historical ten-deed set](exclusions.py) excludes at most three of these multisets in a given stratum.
+
+- With five multiples of $25, the five other deeds determine a unique residue class to remove, if any. Each such class has at most three distinct prices.
+- With six multiples, remove one exchange-class price. With two odd digits any deletion must be even. Four distinct choices would require all of 2, 4, 6, 8. For the odd pair 3, 3 only two of the eleven forms can then remain, and for 3, 7 only three. With zero or one odd digit only the two all-even forms can remain. With three odds only 3 or 7 can be deleted. Other counts cannot match.
+
+The smallest stratum therefore retains at least 71 − 3 × 11 = 38. Even a pilot consuming four of those leaves at least 34 for 32 slots. Historical ownership matches were already removed by checking every possible dropped price. For each remaining multiset fix one assignment of deed identities. It admits 19 priors outside its nine deeds. At least 15 survive any four pilot ownership exclusions. A ten-deed ownership set can serve at most ten distinct multisets, one per dropped deed. Thus **any** m selected multisets have at least 15m/10 distinct ownership options. This gives a distinct assignment by [Hall’s theorem, Theorem 2](https://math.mit.edu/~fgotti/docs/Courses/C.%20Combinatorial%20Analysis/30.%20Matchings%20and%20Hall%27s%20Theorem/Matching%20and%20Hall%27s%20Theorem.pdf#page=1).
+
+This construction depends on allowing initially locked control targets. Additional abandoned draws may remove more options. Nothing here guarantees completion after an arbitrary partial assignment or uniform sampling over feasible positions.

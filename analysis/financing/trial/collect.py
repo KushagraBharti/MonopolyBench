@@ -7,6 +7,7 @@ from decimal import Decimal
 from hashlib import sha256
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 from monopoly_arena import financing
@@ -15,7 +16,7 @@ from . import ledger
 from .design import MAX_STEPS, display
 from .funding import HISTORICAL_USD, check_routes, interpret, money, require, unique_object
 from .game import Position
-from .prepare import ROOT, digest, encode, private_root, publish, verify
+from .prepare import ROOT, checksum, digest, encode, private_root, publish, verify
 
 
 @dataclass
@@ -25,6 +26,7 @@ class Account:
     held: Decimal = Decimal(0)
     generations: set = field(default_factory=set)
     statuses: Counter = field(default_factory=Counter)
+    replay: Any = field(default_factory=sha256)
 
     def enter(self, result):
         self.attempted += 1
@@ -59,6 +61,7 @@ def walk(db, design, plan, *, sender=None, limit=None, observe=None):
         item = display(design["cases"][cell["case"]], cell)
         episode = f'{route["name"]}-{slot}'
         position = Position(item, episode)
+        previous = account.attempted
         records = []
         while not stop and not position.state["terminal"]:
             step = len(position.history)
@@ -85,25 +88,25 @@ def walk(db, design, plan, *, sender=None, limit=None, observe=None):
             result = interpret(route, view["legal_actions"], status, raw, error, account.generations)
             account.enter(result)
             if observe:
-                records.append((row, raw, result))
+                records.append((row, body, raw, result))
             if result.held or result.status == "over_reserve":
                 stop = result.status
                 break
             if result.action is None:
                 break
             position.apply(result.action)
+        replay = position.commitment() if account.attempted > previous else None
+        if replay:
+            account.replay.update(replay)
         if observe:
-            observe(slot, cell, route, position, records, stop)
+            observe(slot, cell, route, position, records, stop, replay)
     require(next(existing, None) is None, "Extra record after budget, failure or final slot")
+    closure = db.execute("SELECT reason, replay FROM closure").fetchone()
+    if closure:
+        expected = "paused" if closure["reason"] == "operator_stop" else closure["reason"]
+        require((stop or "complete") == expected and closure["replay"] == account.replay.hexdigest(),
+                "Closure does not match engine replay")
     return account, stop or "complete"
-
-
-def checksum(path):
-    h = sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def starting_cost(folder, config, accepted, opening=None):
@@ -129,6 +132,7 @@ def freeze(folder, config, ceiling, accepted=None, opening=None):
     folder = private_root(folder)
     check_routes(config)
     design, design_sha = verify(folder)
+    require(design["record"]["accepted_pilot"] == accepted, "Pilot approval does not match the draw")
     if folder.name == "pilot" and design["record"]["parents"]:
         require(opening is not None, "Reconcile all earlier study costs and unresolved holds first")
     if folder.name == "confirm":
@@ -175,13 +179,11 @@ def operate(folder, mode, *, approved=None, ceiling=None, limit=None):
         with (financing.client() if sending else nullcontext()) as client:
             sender = ledger.Sender(db, client, plan["config"]["routes"]) if sending else None
             account, reason = walk(db, design, plan, sender=sender, limit=limit)
-        if closed:
-            require(reason == closed or (reason == "paused" and closed == "operator_stop"),
-                    "Closure does not match recorded prefix")
-        elif mode == "close" or (sending and reason != "paused"):
+        if not closed and (mode == "close" or (sending and reason != "paused")):
             closed = "operator_stop" if reason == "paused" else reason
             with db:
-                db.execute("INSERT INTO closure VALUES (1, ?, ?)", (closed, ledger.utc()))
+                db.execute("INSERT INTO closure VALUES (1, ?, ?, ?)",
+                           (closed, ledger.utc(), account.replay.hexdigest()))
         result = {"plan_sha256": identity, "closure": closed, "state": closed or reason,
                   "prior_usd": plan["prior_usd"], "cumulative_ceiling_usd": plan["ceiling_usd"],
                   **account.report()}

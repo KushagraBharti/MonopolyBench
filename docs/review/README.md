@@ -4,7 +4,7 @@
 
 ## Prospective test of changing only the protected deed
 
-The [new protocol](../../analysis/financing/trial/protocol.md) separates evidence already collected from **unrun** work. It holds the opening finances and legal menu fixed, changes which deed must be kept, and balances three versus four and five versus four mortgages. Two more instructions allow either solution or neither. No one has attempted these new items. The old portfolios below are development evidence.
+The [new protocol](../../analysis/financing/trial/protocol.md) separates evidence already collected from **unrun** work. It holds the opening finances and legal menu fixed, changes which deed must be kept, and balances three versus four and five versus four mortgages. Two more instructions allow either solution or neither. The [operator guide](../../analysis/financing/trial/README.md) covers authorizations, exact commands, accounting, replay and the independent reviewer package. No new study items have been drawn. The old portfolios below are development evidence.
 
 For an offline software check from the repository root, use the locked Python workspace. These commands create no study cases and contact no models.
 
