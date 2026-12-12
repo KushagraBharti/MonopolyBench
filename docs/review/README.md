@@ -16,7 +16,7 @@ python/.venv/bin/python -B -m analysis.financing.trial.prepare plan
 MB_TEST_MODE=1 python/.venv/bin/python -B -m unittest discover -s analysis/financing -v
 ```
 
-For a future closed collection, [verify and export the review queue once](trace_profile.md). The software fixture compares every expanded file before and after compression.
+For a future closed collection, [verify and export the review queue once](trace_profile.md). The software fixture compares every expanded file before and after compression. The [request accounting profile](usage_profile.md) separately measures time and peak memory for the largest planned metadata stream.
 
 ## What changed
 
