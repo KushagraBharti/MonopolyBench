@@ -53,10 +53,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
     let failures = 0
     polledCommit.current = null
 
-    const game = useGameStore.getState()
-    game.resetLogs()
-    // resetLogs marks the previous run stopped; a revisited run must not be suppressed.
-    useGameStore.setState({ stoppedRunId: null })
+    useGameStore.getState().resetLogs(null)
 
     const project = (view: CloudView) => {
       if (view.snapshot && (polledCommit.current === null || view.commit >= polledCommit.current)) {
@@ -102,8 +99,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
             delete views[id]
             return { views }
           })
-          useGameStore.getState().resetLogs()
-          useGameStore.setState({ stoppedRunId: null })
+          useGameStore.getState().resetLogs(null)
           setConnection('closed')
           setError('Live updates unavailable: the server could not find this game.')
           return

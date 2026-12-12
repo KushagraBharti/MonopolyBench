@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getApiBaseUrl, getWsUrl, WsClient } from '@/net/ws';
-import { useGameStore } from '@/state/store';
+import { useGameStore, type RunStatusPlayer } from '@/state/store';
 import { Board } from '@/components/board/Board';
 import { BoardEffectsLayer } from '@/components/board/BoardEffectsLayer';
 import { PlayerStackPanel } from '@/components/panels/PlayerStackPanel';
@@ -21,6 +21,7 @@ export const LiveBenchPage = () => {
   const pushEvent = useGameStore((state) => state.pushEvent);
   const setRunStatus = useGameStore((state) => state.setRunStatus);
   const setEventHighlight = useGameStore((state) => state.setEventHighlight);
+  const highlights = useGameStore((state) => state.ui);
   const snapshot = useGameStore((state) => state.snapshot);
   const connection = useGameStore((state) => state.connection);
   const runStatus = useGameStore((state) => state.runStatus);
@@ -55,7 +56,9 @@ export const LiveBenchPage = () => {
 
   useEffect(() => {
     let active = true;
+    let timer: number;
     const fetchStatus = async () => {
+      const previous = useGameStore.getState().runStatus;
       try {
         const res = await fetch(`${apiBase}/run/status`);
         if (!res.ok) return;
@@ -65,17 +68,12 @@ export const LiveBenchPage = () => {
           run_id: string | null;
           turn_index: number | null;
           connected_clients: number;
-          players?: {
-            player_id: string;
-            name: string;
-            model_display_name: string;
-            openrouter_model_id: string;
-            reasoning?: {
-              effort?: string;
-            };
-          }[];
+          players?: RunStatusPlayer[];
         };
-        if (!active) return;
+        // A control action or new connection can supersede an in-flight poll.
+        const current = useGameStore.getState().runStatus;
+        if (!active || current.running !== previous.running || current.paused !== previous.paused ||
+            (current.runId !== previous.runId && current.runId !== data.run_id)) return;
         setRunStatus({
           running: data.running,
           paused: data.paused ?? false,
@@ -85,14 +83,15 @@ export const LiveBenchPage = () => {
           players: data.players ?? [],
         });
       } catch {
-        if (!active) return;
+        // Keep the last known status through transient connection loss.
+      } finally {
+        if (active) timer = window.setTimeout(fetchStatus, 2500);
       }
     };
     fetchStatus();
-    const interval = window.setInterval(fetchStatus, 2500);
     return () => {
       active = false;
-      window.clearInterval(interval);
+      window.clearTimeout(timer);
     };
   }, [apiBase, setRunStatus]);
 
@@ -107,12 +106,11 @@ export const LiveBenchPage = () => {
     highlightTimerRef.current = window.setTimeout(() => {
       setEventHighlight(null);
     }, 1400);
-    return () => {
-      if (highlightTimerRef.current) {
-        window.clearTimeout(highlightTimerRef.current);
-      }
-    };
   }, [latestEvent, setEventHighlight]);
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+  }, []);
 
   const isConnected = connection.status === 'connected';
   const runBadgeLabel = runState;
@@ -195,8 +193,15 @@ export const LiveBenchPage = () => {
           }}
         />
 
-        <Board spaces={snapshot?.board || []} className="relative z-10 aspect-square w-full min-w-[34rem] max-w-[min(100%,calc(100vh-2rem))] lg:min-w-0" />
-        <BoardEffectsLayer />
+        <Board
+          spaces={snapshot?.board ?? []}
+          players={snapshot?.players ?? []}
+          activePlayerId={snapshot?.active_player_id ?? null}
+          phase={snapshot?.phase}
+          highlightState={highlights}
+          className="relative z-10 aspect-square w-full min-w-[34rem] max-w-[min(100%,calc(100vh-2rem))] lg:min-w-0"
+        />
+        <BoardEffectsLayer key={logResetId} />
       </main>
 
       <aside className="z-20 flex w-full flex-col border-t-2 border-black bg-white shadow-[-4px_0_16px_rgba(0,0,0,0.06)] lg:h-full lg:w-[21rem] lg:border-l-2 lg:border-t-0 2xl:w-[23rem]">

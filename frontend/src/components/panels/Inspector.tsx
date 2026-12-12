@@ -111,7 +111,6 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
     if (!inspectorFocus) return null;
     if (inspectorFocus.decisionId) return `Decision ${inspectorFocus.decisionId}`;
     if (inspectorFocus.eventId) return `Event ${inspectorFocus.eventId}`;
-    if (inspectorFocus.eventIndex !== undefined) return `Event #${inspectorFocus.eventIndex}`;
     return null;
   }, [inspectorFocus]);
 

@@ -31,7 +31,6 @@ export type RunStatus = {
 export type UiState = {
   deedHighlight: number | null
   eventHighlight: number[] | null
-  decisionHighlight: number[] | null
 }
 
 export type InspectorTab = 'snapshot' | 'last' | 'stream' | 'raw' | 'llm_io'
@@ -39,7 +38,6 @@ export type InspectorTab = 'snapshot' | 'last' | 'stream' | 'raw' | 'llm_io'
 export type InspectorFocus = {
   decisionId?: string
   eventId?: string
-  eventIndex?: number
 } | null
 
 export type StoreState = {
@@ -65,7 +63,6 @@ export type StoreState = {
   setRunStatus: (status: Partial<RunStatus>) => void
   setDeedHighlight: (index: number | null) => void
   setEventHighlight: (indices: number[] | null) => void
-  setDecisionHighlight: (indices: number[] | null) => void
   setInspectorOpen: (open: boolean) => void
   setInspectorTab: (tab: InspectorTab) => void
   setInspectorFocus: (focus: InspectorFocus) => void
@@ -73,21 +70,27 @@ export type StoreState = {
   setLlmIoSelectedAttempt: (attempt: number | null) => void
   setLlmIoCompareMode: (enabled: boolean) => void
   setLlmIoCompareAttempts: (attemptA: number | null, attemptB: number | null) => void
-  resetEvents: () => void
-  resetLogs: () => void
+  resetLogs: (stoppedRunId?: string | null) => void
 }
 
 const MAX_EVENTS = 200
-// Drop late updates from a stopped run to keep the UI cleared after Stop.
-const shouldIgnoreRunUpdate = (
-  state: StoreState,
-  runId: string | null | undefined
-): boolean => {
-  if (!runId) return false
-  return state.stoppedRunId === runId
+const clearedView = {
+  snapshot: null,
+  previousSnapshot: null,
+  events: [],
+  ui: { deedHighlight: null, eventHighlight: null },
+  inspectorOpen: false,
+  inspectorTab: 'snapshot' as const,
+  inspectorFocus: null,
+  llmIoSelectedDecisionId: null,
+  llmIoSelectedAttempt: null,
+  llmIoCompareMode: false,
+  llmIoCompareAttemptA: null,
+  llmIoCompareAttemptB: null,
 }
 
 export const useGameStore = create<StoreState>((set) => ({
+  ...clearedView,
   connection: { status: 'connecting' },
   runStatus: {
     runId: null,
@@ -96,61 +99,24 @@ export const useGameStore = create<StoreState>((set) => ({
     paused: false,
     connectedClients: 0,
     players: [],
-    lastUpdatedAt: undefined,
   },
-  snapshot: null,
-  previousSnapshot: null,
-  events: [],
-  ui: {
-    deedHighlight: null,
-    eventHighlight: null,
-    decisionHighlight: null,
-  },
-  inspectorOpen: false,
-  inspectorTab: 'snapshot',
-  inspectorFocus: null,
-  llmIoSelectedDecisionId: null,
-  llmIoSelectedAttempt: null,
-  llmIoCompareMode: false,
-  llmIoCompareAttemptA: null,
-  llmIoCompareAttemptB: null,
   stoppedRunId: null,
   logResetId: 0,
-  setStatus: (status, error) =>
-    set(() => ({
-      connection: { status, lastError: error },
-    })),
-  setSnapshot: (snapshot) =>
-    set((state) => {
-      if (shouldIgnoreRunUpdate(state, snapshot.run_id)) {
-        return {}
-      }
-      const prevRunId = state.snapshot?.run_id
-      const prevTurn = state.snapshot?.turn_index ?? null
-      const isNewRun = prevRunId !== undefined && prevRunId !== snapshot.run_id
-      const isRestart =
-        prevRunId === snapshot.run_id && prevTurn !== null && prevTurn > 0 && snapshot.turn_index === 0
-      const shouldReset = (isNewRun || isRestart) && snapshot.run_id !== 'idle'
-      return {
-        previousSnapshot: shouldReset ? null : state.snapshot,
-        snapshot,
-        events: shouldReset ? [] : state.events,
-      }
-    }),
-  pushEvent: (event) =>
-    set((state) => {
-      if (shouldIgnoreRunUpdate(state, event.run_id)) {
-        return {}
-      }
-      const isGameStart = event.type === 'GAME_STARTED'
-      const nextEvents = isGameStart ? [event] : [event, ...state.events]
-      if (nextEvents.length > MAX_EVENTS) {
-        nextEvents.pop()
-      }
-      return {
-        events: nextEvents,
-      }
-    }),
+  setStatus: (status, error) => set({ connection: { status, lastError: error } }),
+  setSnapshot: snapshot => set(state => {
+    const previous = state.snapshot
+    if (state.stoppedRunId === snapshot.run_id || snapshot === previous) return state
+    if (previous && (snapshot.run_id !== previous.run_id || (previous.turn_index > 0 && snapshot.turn_index === 0))) {
+      return { ...clearedView, snapshot, logResetId: state.logResetId + 1 }
+    }
+    return { previousSnapshot: previous, snapshot }
+  }),
+  pushEvent: event => set(state => {
+    if (state.stoppedRunId === event.run_id) return state
+    const events = event.type === 'GAME_STARTED' ? [event] : [event, ...state.events]
+    if (events.length > MAX_EVENTS) events.pop()
+    return { events }
+  }),
   setRunStatus: (status) =>
     set((state) => {
       const nextRunStatus = {
@@ -166,67 +132,20 @@ export const useGameStore = create<StoreState>((set) => ({
           nextRunning && nextRunId && nextRunId !== state.stoppedRunId ? null : state.stoppedRunId,
       }
     }),
-  setDeedHighlight: (index) =>
-    set((state) => ({
-      ui: { ...state.ui, deedHighlight: index },
-    })),
-  setEventHighlight: (indices) =>
-    set((state) => ({
-      ui: { ...state.ui, eventHighlight: indices },
-    })),
-  setDecisionHighlight: (indices) =>
-    set((state) => ({
-      ui: { ...state.ui, decisionHighlight: indices },
-    })),
-  setInspectorOpen: (open) =>
-    set(() => ({
-      inspectorOpen: open,
-    })),
-  setInspectorTab: (tab) =>
-    set(() => ({
-      inspectorTab: tab,
-    })),
-  setInspectorFocus: (focus) =>
-    set(() => ({
-      inspectorFocus: focus,
-    })),
-  setLlmIoSelectedDecisionId: (decisionId) =>
-    set(() => ({
-      llmIoSelectedDecisionId: decisionId,
-    })),
-  setLlmIoSelectedAttempt: (attempt) =>
-    set(() => ({
-      llmIoSelectedAttempt: attempt,
-    })),
-  setLlmIoCompareMode: (enabled) =>
-    set(() => ({
-      llmIoCompareMode: enabled,
-    })),
-  setLlmIoCompareAttempts: (attemptA, attemptB) =>
-    set(() => ({
-      llmIoCompareAttemptA: attemptA,
-      llmIoCompareAttemptB: attemptB,
-    })),
-  resetEvents: () => set(() => ({ events: [] })),
-  resetLogs: () =>
-    set((state) => ({
-      events: [],
-      snapshot: null,
-      previousSnapshot: null,
-      ui: {
-        deedHighlight: null,
-        eventHighlight: null,
-        decisionHighlight: null,
-      },
-      inspectorOpen: false,
-      inspectorTab: 'snapshot',
-      inspectorFocus: null,
-      llmIoSelectedDecisionId: null,
-      llmIoSelectedAttempt: null,
-      llmIoCompareMode: false,
-      llmIoCompareAttemptA: null,
-      llmIoCompareAttemptB: null,
-      stoppedRunId: state.runStatus.runId ?? state.snapshot?.run_id ?? null,
-      logResetId: state.logResetId + 1,
-    })),
+  setDeedHighlight: deedHighlight => set(state => ({ ui: { ...state.ui, deedHighlight } })),
+  setEventHighlight: eventHighlight => set(state => ({ ui: { ...state.ui, eventHighlight } })),
+  setInspectorOpen: inspectorOpen => set({ inspectorOpen }),
+  setInspectorTab: inspectorTab => set({ inspectorTab }),
+  setInspectorFocus: inspectorFocus => set({ inspectorFocus }),
+  setLlmIoSelectedDecisionId: llmIoSelectedDecisionId => set({ llmIoSelectedDecisionId }),
+  setLlmIoSelectedAttempt: llmIoSelectedAttempt => set({ llmIoSelectedAttempt }),
+  setLlmIoCompareMode: llmIoCompareMode => set({ llmIoCompareMode }),
+  setLlmIoCompareAttempts: (llmIoCompareAttemptA, llmIoCompareAttemptB) =>
+    set({ llmIoCompareAttemptA, llmIoCompareAttemptB }),
+  // Cloud navigation clears presentation state without suppressing a revisited run.
+  resetLogs: stoppedRunId => set(state => ({
+    ...clearedView,
+    stoppedRunId: stoppedRunId === undefined ? state.runStatus.runId ?? state.snapshot?.run_id ?? null : stoppedRunId,
+    logResetId: state.logResetId + 1,
+  })),
 }))

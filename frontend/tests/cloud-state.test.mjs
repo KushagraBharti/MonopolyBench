@@ -1,9 +1,30 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { liveQuery, mergeCloudView, useCloudStore } from '../src/state/cloud.ts'
+import { useGameStore } from '../src/state/store.ts'
 
 const event = (seq, run_id = 'run-a') => ({ seq, run_id, type: 'TURN_STARTED', payload: {} })
 const message = (overrides = {}) => ({ job_id: 'job-a', run_id: 'run-a', commit_seq: 5, recovery_generation: 0, reset: false, snapshot: { run_id: 'run-a', turn_index: 2 }, events: [event(1)], ...overrides })
+
+test('a new run clears stale highlights and inspector evidence, and Stop rejects late updates', () => {
+  const game = useGameStore.getState()
+  const snapshot = { run_id: 'run-b', turn_index: 0 }
+  game.setSnapshot(message().snapshot)
+  game.pushEvent(event(1))
+  game.setDeedHighlight(6)
+  game.setLlmIoSelectedDecisionId('old')
+  game.setSnapshot(snapshot)
+  const next = useGameStore.getState()
+  assert.equal(next.ui.deedHighlight, null)
+  assert.equal(next.llmIoSelectedDecisionId, null)
+  assert.equal(next.previousSnapshot, null)
+  assert.deepEqual(next.events, [])
+  game.resetLogs()
+  game.setSnapshot(snapshot)
+  game.pushEvent(event(2, 'run-b'))
+  assert.equal(useGameStore.getState().snapshot, null)
+  assert.deepEqual(useGameStore.getState().events, [])
+})
 
 test('duplicate commits, lower commits and older recovery generations cannot roll back the view', () => {
   const current = mergeCloudView(undefined, message({ recovery_generation: 2 }))
