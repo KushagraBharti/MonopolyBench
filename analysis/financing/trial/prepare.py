@@ -1,5 +1,6 @@
 """Prepare private materials offline. Only 'draw' issues a new seed."""
 import argparse
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -84,13 +85,35 @@ def publish(path, obj):
             os.link(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
+    sync_directory(path.parent)
+    return digest(raw)
+
+
+def sync_directory(path):
     if os.name == "posix":
-        fd = os.open(path.parent, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
-    return digest(raw)
+
+
+@contextmanager
+def staged_directory(destination):
+    """Publish a complete, nonempty directory. Concurrent publishers cannot replace it."""
+    if os.path.lexists(destination):
+        raise FileExistsError(destination)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as tmp:
+        stage = Path(tmp)
+        yield stage
+        if not any(stage.iterdir()):
+            raise ValueError("Empty publication")
+        sync_directory(stage)
+        if os.path.lexists(destination):
+            raise FileExistsError(destination)
+        stage.rename(destination)
+        sync_directory(destination.parent)
 
 
 def sources():
@@ -273,17 +296,17 @@ def prepare(root, phase, exclude=(), carry=(), accepted=None, *, on_commit=None)
         excluded.update(withheld(pilot))
     for previous in copies.values():
         excluded.update(withheld(previous))
-    folder.mkdir(parents=True, exist_ok=False, mode=0o700)
-    if copies:
-        (folder / "parents").mkdir(mode=0o700)
-        for identity, old in copies.items():
-            if publish(folder / "parents" / f"{identity}.json", old) != identity:
-                raise ValueError("Retained parent changed")
-    record = {"schema": PROTOCOL, "seed": secrets.token_hex(32), "phase": phase, "accepted_pilot": accepted,
-              "allocation": secrets.token_hex(allocation_bytes(phase)),
-              "excluded": sorted(excluded), "parents": sorted(parents), "revision": revision(),
-              "python": platform.python_version(), "sources": sources()}
-    identity = publish(folder / "draw.json", record)
+    with staged_directory(folder) as stage:
+        if copies:
+            (stage / "parents").mkdir(mode=0o700)
+            for identity, old in copies.items():
+                if publish(stage / "parents" / f"{identity}.json", old) != identity:
+                    raise ValueError("Retained parent changed")
+        record = {"schema": PROTOCOL, "seed": secrets.token_hex(32), "phase": phase, "accepted_pilot": accepted,
+                  "allocation": secrets.token_hex(allocation_bytes(phase)),
+                  "excluded": sorted(excluded), "parents": sorted(parents), "revision": revision(),
+                  "python": platform.python_version(), "sources": sources()}
+        identity = publish(stage / "draw.json", record)
     if on_commit:
         on_commit(identity)
     return complete(folder, record)
