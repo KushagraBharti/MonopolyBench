@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 import json
 from typing import Any
 from urllib.parse import urlparse
@@ -8,12 +9,51 @@ from urllib.parse import urlparse
 from fastapi import WebSocket
 
 from monopoly_arena.job_store import JobStore
+from monopoly_telemetry.writer_jsonl import decode_json
 from .auth import Auth, COOKIE
+from .job_views import committed_snapshot
 from .ws_protocol import stream_until_disconnect
 
 
-def _batch(store: JobStore, job: dict[str, Any], commit: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
-    snapshot = json.loads((store.root / commit["snapshot_path"]).read_bytes()) if commit["snapshot_path"] else None
+def _event_end(commit: dict[str, Any], name: str) -> tuple[int, int]:
+    end = json.loads(commit["offsets_json"]).get(name, {}).get("bytes", 0)
+    last = commit["last_event_seq"]
+    if type(end) is not int or end < 0 or type(last) is not int or last < -1 or (end == 0) != (last == -1):
+        raise ValueError("Invalid committed event boundary")
+    return end, last
+
+
+def _events(data: bytes, run_id: str, first: int, last: int, *, tail: int | None = None) -> list[dict[str, Any]]:
+    if data and not data.endswith(b"\n"):
+        raise ValueError("Incomplete committed event record")
+    lines = data.splitlines()
+    if tail is not None:
+        lines = lines[-tail:]
+    if len(lines) != last - first + 1:
+        raise ValueError("Committed event count differs from the ledger")
+    events = []
+    for index, line in enumerate(lines, first):
+        event = decode_json(line)
+        if not isinstance(event, dict) or event.get("run_id", run_id) != run_id:
+            raise ValueError("Invalid event in committed run")
+        seq = event.get("seq", event.get("event_seq"))
+        if type(seq) is not int or seq != index:
+            raise ValueError("Committed event sequence has a gap")
+        events.append(event)
+    return events
+
+
+def _snapshot(store: JobStore, run_id: str, commit: dict[str, Any]) -> dict[str, Any] | None:
+    if not commit["snapshot_path"]:
+        return None
+    snapshot = committed_snapshot(store, run_id, commit["snapshot_path"], commit.get("snapshot_sha256"))
+    if snapshot is None:
+        raise ValueError("Invalid committed snapshot")
+    return snapshot
+
+
+def _batch(job: dict[str, Any], commit: dict[str, Any], snapshot: dict[str, Any] | None,
+           events: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "schema_version": "v2", "job_id": job["job_id"], "run_id": job["run_id"],
         "commit_seq": commit["commit_seq"], "recovery_generation": commit["recovery_generation"],
@@ -28,9 +68,10 @@ def _initial_view(store: JobStore, job: dict[str, Any], cutoff: int, limit: int)
         raise RuntimeError("Committed backfill has a gap")
     commit = rows[0]
     name = f"runs/{job['run_id']}/events.jsonl"
-    end = json.loads(commit["offsets_json"]).get(name, {}).get("bytes", 0)
+    end, last = _event_end(commit, name)
+    snapshot = _snapshot(store, job["run_id"], commit)
     if not end:
-        return _batch(store, job, commit, [])
+        return _batch(job, commit, snapshot, [])
 
     # Read backwards from the committed byte count, never physical EOF. Find one
     # extra newline so the first retained record is whole before decoding UTF-8.
@@ -46,8 +87,8 @@ def _initial_view(store: JobStore, job: dict[str, Any], cutoff: int, limit: int)
             chunks.append(chunk)
             newlines += chunk.count(b"\n")
             end = start
-    lines = b"".join(reversed(chunks)).splitlines()
-    return _batch(store, job, commit, [json.loads(line) for line in lines[-limit:]])
+    events = _events(b"".join(reversed(chunks)), job["run_id"], max(0, last + 1 - limit), last, tail=limit)
+    return _batch(job, commit, snapshot, events)
 
 
 def committed_batches(store: JobStore, job: dict[str, Any], cursor: int, through: int | None = None) -> list[dict[str, Any]]:
@@ -55,18 +96,37 @@ def committed_batches(store: JobStore, job: dict[str, Any], cursor: int, through
     if not rows:
         return []
     name = f"runs/{job['run_id']}/events.jsonl"
-    prior = store.rows("SELECT offsets_json FROM commits WHERE job_id=? AND commit_seq=?", (job["job_id"], rows[0]["commit_seq"]-1))
-    start = json.loads(prior[0]["offsets_json"]).get(name, {}).get("bytes", 0) if prior else 0
+    start, last = 0, -1
+    if cursor:
+        prior = store.rows("SELECT offsets_json,last_event_seq FROM commits WHERE job_id=? AND commit_seq=?",
+                           (job["job_id"], cursor))
+        if not prior:
+            raise ValueError("Missing reconnect boundary")
+        start, last = _event_end(prior[0], name)
     batches = []
-    for commit in rows:
-        end = json.loads(commit["offsets_json"]).get(name, {}).get("bytes", 0)
-        events = []
-        if end > start:
-            with (store.root / name).open("rb") as handle:
-                handle.seek(start)
-                events = [json.loads(line) for line in handle.read(end-start).splitlines()]
-        batches.append(_batch(store, job, commit, events))
-        start = end
+    # Scan one bounded page forward. Artifact-only commits reuse the previous
+    # checkpoint and must leave both event boundaries unchanged.
+    with ExitStack() as page:
+        stream = snapshot = previous = None
+        for seq, commit in enumerate(rows, cursor + 1):
+            end, final = _event_end(commit, name)
+            if commit["commit_seq"] != seq or end < start:
+                raise ValueError("Committed backfill has a gap")
+            data = b""
+            if end > start:
+                if stream is None:
+                    stream = page.enter_context((store.root / name).open("rb"))
+                    stream.seek(start)
+                data = stream.read(end - start)
+                if len(data) != end - start:
+                    raise ValueError("Incomplete committed event stream")
+            events = _events(data, job["run_id"], last + 1, final)
+            key = commit["snapshot_path"], commit.get("snapshot_sha256")
+            if key != previous:
+                snapshot = _snapshot(store, job["run_id"], commit)
+                previous = key
+            batches.append(_batch(job, commit, snapshot, events))
+            start, last = end, final
     return batches
 
 

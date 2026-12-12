@@ -53,6 +53,17 @@ test('first visit bounds oversized history, then reconnect and recovery retain t
   assert.equal(recovered.snapshot, initial.snapshot)
   assert.deepEqual(recovered.events.slice(-4).map(e => e.seq), [599, 600, 601, 602])
   assert.deepEqual(Object.fromEntries(new URLSearchParams(liveQuery(recovered))), { after: '7', generation: '1' })
+  // An incomplete delivery must leave the reconnect URL on the last verified commit.
+  const resumed = { commit_seq: 8, recovery_generation: 1, last_event_seq: 604, events: [event(603), event(604)] }
+  for (const damage of [{ events: [] }, { events: [event(604)] }, { last_event_seq: 605 }, { commit_seq: 9 }]) {
+    assert.equal(mergeCloudView(recovered, message({ ...resumed, ...damage })), recovered)
+  }
+  const complete = mergeCloudView(recovered, message(resumed))
+  assert.deepEqual(complete.events.slice(-3).map(e => e.seq), [602, 603, 604])
+  const receipt = mergeCloudView(complete, message({ ...resumed, commit_seq: 9, events: [] }))
+  assert.equal(liveQuery(receipt), 'after=9&generation=1')
+  assert.deepEqual(receipt.events, complete.events)
+  assert.equal(mergeCloudView(undefined, message({ last_event_seq: 1, events: [] })), undefined)
 })
 
 test('stale commits, older generations and foreign data never update either job panel', () => {

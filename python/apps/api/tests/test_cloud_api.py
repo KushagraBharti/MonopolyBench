@@ -284,6 +284,25 @@ def test_live_tail_opens_at_one_committed_boundary_then_streams_normally(setup_c
         for commit in (2, 3, 4):
             assert socket.receive_json()["commit_seq"] == commit
 
+    # Polling must not promote a different board while the stream retries.
+    checkpoint = store.root / journal.last()["snapshot_path"]
+    raw = checkpoint.read_bytes()
+    for damaged in (raw.replace(b'"turn_index":2', b'"turn_index":9'), None):
+        if damaged is None:
+            checkpoint.unlink()
+        else:
+            checkpoint.write_bytes(damaged)
+        with client.websocket_connect(url + "?tail=1") as socket:
+            assert socket.receive_json()["type"] == "HELLO"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            assert closed.value.code == 1013
+        detail = client.get(f"/api/jobs/{job_id}").json()
+        assert detail["snapshot"] is None and detail["snapshot_kind"] == "committed"
+        assert client.get("/api/dashboard?view=cards").json()["recent_jobs"][0]["turn_index"] is None
+    checkpoint.write_bytes(raw)
+    assert client.get(f"/api/jobs/{job_id}").json()["snapshot"] == snapshot
+
 
 @pytest.fixture
 def journaled(setup_client):
@@ -291,6 +310,43 @@ def journaled(setup_client):
     job = store.create_job(run_config(42, "history", max_turns=5), kind="smoke", key="history")
     journal = Journal(store, job["job_id"], store.claim(job["job_id"]))
     return client, f"/api/jobs/{job['job_id']}", JournalRunFiles.create(journal, job["run_id"])
+
+
+def test_reconnect_resumes_at_last_complete_commit_after_event_repair(journaled):
+    client, base, files = journaled
+    files.write_event({"seq": 0})
+    events = [{"seq": i, "run_id": "history"} for i in (1, 2)]
+    with files.journal.transition("advance"):
+        for event in events:
+            files.write_event(event)
+    url = "wss://testserver" + base + "/ws"
+    resume = "?after=1&generation=0"
+    data = files.events_path.read_bytes()
+    first, second, _ = data.splitlines(keepends=True)
+
+    def rejected(query):
+        with client.websocket_connect(url + query) as socket:
+            assert socket.receive_json()["type"] == "HELLO"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            assert closed.value.code == 1013
+
+    # No bytes, one valid record, missing LF, duplicate sequence and a mixed run.
+    for bad in (first, first + second, data[:-1], data.replace(b'"seq":1', b'"seq":2'),
+                data.replace(b'history', b'another')):
+        files.events_path.write_bytes(bad)
+        rejected(resume)
+        rejected("?tail=2")
+    files.events_path.write_bytes(data)
+    with files.journal.transition("metadata"):
+        pass
+    with client.websocket_connect(url + resume) as socket:
+        assert socket.receive_json()["type"] == "HELLO"
+        recovered, unchanged = socket.receive_json(), socket.receive_json()
+        assert recovered["events"] == events and recovered["commit_seq"] == 2
+        assert unchanged["commit_seq"] == 3 and unchanged["last_event_seq"] == 2 and not unchanged["events"]
+    files.journal.store.execute("DELETE FROM commits WHERE job_id=? AND commit_seq=2", (files.journal.job_id,))
+    rejected(resume)
 
 
 def test_decision_pages_and_artifacts_only_expose_committed_bytes(journaled):

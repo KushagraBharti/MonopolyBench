@@ -1,6 +1,7 @@
 """Read current jobs and their latest committed boards in one ledger snapshot."""
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from typing import Any
@@ -8,6 +9,19 @@ from typing import Any
 from monopoly_arena.budget import read_job_spending
 from monopoly_arena.job_store import JobStore
 from monopoly_engine import Engine
+from monopoly_telemetry.writer_jsonl import decode_json
+
+
+def committed_snapshot(store: JobStore, run_id: str, path: str, digest: str | None) -> dict[str, Any] | None:
+    """Only present the board published for this run. A damaged board is unavailable."""
+    try:
+        raw = (store.root / path).read_bytes()
+        if digest and hashlib.sha256(raw).hexdigest() != digest:
+            return None
+        board = decode_json(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return board if isinstance(board, dict) and board.get("run_id") == run_id else None
 
 
 def allowed_actions(status: str) -> list[str]:
@@ -53,7 +67,7 @@ def read_jobs(
     with store.connect() as db:
         db.execute("BEGIN")
         rows = [dict(row) for row in db.execute(f"""
-            SELECT jobs.*, commits.commit_seq, commits.snapshot_path
+            SELECT jobs.*, commits.commit_seq, commits.snapshot_path, commits.snapshot_sha256
             FROM jobs LEFT JOIN commits ON commits.rowid=(
                 SELECT rowid FROM commits WHERE job_id=jobs.job_id ORDER BY commit_seq DESC LIMIT 1
             ) WHERE {where}""", params)]
@@ -80,8 +94,8 @@ def read_jobs(
         job["cost"] = costs[job_id]
         job["pauses"] = pauses.get(job_id, [])
         job["allowed_actions"] = allowed_actions(job["status"])
-        path = job.pop("snapshot_path")
-        job["snapshot"] = json.loads((store.root / path).read_bytes()) if path else _preview(job["config"])
+        path, digest = job.pop("snapshot_path"), job.pop("snapshot_sha256")
+        job["snapshot"] = committed_snapshot(store, job["run_id"], path, digest) if path else _preview(job["config"])
         job["snapshot_kind"] = "committed" if path else "initial_preview"
         job["budget"] = budgets[job_id]
         job["commit_seq"] = job["commit_seq"] or 0
