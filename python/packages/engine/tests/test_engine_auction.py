@@ -62,6 +62,8 @@ def test_auction_bid_updates_high_bid() -> None:
         "action": "bid_auction",
         "args": {"bid_amount": 5},
     }
+    for invalid_bid in (True, 5.5, "5"):
+        assert engine.validate_action_for_decision({**action, "args": {"bid_amount": invalid_bid}})
     _, events, next_decision, _ = engine.apply_action(action)
 
     assert engine.state.auction is not None

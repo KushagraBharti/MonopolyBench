@@ -41,6 +41,9 @@ def test_trade_happy_path_accept_transfers_cash_and_property() -> None:
             "request": {"cash": 0, "properties": ["BALTIC_AVENUE"], "get_out_of_jail_cards": 0},
         },
     }
+    for invalid_cash in (None, True, 1.5, "100"):
+        offer = {**action["args"]["offer"], "cash": invalid_cash}
+        assert engine.validate_action_for_decision({**action, "args": {**action["args"], "offer": offer}})
     _, propose_events, trade_decision, _ = engine.apply_action(action)
     assert trade_decision is not None
     assert trade_decision["decision_type"] == "TRADE_RESPONSE_DECISION"

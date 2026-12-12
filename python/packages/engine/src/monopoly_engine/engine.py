@@ -47,6 +47,11 @@ MAX_TRADE_EXCHANGES_CAP = 200
 MAX_AUCTION_ACTIONS_CAP = 1000
 
 
+def _integer(value: Any) -> bool:
+    """JSON Schema integer values exclude booleans and fractional numbers."""
+    return type(value) is int or (type(value) is float and value.is_integer())
+
+
 class Engine:
     def __init__(
         self,
@@ -324,7 +329,6 @@ class Engine:
                     turn_index=self.state.turn_index,
                     rolled_double=False,
                 )
-                snapshot = self.get_snapshot()
                 if move_decision is not None:
                     self.state.phase = "AWAITING_DECISION"
                     self._pending_decision = move_decision
@@ -349,7 +353,7 @@ class Engine:
                             turn_index=self.state.turn_index,
                         )
                     )
-                    return self.state, events, move_decision, snapshot
+                    return self.state, events, move_decision, self.get_snapshot()
                 next_decision = self._maybe_start_post_turn_decision(
                     events,
                     player,
@@ -1732,8 +1736,10 @@ class Engine:
     def _parse_trade_bundle(self, payload: dict[str, Any], *, field_name: str) -> TradeBundle:
         if not isinstance(payload, dict):
             raise ValueError(f"Invalid trade bundle for {field_name}.")
+        if not _integer(payload.get("cash")) or not _integer(payload.get("get_out_of_jail_cards")):
+            raise ValueError("Trade cash and jail card counts must be integers.")
         cash = int(payload.get("cash", 0))
-        properties = payload.get("properties", [])
+        properties = payload.get("properties")
         cards = int(payload.get("get_out_of_jail_cards", 0))
         if cash < 0 or cards < 0:
             raise ValueError("Trade bundle values must be non-negative.")
@@ -2711,6 +2717,8 @@ class Engine:
         raw_plan = args.get(field_name)
         if not isinstance(raw_plan, list):
             raise ValueError("Invalid plan payload.")
+        if not raw_plan:
+            raise ValueError(f"Empty {field_name.removesuffix('_plan')} plan.")
         plan: list[dict[str, Any]] = []
         for item in raw_plan:
             if not isinstance(item, dict):
@@ -2720,7 +2728,7 @@ class Engine:
             count = item.get("count")
             if not isinstance(kind, str):
                 raise ValueError("Invalid building kind.")
-            if not isinstance(count, int) or count <= 0:
+            if type(count) is not int or count <= 0:
                 raise ValueError("Invalid building count.")
             space_index = self._space_index_from_key(space_key)
             if space_index is None:
@@ -3216,7 +3224,7 @@ class Engine:
         if action.get("decision_id") != decision["decision_id"]:
             return "Decision id mismatch"
         allowed = {entry["action"] for entry in decision.get("legal_actions", [])}
-        if action.get("action") not in allowed:
+        if not isinstance(action.get("action"), str) or action.get("action") not in allowed:
             return "Action not legal for decision"
         action_name = action.get("action")
         player = self._find_player(str(decision.get("player_id")))
@@ -3273,10 +3281,9 @@ class Engine:
                 return "Missing bid_amount"
             if self.state.auction is None:
                 return "No active auction"
-            try:
-                bid_amount = int(args.get("bid_amount", 0))
-            except (TypeError, ValueError):
+            if not _integer(args["bid_amount"]):
                 return "Invalid bid_amount"
+            bid_amount = int(args["bid_amount"])
             min_next_bid = self.state.auction.current_high_bid + 1
             if bid_amount < min_next_bid:
                 return "Bid below minimum"

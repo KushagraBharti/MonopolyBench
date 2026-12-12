@@ -13,16 +13,17 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     entries: list[dict[str, Any]] = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{path.name}:{line_number}: invalid JSON") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError(f"{path.name}:{line_number}: expected an object")
-        entries.append(parsed)
+    with path.open(encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path.name}:{line_number}: invalid JSON") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{path.name}:{line_number}: expected an object")
+            entries.append(parsed)
     return entries
 
 
