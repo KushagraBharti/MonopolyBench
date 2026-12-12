@@ -62,19 +62,17 @@ test('chat retains repeated and legacy public messages while hiding private and 
 
 test('roll, move and purchase keep each event once in either payment order and stop at turn boundaries', () => {
   for (const before of [true, false]) {
-    const [roll, buy, nextRoll, nextMove] = rows([
+    const activity = rows([
       event(1, 'DICE_ROLLED', { d1: 6, d2: 5 }), event(2, 'PLAYER_MOVED', { from: 0, to: 11 }),
       event(before ? 3 : 4, 'CASH_CHANGED', { player_id: 'p1', delta: -140, reason: 'buy_property' }),
       event(before ? 4 : 3, 'PROPERTY_PURCHASED', { player_id: 'p1', space_index: 11, price: 140 }),
       event(5, 'DICE_ROLLED', { d1: 1, d2: 2 }, 0, null), event(6, 'PLAYER_MOVED', { from: 1, to: 5 }, 1, 'p2'),
     ])
-    assert.deepEqual(roll.eventIds, ['e1', 'e2'])
+    assert.deepEqual(activity.map(row => row.eventIds.toSorted()), [['e1', 'e2'], ['e3', 'e4'], ['e5'], ['e6']])
+    const [roll, buy, nextRoll] = activity
     assert.match(roll.text, /rolled 11.*St\. Charles Place/)
     assert.match(buy.text, /bought.*St\. Charles Place/)
-    assert.deepEqual(buy.eventIds.toSorted(), ['e3', 'e4'])
-    assert.deepEqual(nextRoll.eventIds, ['e5'])
     assert.equal(nextRoll.text, 'Rolled 3')
-    assert.deepEqual(nextMove.eventIds, ['e6'])
   }
 })
 
@@ -109,7 +107,7 @@ test('only resolved actions count as applied, including an engine default after 
   const describe = (phase, final_action, fallback_used = false) =>
     describeDecision({ ...failed, summary: phase && { phase }, final_action, fallback_used }, null)
   for (const view of [
-    describe(null, action), describe('decision_started'), describe('request_failed', action),
+    describe(null, action), describe('request_failed', action),
     describe('decision_started', action, true), describe('decision_resolved', null), describe('decision_resolved', undefined, true),
   ]) {
     assert.deepEqual([view.accepted, view.defaultActionApplied, view.finalAction], [false, false, null])

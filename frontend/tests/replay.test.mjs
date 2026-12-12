@@ -29,8 +29,8 @@ test('a repeated legacy finding ID still opens the right queued evidence and dec
   assert.equal(checkpoint(names, { turn_index: 10000 }), names[3])
   const filtered = filterSteps(view, 'Trace')
   assert.deepEqual(filtered, [steps[0], steps[2]])
-  assert.equal(neighbors(filtered, steps[1]).next, steps[2])
-  assert.equal(neighbors(filtered, steps[1]).prev, steps[0])
+  const { prev, next } = neighbors(filtered, steps[1])
+  assert.deepEqual([prev, next], filtered)
   assert.deepEqual(filterSteps(view, 'Failures'), [])
 })
 
