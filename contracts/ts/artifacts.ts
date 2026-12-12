@@ -395,6 +395,8 @@ export interface ModelCard {
   model_id: string;
   benchmark_version: string;
   scoring_version?: string | null;
+  failure_taxonomy_version?: string;
+  trace_analyzer_version?: string;
   prompt_pipeline: PromptPipelineMarker & Record<string, unknown>;
   decisions?: {
     total_decisions: number;
@@ -404,7 +406,16 @@ export interface ModelCard {
   };
   usage: Record<string, unknown>;
   performance: Record<string, unknown>;
-  behavior: Record<string, unknown> & { failure_taxonomy_counts?: Record<string, number> };
+  behavior: Record<string, unknown> & {
+    failure_taxonomy_counts?: Record<string, number>;
+    failure_sources?: {
+      failure_taxonomy_version: string;
+      trace_analyzer_version: string;
+      run_count: number;
+      by_finding_type: Record<string, number>;
+    }[];
+    missing_failure_run_ids?: string[];
+  };
   failures?: Record<string, unknown>;
   [key: string]: unknown;
 }
