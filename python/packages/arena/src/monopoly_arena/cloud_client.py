@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import os
+from pathlib import Path
 import time
 from typing import Any
 import uuid
@@ -154,26 +155,48 @@ class CloudClient(OpenRouterClient):
                 cost["cost_status"], time.time(), call_id))
 
     async def get_generation(self, generation_id: str) -> OpenRouterResult:
+        # A provider ID alone is not a physical call key. Only the successful
+        # POST at this decision and stage can own the lookup, including on replay.
+        stage = (self.job_id, self.decision_id, self.stage - 1, generation_id)
         result = await super().get_generation(generation_id)
-        payload = result.response_json if result.ok and isinstance(result.response_json, dict) else {}
-        data = payload.get("data", payload)
-        if isinstance(data, dict) and data:
-            calls = self.store.rows("SELECT call_id,is_byok,usage_cost,upstream_cost,total_cost,cost_status FROM calls WHERE job_id=? AND generation_id=? AND cost_status!='unknown'", (self.job_id, generation_id))
-            for call in calls:
-                # Fill only what the completion omitted; never replace a reported value.
-                current = (None if call["is_byok"] is None else bool(call["is_byok"]), call["usage_cost"], call["upstream_cost"])
-                cost = call_cost({"is_byok": current[0], "cost": current[1],
-                                  "cost_details": {"upstream_inference_cost": current[2]}}, generation=data)
-                # Persist any change, including a known charge that BYOK evidence makes unknown.
-                if (cost["is_byok"], cost["usage_cost"], cost["upstream_cost"], cost["total_cost"], cost["cost_status"]) != (*current, call["total_cost"], call["cost_status"]):
-                    self.store.execute("UPDATE calls SET is_byok=?,usage_cost=?,upstream_cost=?,total_cost=?,cost_status=? WHERE call_id=?",
-                                       (cost["is_byok"], cost["usage_cost"], cost["upstream_cost"], cost["total_cost"], cost["cost_status"], call["call_id"]))
+        if not result.ok:
+            return result
+        calls = self.store.rows("""SELECT call_id,is_byok,usage_cost,upstream_cost,total_cost,cost_status FROM calls
+            WHERE job_id=? AND decision_id=? AND resolver_stage=? AND generation_id=?
+            AND state='responded' AND cost_status!='unknown'""", stage)
+        if not calls:
+            return result
+        call, = calls
+        cost = call_cost({
+            "is_byok": None if call["is_byok"] is None else bool(call["is_byok"]),
+            "cost": call["usage_cost"], "cost_details": {"upstream_inference_cost": call["upstream_cost"]},
+        }, generation=result.generation_data)
+        fields = ("is_byok", "usage_cost", "upstream_cost", "total_cost", "cost_status")
+        if any(cost[key] != call[key] for key in fields):
+            self.store.execute("UPDATE calls SET is_byok=?,usage_cost=?,upstream_cost=?,total_cost=?,cost_status=? WHERE call_id=?",
+                               (*[cost[key] for key in fields], call["call_id"]))
         return result
 
     async def _get_json(self, **kwargs: Any) -> OpenRouterResult:
-        # Cache metadata observations to make response reuse deterministic.
-        name = hashlib.sha256(encode([self.observation_scope, kwargs]).encode()).hexdigest()
-        path = self.directory.parent / "observations" / f"{name}.json"
+        def observation(scope: object) -> Path:
+            name = hashlib.sha256(encode([scope, kwargs]).encode()).hexdigest()
+            return self.directory.parent / "observations" / f"{name}.json"
+
+        # Catalog and credit observations belong to the job. A generation
+        # receipt belongs to the successful POST at one decision and stage.
+        path = observation(self.observation_scope)
+        if kwargs["path"] == "/generation":
+            legacy = path
+            stage = self.stage - 1
+            path = observation([self.observation_scope, self.decision_id, stage])
+            if not path.exists() and legacy.is_file():
+                owners = self.store.rows("""SELECT decision_id,resolver_stage FROM calls
+                    WHERE job_id=? AND generation_id=? AND state='responded'""",
+                    (self.job_id, kwargs["params"]["id"]))
+                if owners == [{"decision_id": self.decision_id, "resolver_stage": stage}]:
+                    # Pin an unambiguous pre-upgrade observation to its owner
+                    # before another stage can reuse the same generation ID.
+                    atomic_write(path, legacy.read_bytes())
         if path.exists():
             return OpenRouterResult(**decode_json(path.read_bytes()))
         try:

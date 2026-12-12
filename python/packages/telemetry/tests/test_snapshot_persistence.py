@@ -264,7 +264,11 @@ def test_write_usage_artifacts_from_openrouter_actuals(tmp_path) -> None:
                     "latency_ms": 100,
                 },
                 {
-                    "raw_response": {"id": "gen-2", "choices": [{"finish_reason": "tool_calls"}]},
+                    # A saved lookup from another call was marked successful by an older client.
+                    "raw_response": {"id": "gen-2", "choices": [{"finish_reason": "tool_calls"}],
+                                     "openrouter_generation": {"status": "ok", "data": {
+                                         "id": "gen-1", "total_cost": 4, "tokens_prompt": 500,
+                                     }}},
                     "openrouter_request_id": "req-2",
                     "openrouter_status_code": 200,
                     "latency_ms": 200,

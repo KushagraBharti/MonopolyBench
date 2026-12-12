@@ -44,6 +44,14 @@ def generation_id_from_response(response: dict[str, Any]) -> str | None:
     return None
 
 
+def matches_generation(data: dict[str, Any], expected: str | None) -> bool:
+    """Older observations omit the ID. Every ID they do supply must match the request."""
+    return all(
+        isinstance(data[key], str) and data[key] == expected
+        for key in ("id", "generation_id") if key in data
+    )
+
+
 def call_cost(
     usage: dict[str, Any] | None,
     *,

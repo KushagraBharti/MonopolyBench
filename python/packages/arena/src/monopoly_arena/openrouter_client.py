@@ -4,13 +4,13 @@ import asyncio
 import json
 import os
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 
-from monopoly_telemetry.execution_cost import generation_id_from_response
+from monopoly_telemetry.execution_cost import generation_id_from_response, matches_generation
 from monopoly_telemetry.writer_jsonl import decode_json
 
 from .execution_policy import demo_enabled
@@ -28,6 +28,25 @@ class OpenRouterResult:
     request_payload_raw: str | None = None
     response_text: str | None = None
     call_id: str | None = None
+
+    @property
+    def generation_data(self) -> dict[str, Any] | None:
+        payload = self.response_json
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get("data", payload)
+        return data if isinstance(data, dict) else None
+
+    def for_generation(self, generation_id: str) -> OpenRouterResult:
+        """Retain the observation for inspection even when it cannot be used for billing."""
+        if not self.ok:
+            return self
+        data = self.generation_data
+        if not data:
+            return replace(self, ok=False, error="Missing generation data", error_type="invalid_generation")
+        if not matches_generation(data, generation_id):
+            return replace(self, ok=False, error="Generation ID differs from request", error_type="generation_id_mismatch")
+        return self
 
 
 async def read_openrouter_metadata(
@@ -164,11 +183,12 @@ class OpenRouterClient:
         return await self._get_json(path="/credits", auth_required=True)
 
     async def get_generation(self, generation_id: str) -> OpenRouterResult:
-        return await self._get_json(
+        result = await self._get_json(
             path="/generation",
             auth_required=True,
             params={"id": generation_id},
         )
+        return result.for_generation(generation_id)
 
     async def _get_json(
         self,

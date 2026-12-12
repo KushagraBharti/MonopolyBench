@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable
 from monopoly_engine.board import normalize_space_key
 from monopoly_telemetry import RunFiles
 from monopoly_telemetry.writer_jsonl import decode_json
-from monopoly_telemetry.execution_cost import generation_id_from_response, reported_amount, token_count
+from monopoly_telemetry.execution_cost import call_cost, generation_id_from_response, reported_amount, token_count
 
 from .action_validation import validate_action_payload
 from .openrouter_client import OpenRouterResult, is_provider_refusal
@@ -362,10 +362,8 @@ class SharedDecisionResolver:
         response_json = result.response_json
         if not result.ok or not isinstance(response_json, dict):
             return result
-        if not _needs_generation_lookup(response_json):
-            return result
         generation_id = generation_id_from_response(response_json)
-        if generation_id is None:
+        if generation_id is None or not _needs_generation_lookup(response_json):
             return result
         get_generation = getattr(self._openrouter, "get_generation", None)
         if get_generation is None or not await may_request():
@@ -375,7 +373,7 @@ class SharedDecisionResolver:
             generation_result = await asyncio.wait_for(get_generation(generation_id), timeout=timeout)
         except asyncio.TimeoutError:
             return result
-        next_response = _attach_generation_metadata(response_json, generation_result)
+        next_response = _attach_generation_metadata(response_json, generation_result.for_generation(generation_id))
         return replace(result, response_json=next_response)
 
     def ensure_valid_outcome(
@@ -1187,10 +1185,6 @@ def _canonicalize_action_args(
 def _needs_generation_lookup(response_json: dict[str, Any]) -> bool:
     usage_value = response_json.get("usage")
     usage = usage_value if isinstance(usage_value, dict) else {}
-    if not usage:
-        return True
-    if not isinstance(usage.get("cost"), (int, float)) and not isinstance(response_json.get("total_cost"), (int, float)):
-        return True
     native_value = usage.get("native_tokens")
     native = native_value if isinstance(native_value, dict) else {}
     native_fields = (
@@ -1201,7 +1195,17 @@ def _needs_generation_lookup(response_json: dict[str, Any]) -> bool:
         native.get("completion_tokens"),
         native.get("total_tokens"),
     )
-    return not any(isinstance(value, (int, float)) for value in native_fields)
+    if token_count(*native_fields) is None:
+        return True
+    bill = call_cost(usage, raw=response_json)
+    if bill["total_cost"] is None:
+        return True
+    # A reported gateway fee (including zero) can precede the BYOK flag.
+    # Only ask for that flag if the upstream bill could change the total.
+    if bill["is_byok"] is not None:
+        return False
+    upstream = bill["upstream_cost"]
+    return upstream is None or (upstream > 0 and bill["usage_cost"] > 0)
 
 
 def _attach_generation_metadata(
@@ -1209,7 +1213,7 @@ def _attach_generation_metadata(
     generation_result: OpenRouterResult,
 ) -> dict[str, Any]:
     next_response = dict(response_json)
-    generation_data = _generation_data_from_result(generation_result)
+    generation_data = generation_result.generation_data
     generation_payload = {
         "schema_version": "v1",
         "source": "openrouter_generation_endpoint",
@@ -1226,19 +1230,14 @@ def _attach_generation_metadata(
     return next_response
 
 
-def _generation_data_from_result(generation_result: OpenRouterResult) -> dict[str, Any] | None:
-    payload = generation_result.response_json
-    if not isinstance(payload, dict):
-        return None
-    data = payload.get("data")
-    return data if isinstance(data, dict) else payload
-
-
 def _merge_generation_usage(response_json: dict[str, Any], generation_data: dict[str, Any]) -> None:
     usage_value = response_json.get("usage")
     usage = dict(usage_value) if isinstance(usage_value, dict) else {}
     native_value = usage.get("native_tokens")
     native = dict(native_value) if isinstance(native_value, dict) else {}
+    # Preserve completion counts even when the gateway sent the flat aliases.
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        _backfill(native, key, usage.get(f"native_{key}"))
     for counts, prefix in ((usage, ""), (native, "native_")):
         for field in ("prompt", "completion"):
             _backfill(counts, f"{field}_tokens", generation_data.get(f"{prefix}tokens_{field}"))
