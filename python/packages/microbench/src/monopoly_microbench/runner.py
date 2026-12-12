@@ -12,16 +12,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator
 
 from monopoly_arena import OpenRouterClient, build_single_player_config
-from monopoly_arena.decision_resolver import SharedDecisionResolver
-from monopoly_arena.fixture_validation import validate_fixture_action
-from monopoly_arena.prompting import PromptMemory, build_space_key_by_index
+from monopoly_arena.micro_runner import record_micro_run, resolve_micro_decision
+from monopoly_arena.micro_scenarios import require_valid_reference
 from monopoly_telemetry import (
     build_experiment_manifest,
     build_review_cost_aggregate,
     build_run_files,
     usage_calls_jsonl,
     write_experiment_review_artifacts,
-    write_usage_artifacts,
 )
 from monopoly_telemetry.writer_jsonl import append_jsonl, atomic_write_text, read_jsonl_strict, write_jsonl
 
@@ -50,9 +48,6 @@ async def run_scenario(
     openrouter_factory: Callable[[], Any] = OpenRouterClient,
 ) -> dict[str, Any]:
     scenario = load_scenario(config.scenario_id)
-    fixture_errors = validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"])
-    if fixture_errors:
-        raise ValueError(f"Quarantined legacy fixture {config.scenario_id}: {fixture_errors}")
     return await run_fixture(config, scenario, runs_dir=runs_dir, openrouter_factory=openrouter_factory)
 
 
@@ -76,7 +71,10 @@ async def run_fixture(
     runs_dir: Path | None,
     openrouter_factory: Callable[[], Any],
 ) -> dict[str, Any]:
-    """Execute a private copy of a fixture already screened by the caller."""
+    """Execute a private copy. Batch callers screen their entire selection before starting."""
+    if scenario["scenario_id"] != config.scenario_id:
+        raise ValueError("Fixture ID differs from the requested scenario")
+    require_valid_reference(scenario)
     decision = scenario["decision_point"]
     focal_player_id = scenario["focal_player_id"]
     focal_name = next(
@@ -99,43 +97,12 @@ async def run_fixture(
     run_files = micro_run_files(runs_dir or default_runs_dir(), run_id)
     scenario.update(run_id=run_id, prompt_condition=config.prompt_condition)
     decision["run_id"] = decision["state"]["run_id"] = run_id
-    run_files.write_json_artifact(run_files.run_dir / "scenario.json", scenario)
-    run_files.write_snapshot(decision["state"])
-
-    space_keys = build_space_key_by_index()
-
-    async def log_writer(entry: dict[str, Any]) -> None:
-        run_files.write_decision(entry)
-
-    try:
+    with record_micro_run(run_files, scenario):
         async with _managed_client(openrouter_factory) as client:
-            resolver = SharedDecisionResolver(
-                rules_validator=validate_fixture_action,
-                openrouter=client,
-                run_files=run_files,
-                prompt_memory=PromptMemory(space_key_by_index=space_keys),
-                space_key_by_index=space_keys,
-            )
-            outcome = await resolver.resolve_decision(decision=decision, player_config=player_config, log_writer=log_writer)
-            run_files.write_decision(resolver.build_decision_log_entry(
-                decision=decision, player_config=player_config, phase="decision_resolved",
-                action=outcome.action, attempts=outcome.attempts, retry_used=outcome.retry_used,
-                fallback_used=outcome.fallback_used, fallback_reason=outcome.fallback_reason,
-                applied=False, sequence_meta=outcome.sequence_meta,
-            ))
+            outcome, _ = await resolve_micro_decision(decision, player_config, client, run_files)
         if outcome.fallback_used:
             raise RuntimeError(f"Micro model run failed without a valid action: {outcome.fallback_reason or 'fallback_used'}")
         score = score_action(scenario, outcome.action)
-    except (Exception, asyncio.CancelledError) as exc:
-        run_files.write_json_artifact(run_files.run_dir / "failure.json", {
-            "run_id": run_id, "error": str(exc) or type(exc).__name__, "complete": False,
-        })
-        raise
-    finally:
-        # Keep received charges even when cleanup fails. Before decision_started
-        # there is no ledger to certify a zero-cost run (e.g. client setup failed).
-        if run_files.decisions_path.exists():
-            write_usage_artifacts(run_files)
     action = outcome.action
     latency_ms = _latency_from_attempts(outcome.attempts)
     resolution = {

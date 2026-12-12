@@ -10,7 +10,7 @@ import pytest
 from monopoly_arena import OpenRouterResult, build_single_player_config
 from monopoly_arena.decision_resolver import SharedDecisionResolver
 from monopoly_arena.micro_runner import MicroRunner
-from monopoly_arena.micro_scenarios import list_micro_scenarios, load_micro_scenario, validate_micro_scenario
+from monopoly_arena.micro_scenarios import list_micro_scenarios, load_micro_scenario
 from monopoly_arena.prompting import PromptMemory, build_space_key_by_index, build_trade_propose_decision_focus
 from monopoly_telemetry import build_run_files
 
@@ -99,25 +99,13 @@ def _resolver(tmp_path: Path, run_id: str, results: list[OpenRouterResult]) -> t
     return resolver, router
 
 
-def test_micro_scenario_seed_corpus_and_validation() -> None:
-    scenario_ids = {scenario["scenario_id"] for scenario in list_micro_scenarios()}
-    assert len(scenario_ids) == 130
-    assert "auction-illinois-min-raise-red-completion-01" in scenario_ids
-    assert "buy-or-auction-vermont-light-blue-tempo-01" in scenario_ids
-    assert "trade-propose-water-works-for-new-york-01" in scenario_ids
-
-    invalid = load_micro_scenario("buy-or-auction-vermont-light-blue-tempo-01")
-    invalid["focal_player_id"] = "p2"
-    with pytest.raises(ValueError, match="focal_player_id"):
-        validate_micro_scenario(invalid)
-
-
 def test_scenario_reads_isolate_mutation_and_revalidate_edits(tmp_path, monkeypatch) -> None:
     scenario_id = "buy-or-auction-vermont-light-blue-tempo-01"
     source = load_micro_scenario(scenario_id)
     monkeypatch.setattr("monopoly_arena.micro_scenarios.micro_scenarios_dir", lambda: tmp_path)
     path = tmp_path / "legacy.json"
     path.write_text(json.dumps(source))
+    assert list_micro_scenarios() == [source]
     load_micro_scenario(scenario_id)["decision_point"]["player_id"] = "p2"
     assert load_micro_scenario(scenario_id) == source
     path.write_text(json.dumps({**source, "focal_player_id": "p2"}))
@@ -125,69 +113,19 @@ def test_scenario_reads_isolate_mutation_and_revalidate_edits(tmp_path, monkeypa
         load_micro_scenario(scenario_id)
 
 
-def test_shared_decision_resolver_accepts_valid_tool_call_and_writes_artifacts(tmp_path) -> None:
-    scenario = load_micro_scenario("buy-or-auction-vermont-light-blue-tempo-01")
-    decision = scenario["decision_point"]
-    resolver, router = _resolver(tmp_path, "micro-valid", [_tool_call_result("buy_property", {})])
-    decision_logs: list[dict[str, Any]] = []
-
-    async def log_writer(entry: dict[str, Any]) -> None:
-        decision_logs.append(entry)
-
-    outcome = asyncio.run(
-        resolver.resolve_decision(
-            decision=decision,
-            player_config=_player_config(),
-            log_writer=log_writer,
-        )
-    )
-
-    run_files = _run_files(tmp_path, "micro-valid")
-    prompt_prefix = run_files.prompts_dir / f"decision_{decision['decision_id']}"
-
-    assert outcome.action["action"] == "buy_property"
-    assert outcome.retry_used is False
-    assert outcome.fallback_used is False
-    assert len(router.calls) == 1
-    assert len(decision_logs) == 1
-    assert decision_logs[0]["phase"] == "decision_started"
-    assert (prompt_prefix.with_name(f"{prompt_prefix.name}_user.json")).exists()
-    assert (prompt_prefix.with_name(f"{prompt_prefix.name}_parsed.json")).exists()
-    assert (run_files.quality_dir / f"decision_{decision['decision_id']}_request.txt").exists()
-
-
-def test_shared_decision_resolver_retries_after_invalid_tool_call(tmp_path) -> None:
-    scenario = load_micro_scenario("buy-or-auction-vermont-light-blue-tempo-01")
-    decision = scenario["decision_point"]
-    resolver, router = _resolver(
-        tmp_path,
-        "micro-retry",
-        [
-            _tool_call_result("buy_property_invalid", {}),
-            _tool_call_result("buy_property", {}),
-        ],
-    )
-
-    outcome = asyncio.run(
-        resolver.resolve_decision(
-            decision=decision,
-            player_config=_player_config(),
-            log_writer=None,
-        )
-    )
-
-    run_files = _run_files(tmp_path, "micro-retry")
-    retry_prefix = run_files.prompts_dir / f"decision_{decision['decision_id']}_retry1"
-
-    assert outcome.action["action"] == "buy_property"
-    assert outcome.retry_used is True
-    assert outcome.fallback_used is False
-    assert len(router.calls) == 2
-    assert (retry_prefix.with_name(f"{retry_prefix.name}_parsed.json")).exists()
+def test_standalone_runner_screens_the_reference_before_a_provider_call(tmp_path) -> None:
+    scenario = load_micro_scenario("build-red-third-house-kentucky-05")
+    files = _run_files(tmp_path, "quarantined")
+    router = ScriptedOpenRouter([])
+    runner = MicroRunner(scenario=scenario, player_config=_player_config(), run_id=files.run_id,
+                         openrouter=router, run_files=files)
+    with pytest.raises(ValueError, match="Quarantined.*unowned property"):
+        asyncio.run(runner.run())
+    assert not router.calls and not files.decisions_path.exists()
 
 
 def test_post_turn_rejects_multiple_calls_then_accepts_one_mortgage_without_end_turn(tmp_path) -> None:
-    decision = load_micro_scenario("build-red-third-house-kentucky-05")["decision_point"]
+    decision = load_micro_scenario("build-dark-blue-hotel-fame-trap-20")["decision_point"]
     args = {"space_key": "READING_RAILROAD"}
     multiple = _tool_call_result("mortgage_property", args)
     end_turn = _tool_call_result("end_turn", {})
@@ -205,6 +143,8 @@ def test_post_turn_rejects_multiple_calls_then_accepts_one_mortgage_without_end_
     assert second.outcome == "valid" and not second.validation_errors
     assert outcome.action["action"] == "mortgage_property" and outcome.action["args"] == args
     assert outcome.sequence_meta["parsed_tool_calls_count"] == 1
+    retry = _run_files(tmp_path, "post-turn").prompts_dir / f"decision_{decision['decision_id']}_retry1_parsed.json"
+    assert json.loads(retry.read_bytes())["final_action"] == outcome.action
 
 
 def test_trade_propose_focus_handles_non_dict_post_turn_and_options() -> None:
@@ -259,11 +199,12 @@ def test_shared_decision_resolver_uses_deterministic_fallback_after_second_failu
 def test_micro_runner_writes_isolated_artifacts(tmp_path) -> None:
     scenario = load_micro_scenario("buy-or-auction-vermont-light-blue-tempo-01")
     run_files = _run_files(tmp_path, "micro-runner")
+    router = ScriptedOpenRouter([_tool_call_result("buy_property", {})])
     runner = MicroRunner(
         scenario=scenario,
         player_config=_player_config(),
         run_id="micro-runner",
-        openrouter=ScriptedOpenRouter([_tool_call_result("buy_property", {})]),
+        openrouter=router,
         run_files=run_files,
     )
 
@@ -276,8 +217,19 @@ def test_micro_runner_writes_isolated_artifacts(tmp_path) -> None:
     assert summary["scenario_id"] == "buy-or-auction-vermont-light-blue-tempo-01"
     assert (run_files.run_dir / "scenario.json").exists()
     assert (run_files.snapshots_dir / f"turn_{scenario['decision_point']['turn_index']:04d}.json").exists()
-    assert len(decisions_lines) == 2
-    assert len(actions_lines) == 1
+    started, resolved = map(json.loads, decisions_lines)
+    action, = map(json.loads, actions_lines)
+    assert started["phase"] == "decision_started" and resolved["phase"] == "decision_resolved"
+    assert action["action"] == summary["result"]["final_action"] and action["action"]["action"] == "buy_property"
+    assert len(router.calls) == 1 and not summary["result"]["fallback_used"] and not summary["result"]["retry_used"]
+    prefix = "decision_" + started["decision_id"]
+    assert (run_files.prompts_dir / (prefix + "_user.json")).is_file()
+    assert (run_files.prompts_dir / (prefix + "_parsed.json")).is_file()
+    assert (run_files.quality_dir / (prefix + "_request.txt")).is_file()
+    assert run_files.usage_path.is_file()
+    with pytest.raises(FileExistsError):
+        asyncio.run(runner.run())
+    assert len(router.calls) == 1
     assert run_files.run_dir.parts[-2:] == ("micro", "micro-runner")
     assert run_files.quality_dir is not None
     assert run_files.quality_dir.parts[-2:] == ("micro", "micro-runner")
