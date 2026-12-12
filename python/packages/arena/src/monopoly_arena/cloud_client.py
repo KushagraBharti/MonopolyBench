@@ -13,8 +13,8 @@ import uuid
 from monopoly_telemetry.execution_cost import call_cost, generation_id_from_response
 from monopoly_telemetry.writer_jsonl import atomic_write, decode_json
 from .budget import check_budget
-from .execution_policy import OperationalPause, UNKNOWN_PER_DECISION, UNKNOWN_PER_GAME, error_pause
-from .job_store import JobStore, encode
+from .execution_policy import OperationalPause, UNKNOWN_PER_DECISION, UNKNOWN_PER_GAME, error_pause, worker_limits
+from .job_store import JobStore, encode, read_state
 from .openrouter_client import OpenRouterClient, OpenRouterResult
 from .route_validator import validate_route
 
@@ -35,16 +35,8 @@ class CloudClient(OpenRouterClient):
         self.decision_id, self.stage = decision_id, 0
 
     def boundary(self) -> None:
-        job = self.store.job(self.job_id)
-        if self.store.state("account_stop"):
-            raise OperationalPause("account_error")
-        if self.store.state("drain"):
-            raise OperationalPause("drain")
-        if job["status"] in {"paused", "cancelled"}:
-            raise OperationalPause(job["pause_reason"] or "operator")
-        check_budget(self.store, self.job_id)
-        import shutil
-        if shutil.disk_usage(self.store.root).free < float(os.getenv("MB_DISK_RESERVE_GB", "5"))*1e9:
+        check_budget(self.store, self.job_id, check_controls=True)
+        if not worker_limits().has_space(self.store.root):
             raise OperationalPause("storage")
 
     async def create_chat_completion(self, **kwargs: Any) -> OpenRouterResult:
@@ -52,11 +44,15 @@ class CloudClient(OpenRouterClient):
         self.stage += 1
         raw = json.dumps(kwargs, separators=(",", ":"), ensure_ascii=True)
         digest = hashlib.sha256(raw.encode()).hexdigest()
-        previous = self.store.rows("SELECT * FROM calls WHERE job_id=? AND decision_id=? AND resolver_stage=? ORDER BY rowid", (self.job_id, self.decision_id, stage))
-        pauses = self.store.rows("SELECT retries_used FROM pauses WHERE job_id=?", (self.job_id,))
-        attempt_limit = 1 if pauses else 3
-        outage_round = pauses[0]["retries_used"] + 1 if pauses else 0
-        retry_epoch = self.store.state("resume_epoch:" + self.job_id, 0)
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            previous = db.execute("""SELECT call_id,state,transport_attempt FROM calls
+                WHERE job_id=? AND decision_id=? AND resolver_stage=? ORDER BY rowid""",
+                (self.job_id, self.decision_id, stage)).fetchall()
+            pause = db.execute("SELECT retries_used FROM pauses WHERE job_id=?", (self.job_id,)).fetchone()
+            retry_epoch = read_state(db, "resume_epoch:" + self.job_id, 0)
+        attempt_limit = 1 if pause else 3
+        outage_round = pause["retries_used"] + 1 if pause else 0
         start_attempt = 0
 
         def check_retry(result: OpenRouterResult, attempt: int) -> None:
@@ -103,7 +99,7 @@ class CloudClient(OpenRouterClient):
             atomic_write(self.directory / f"{call_id}.intent.json", encode({"call_id": call_id, "decision_id": self.decision_id, "resolver_stage": stage, "transport_attempt": attempt, "outage_round": outage_round, "retry_epoch": retry_epoch, "payload": kwargs, "payload_raw": raw, "payload_sha256": digest, "after_interruption": bool(unknown)}).encode())
             self.store.execute("INSERT INTO calls(call_id,job_id,decision_id,resolver_stage,transport_attempt,state,cost_status,created_at) VALUES(?,?,?,?,?,'intent','unknown',?)", (call_id, self.job_id, self.decision_id, stage, attempt, time.time()))
             try:
-                result = await asyncio.wait_for(super().create_chat_completion(**kwargs), float(os.getenv("MB_REQUEST_DEADLINE_S", "1200")))
+                result = await asyncio.wait_for(super().create_chat_completion(**kwargs), worker_limits().request_deadline)
             except asyncio.TimeoutError:
                 result = OpenRouterResult(False, None, None, "Total deadline exceeded", "total_timeout", None, raw)
             response_bytes = encode(asdict(result)).encode()

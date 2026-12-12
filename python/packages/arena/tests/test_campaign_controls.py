@@ -96,7 +96,7 @@ def test_boot_preflight_holds_unstarted_games_but_allows_recovery(store, campaig
     store.claim(started)
     pause_campaign(store, campaign)
     run_campaign(store, campaign)
-    store.create_job(run_config(9, "new"), kind="single", key="new")
+    new = store.create_job(run_config(9, "new"), kind="single", key="new")
 
     # After an operator resume, even games that never started can be recovering.
     passed = store.state("preflight")
@@ -104,7 +104,12 @@ def test_boot_preflight_holds_unstarted_games_but_allows_recovery(store, campaig
     supervisor = Supervisor(store)
     supervisor.tick()
     assert list(supervisor.children) == [started]
+    assert store.claim(new["job_id"], scheduled=True) is None
     store.set_state("preflight", passed)
+    store.set_state("account_stop", True)
+    assert store.claim(new["job_id"], scheduled=True) is None
+    assert len(store.rows("SELECT * FROM executions")) == 2
+    store.set_state("account_stop", False)
     supervisor.tick()
     assert len(supervisor.children) == 2
 

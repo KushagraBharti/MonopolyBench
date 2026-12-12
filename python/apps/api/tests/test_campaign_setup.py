@@ -119,8 +119,8 @@ def test_source_change_blocks_save_and_run_without_mutating_campaign(setup_clien
     assert not store.rows("SELECT * FROM jobs")
 
 
-@pytest.mark.parametrize("change", [{"created_at": 0}, {"passed": False}, {"image_digest": "previous"}],
-                         ids=["stale", "failed", "previous-build"])
+@pytest.mark.parametrize("change", [{"created_at": 0}, {"passed": "false"}, {"image_digest": "previous"}],
+                         ids=["stale", "invalid-verdict", "previous-build"])
 def test_start_rechecks_the_saved_campaigns_preflight(setup_client, change):
     client, store, _ = setup_client
     path = campaign_path(client)

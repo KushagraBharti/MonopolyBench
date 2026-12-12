@@ -5,8 +5,11 @@ version is recorded in execution artifacts, never injected into prompts.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
+import shutil
 
 VERSION = "execution_policy_v3"
 OUTAGE_INTERVAL = 300
@@ -20,6 +23,39 @@ MODELS = ["anthropic/claude-opus-5.5", "openai/gpt-6.1-sol", "google/gemini-4-ar
 
 def data_root() -> Path:
     return Path(os.environ.get("MB_DATA_DIR", "/data/monopolybench"))
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerLimits:
+    active_games: int
+    reserve_bytes: float
+    request_deadline: float
+
+    def has_space(self, root: Path) -> bool:
+        return shutil.disk_usage(root).free >= self.reserve_bytes
+
+
+def worker_limits() -> WorkerLimits:
+    """Validate deployment settings before launch, including on a direct worker start."""
+    try:
+        active = int(os.getenv("MB_MAX_ACTIVE_GAMES") or DEFAULT_ACTIVE_GAMES)
+    except ValueError:
+        active = 0
+    if active < 1:
+        raise ValueError("MB_MAX_ACTIVE_GAMES must be a positive integer")
+
+    def number(key: str, default: float, *, allow_zero: bool = False) -> float:
+        try:
+            value = float(os.getenv(key) or default)
+        except ValueError:
+            value = math.nan
+        if not math.isfinite(value) or value < 0 or (not allow_zero and value == 0):
+            bound = "nonnegative" if allow_zero else "positive"
+            raise ValueError(f"{key} must be a finite {bound} number")
+        return value
+
+    return WorkerLimits(min(active, MAX_ACTIVE_GAMES), number("MB_DISK_RESERVE_GB", 5, allow_zero=True) * 1e9,
+                        number("MB_REQUEST_DEADLINE_S", 1200))
 
 
 def demo_enabled() -> bool:

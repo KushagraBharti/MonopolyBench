@@ -9,7 +9,7 @@ from typing import Any
 
 from monopoly_telemetry.writer_jsonl import atomic_write
 from .execution_policy import MODELS, VERSION
-from .job_store import JobBatch, JobStore, encode
+from .job_store import JobBatch, JobStore, encode, read_state
 from .player_config import default_provider_for_model
 from .response_policy import policy_manifest
 from .worker import build_identity
@@ -31,6 +31,15 @@ def run_config(seed: int, run_id: str, models: list[str] | None = None, effort: 
             "execution_policy_version": VERSION, "response_policy": policy_manifest()}
 
 
+def current_preflight(report: Any, identity: dict[str, Any]) -> bool:
+    if not isinstance(report, dict) or report.get("passed") is not True:
+        return False
+    checked = report.get("created_at")
+    now = time.time()
+    return (isinstance(checked, (int, float)) and now - 6 * 3600 <= checked <= now
+            and all(report.get(key) == identity[key] for key in ("git_sha", "image_digest")))
+
+
 def freeze(store: JobStore, config: dict[str, Any]) -> dict[str, Any]:
     from .research_registry import validate_campaign_config
     validate_campaign_config(config)
@@ -39,10 +48,7 @@ def freeze(store: JobStore, config: dict[str, Any]) -> dict[str, Any]:
     import re
     if not re.fullmatch(r"[A-Za-z0-9_-]+", config["campaign_id"]):
         raise ValueError("Unsafe campaign ID")
-    preflight = store.state("preflight", {})
     identity = build_identity()
-    if not preflight.get("passed") or time.time() - preflight.get("created_at", 0) > 21600 or any(preflight.get(key) != identity[key] for key in ("git_sha", "image_digest")):
-        raise ValueError("A passing preflight on current code within six hours is required")
     seeds = config.get("seeds", [])
     if not seeds or len(set(seeds)) != len(seeds) or any(type(seed) is not int or not 0 <= seed < 2**32 for seed in seeds):
         raise ValueError("Provide distinct preregistered unsigned 32-bit seeds")
@@ -57,6 +63,9 @@ def freeze(store: JobStore, config: dict[str, Any]) -> dict[str, Any]:
     digest = hashlib.sha256(raw.encode()).hexdigest()
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        preflight = read_state(db, "preflight")
+        if not current_preflight(preflight, identity):
+            raise ValueError("A passing preflight on current code within six hours is required")
         existing = db.execute("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
         if existing:
             if existing["config_sha256"] != digest:

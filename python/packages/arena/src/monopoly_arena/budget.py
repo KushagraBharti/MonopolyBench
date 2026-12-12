@@ -1,6 +1,7 @@
 """Optional recorded-spend thresholds, independent of prompts and game state."""
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 import json
 import sqlite3
 from typing import Any, Literal, TypedDict
@@ -8,7 +9,7 @@ from typing import Any, Literal, TypedDict
 from monopoly_telemetry.execution_cost import execution_cost, reported_amount
 
 from .execution_policy import OperationalPause
-from .job_store import JobStore
+from .job_store import JobStore, control_pause
 
 
 class BudgetScope(TypedDict):
@@ -37,26 +38,29 @@ def _limit(config_json: str) -> float | None:
 
 
 def _scope(scope: Literal["job", "campaign"], limit: float,
-           calls: list[sqlite3.Row]) -> BudgetScope:
-    amounts = []
+           calls: Iterable[sqlite3.Row]) -> BudgetScope:
     in_flight = missing = 0
-    for call in calls:
-        if call["state"] == "intent":
-            in_flight += 1
-            continue
-        amount = reported_amount(call["total_cost"])
-        if amount is not None:
-            amounts.append(amount)
-        if amount is None or call["cost_status"] != "known":
-            missing += 1
-    return {"scope": scope, "limit": limit, "known_total": sum(amounts),
+
+    def amounts() -> Iterator[float]:
+        nonlocal in_flight, missing
+        for call in calls:
+            if call["state"] == "intent":
+                in_flight += 1
+                continue
+            amount = reported_amount(call["total_cost"])
+            if amount is not None:
+                yield amount
+            if amount is None or call["cost_status"] != "known":
+                missing += 1
+
+    return {"scope": scope, "limit": limit, "known_total": sum(amounts()),
             "unaccounted_calls": missing, "in_flight_calls": in_flight}
 
 
-_BUDGET_COLUMNS = "calls.job_id, calls.state, calls.total_cost, calls.cost_status"
+_BUDGET_COLUMNS = "calls.state, calls.total_cost, calls.cost_status"
 _JOB_CALLS = f"SELECT {_BUDGET_COLUMNS} FROM calls WHERE job_id=? ORDER BY rowid"
-_CAMPAIGN_CALLS = (f"SELECT {_BUDGET_COLUMNS} FROM calls JOIN jobs ON jobs.job_id=calls.job_id "
-                   "WHERE jobs.campaign_id=? ORDER BY calls.rowid")
+_CAMPAIGN_CALLS = (f"SELECT {_BUDGET_COLUMNS} FROM calls WHERE job_id IN "
+                   "(SELECT job_id FROM jobs WHERE campaign_id=?) ORDER BY rowid")
 
 
 def _decide(scopes: list[BudgetScope]) -> BudgetStatus:
@@ -85,23 +89,32 @@ def budget_status(store: JobStore, job_id: str) -> BudgetStatus:
     is a recorded-spend threshold, not a reservation or guaranteed hard cap;
     concurrent/in-flight requests can overshoot. No ledger or job state changes.
     """
-    scopes: list[BudgetScope] = []
+    return _read_budget(store, job_id, check_controls=False)
+
+
+def _read_budget(store: JobStore, job_id: str, *, check_controls: bool) -> BudgetStatus:
     with store.connect() as db:
         db.execute("BEGIN")
-        job = db.execute("SELECT config_json,campaign_id FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        job = db.execute("""SELECT jobs.status,pause_reason,jobs.config_json,campaign_id,
+            campaigns.config_json AS campaign_config FROM jobs
+            LEFT JOIN campaigns USING(campaign_id) WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
             raise KeyError(job_id)
+        if check_controls:
+            pause = control_pause(db)
+            if pause:
+                raise OperationalPause(pause)
+            if job["status"] in {"paused", "cancelled"}:
+                raise OperationalPause(job["pause_reason"] or "operator")
+        scopes: list[BudgetScope] = []
         limit = _limit(job["config_json"])
         if limit is not None:
-            calls = db.execute(_JOB_CALLS, (job_id,)).fetchall()
-            scopes.append(_scope("job", limit, calls))
-        if job["campaign_id"] is not None:
-            campaign = db.execute("SELECT config_json FROM campaigns WHERE campaign_id=?", (job["campaign_id"],)).fetchone()
-            limit = _limit(campaign["config_json"]) if campaign else None
+            scopes.append(_scope("job", limit, db.execute(_JOB_CALLS, (job_id,))))
+        if job["campaign_config"] is not None:
+            limit = _limit(job["campaign_config"])
             if limit is not None:
-                calls = db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],)).fetchall()
-                scopes.append(_scope("campaign", limit, calls))
-    return _decide(scopes)
+                scopes.append(_scope("campaign", limit, db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],))))
+        return _decide(scopes)
 
 
 _COST_COLUMNS = "calls.is_byok, calls.usage_cost, calls.upstream_cost, calls.total_cost, calls.cost_status"
@@ -150,7 +163,7 @@ def read_job_spending(
         members = dict(db.execute(f"SELECT job_id,campaign_id FROM jobs WHERE campaign_id IN ({marks})", list(capped)))
     ids = list(dict.fromkeys((*by_job, *members)))
     if ids:
-        columns = f"calls.job_id, calls.state, {_COST_COLUMNS}" if include_costs else _BUDGET_COLUMNS
+        columns = f"calls.job_id, calls.state, {_COST_COLUMNS}" if include_costs else f"calls.job_id, {_BUDGET_COLUMNS}"
         marks = ",".join("?" for _ in ids)
         for call in db.execute(f"SELECT {columns} FROM calls WHERE job_id IN ({marks}) ORDER BY rowid", ids):
             key = call["job_id"]
@@ -187,9 +200,9 @@ def campaign_budget_statuses(store: JobStore, campaign_id: str) -> dict[str, Bud
         return read_job_spending(db, jobs, include_costs=False)[0]
 
 
-def check_budget(store: JobStore, job_id: str) -> None:
+def check_budget(store: JobStore, job_id: str, *, check_controls: bool = False) -> None:
     """Raise OperationalPause with budget_status reason/detail when blocked."""
-    status = budget_status(store, job_id)
+    status = _read_budget(store, job_id, check_controls=check_controls)
     if status["reason"] is not None:
         raise OperationalPause(status["reason"], status["detail"])
 

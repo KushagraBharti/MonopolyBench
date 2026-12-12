@@ -162,13 +162,20 @@ harness is useful for fault injection and uncapped multi-game verification.
 
 ## Operations
 
-`MB_MAX_ACTIVE_GAMES` sets the shared game-worker slots, capped at the supported
-maximum of eight. The default remains five; set it to eight explicitly after
+`MB_MAX_ACTIVE_GAMES` sets the shared game-worker slots. Use a positive integer.
+The default is five and the maximum is eight. Increase it only after
 checking service resources and provider quotas. A campaign's saved concurrency
 is a second, lower limit. Paused/cancelled workers retain their slots until their
 processes exit, so replacement requests cannot exceed the shared limit. One
 separate finalizer can also run. Increasing this setting does not change prompts,
 game rules, model effort or the frozen concurrency of existing campaigns.
+
+`MB_DISK_RESERVE_GB` defaults to 5 and accepts finite, nonnegative values.
+`MB_REQUEST_DEADLINE_S` defaults to 1200 and must be finite and positive.
+The service checks all three settings before it initializes the volume.
+When assigning a game, the supervisor rechecks account holds and maintenance.
+New games also wait for a passing startup check. During that check, a worker
+may resume a game that has already started on this build.
 
 - Account banner: fix the key or credits, then Resume all. No fallback move is
   applied for an account or transport failure.
