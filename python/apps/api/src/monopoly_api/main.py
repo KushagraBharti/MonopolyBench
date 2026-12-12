@@ -5,7 +5,6 @@ import os
 from typing import Any, Literal
 from fastapi import APIRouter, FastAPI, Request, Response, WebSocket, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from monopoly_microbench import (
@@ -15,11 +14,12 @@ from monopoly_microbench import (
     get_batch_leaderboard as get_micro_batch_leaderboard,
     get_run as get_micro_run,
     get_suite as get_micro_suite,
-    list_scenario_summaries as list_micro_scenario_summaries,
     list_suites as list_micro_suites,
     load_scenario as get_micro_scenario_detail,
 )
+from monopoly_microbench.catalog import ScenarioCatalog
 from monopoly_api.micro import (
+    MicroStream,
     run_micro_batch,
     run_micro_scenario,
     stream_micro_batch,
@@ -331,35 +331,36 @@ def campaign_artifact(request: Request, campaign_id: str, artifact_name: str) ->
     return view_response(request, _found(run_manager.saved.artifacts("campaign", campaign_id, artifact_name), "Artifact"))
 
 
-@reads.get("/micro/scenarios")
-def micro_scenarios(view: Literal["full", "cards"] = "full") -> dict:
-    scenarios = list_micro_scenario_summaries()
+@reads.get("/micro/scenarios", response_model=dict)
+def micro_scenarios(request: Request, view: Literal["full", "cards"] = "full") -> Response:
+    catalog = ScenarioCatalog()
+    scenarios = catalog.summaries()
     if view == "full":
-        return {"scenarios": scenarios}
+        return view_response(request, {"scenarios": scenarios})
     for row in scenarios:
         metadata = row.get("research_metadata")
         if metadata is not None:
             row["research_metadata"] = {key: metadata[key] for key in ("target_capability", "expected_failure_modes")}
-    return {"scenarios": scenarios, "suite_ids": [suite["suite_id"] for suite in list_micro_suites()]}
+    return view_response(request, {"scenarios": scenarios, "suite_ids": [suite["suite_id"] for suite in catalog.suites]})
 
 
-@reads.get("/micro/suites")
-def micro_suites() -> dict:
-    return {"suites": list_micro_suites()}
+@reads.get("/micro/suites", response_model=dict)
+def micro_suites(request: Request) -> Response:
+    return view_response(request, {"suites": list_micro_suites()})
 
 
-@reads.get("/micro/suites/{suite_id}")
-def micro_suite_detail(suite_id: str) -> dict:
+@reads.get("/micro/suites/{suite_id}", response_model=dict)
+def micro_suite_detail(request: Request, suite_id: str) -> Response:
     try:
-        return get_micro_suite(suite_id)
+        return view_response(request, get_micro_suite(suite_id))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro suite not found") from exc
 
 
-@reads.get("/micro/scenarios/{scenario_id}")
-def micro_scenario_detail(scenario_id: str) -> dict:
+@reads.get("/micro/scenarios/{scenario_id}", response_model=dict)
+def micro_scenario_detail(request: Request, scenario_id: str) -> Response:
     try:
-        return get_micro_scenario_detail(scenario_id)
+        return view_response(request, get_micro_scenario_detail(scenario_id))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro scenario not found") from exc
     except ValueError as exc:
@@ -381,18 +382,14 @@ async def micro_run(body: MicroRunRequest) -> dict:
 
 
 @app.post("/micro/run/stream")
-async def micro_run_stream(body: MicroRunRequest) -> StreamingResponse:
-    return StreamingResponse(
-        stream_micro_scenario(settings=settings, request=body),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+async def micro_run_stream(body: MicroRunRequest) -> MicroStream:
+    return MicroStream(stream_micro_scenario(settings=settings, request=body))
 
 
-@reads.get("/micro/runs/{run_id}")
-def micro_run_detail(run_id: str) -> dict:
+@reads.get("/micro/runs/{run_id}", response_model=dict)
+def micro_run_detail(request: Request, run_id: str) -> Response:
     try:
-        return get_micro_run(run_id, runs_dir=settings.runs_dir)
+        return view_response(request, get_micro_run(run_id, runs_dir=settings.runs_dir))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro run not found") from exc
 
@@ -412,26 +409,22 @@ async def micro_batch(body: MicroBatchRequest) -> dict:
 
 
 @app.post("/micro/batches/stream")
-async def micro_batch_stream(body: MicroBatchRequest) -> StreamingResponse:
-    return StreamingResponse(
-        stream_micro_batch(settings=settings, request=body),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+async def micro_batch_stream(body: MicroBatchRequest) -> MicroStream:
+    return MicroStream(stream_micro_batch(settings=settings, request=body))
 
 
-@reads.get("/micro/batches/{batch_id}")
-def micro_batch_detail(batch_id: str) -> dict:
+@reads.get("/micro/batches/{batch_id}", response_model=dict)
+def micro_batch_detail(request: Request, batch_id: str) -> Response:
     try:
-        return get_micro_batch(batch_id, runs_dir=settings.runs_dir)
+        return view_response(request, get_micro_batch(batch_id, runs_dir=settings.runs_dir))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro batch not found") from exc
 
 
-@reads.get("/micro/batches/{batch_id}/leaderboard")
-def micro_batch_leaderboard(batch_id: str) -> dict:
+@reads.get("/micro/batches/{batch_id}/leaderboard", response_model=dict)
+def micro_batch_leaderboard(request: Request, batch_id: str) -> Response:
     try:
-        return get_micro_batch_leaderboard(batch_id, runs_dir=settings.runs_dir)
+        return view_response(request, get_micro_batch_leaderboard(batch_id, runs_dir=settings.runs_dir))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro batch not found") from exc
 
