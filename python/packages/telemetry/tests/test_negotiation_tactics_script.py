@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 from hashlib import sha256
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 
@@ -114,6 +115,34 @@ def test_negotiation_counts_public_offers_and_unique_episodes(tmp_path: Path) ->
     board.write_text('{"spaces":[]}')
     with pytest.raises(ValueError, match="Unknown deed"):
         module.analyze_sources([a], rejected, board_path=board)
+    actions = b / "actions.jsonl"
+    original = actions.read_bytes()
+    actions.write_bytes(b"".join(reversed(original.splitlines(keepends=True))))
+    with pytest.raises(ValueError, match="Out-of-order"):
+        module.analyze_sources([b], rejected)
+    changed = [json.loads(line) for line in original.splitlines()]
+    changed[0]["action"]["args"]["request"]["cash"] = False  # would compare equal to zero
+    write_jsonl(actions, changed)
+    with pytest.raises(ValueError, match="action differs"):
+        module.analyze_sources([b], rejected)
+    actions.write_bytes(original)
+
+    # A failed replay must not contribute to the same denominator as a missing report.
+    journal = [json.loads(line) for line in (b / "events.jsonl").read_text().splitlines()]
+    stream = "\n".join(json.dumps(event, sort_keys=True, separators=(",", ":")) for event in journal)
+    report = {"replay_report_version": "replay_report_v1", "status": "failed", "run_id": "b",
+              "attempted": True, "original_event_count": len(journal),
+              "original_canonical_hash": sha256(stream.encode()).hexdigest()}
+    path = b / "replay_report.json"
+    path.write_text(json.dumps(report))
+    out = tmp_path / "separate"
+    assert module.analyze_sources([a, b], out)["counts"]["source_groups"] == 2
+    rates = {r["replay_status"]: r["frequency_per_offer"] for r in rows("model_tactic_frequency")
+             if r["tactic_id"] == "FAIRNESS_FRAMING" and r["model_id"] == "p1-model"}
+    assert rates == {"": "1.0", "failed": "0.0"}
+    path.write_text(json.dumps(dict(report, original_canonical_hash="0" * 64)))
+    with pytest.raises(ValueError, match="different event stream"):
+        module.analyze_sources([b], rejected)
     events = a / "events.jsonl"
     events.write_bytes(events.read_bytes().replace(b"Fair because", b"Invented because"))
     with pytest.raises(ValueError, match="public message"):

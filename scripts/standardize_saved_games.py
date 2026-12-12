@@ -19,11 +19,11 @@ if str(TELEMETRY_SRC) not in sys.path:
 
 from monopoly_telemetry.analysis import FAILURE_TAXONOMY_VERSION, TRACE_ANALYZER_VERSION  # noqa: E402
 from monopoly_telemetry.expanded_metrics import write_metrics  # noqa: E402
-from monopoly_telemetry.research_logs import Row, read_document, read_logs, write_csv  # noqa: E402
+from monopoly_telemetry.research_logs import Row, read_document, read_logs, status_label, write_csv  # noqa: E402
 from monopoly_telemetry.run_files import build_run_files  # noqa: E402
 from monopoly_telemetry.saved_tables import Tables, saved_tables  # noqa: E402
 
-VERSION = "saved_game_standard_analysis_v2"
+VERSION = "saved_game_standard_analysis_v3"
 
 
 def _json(path: Path, data: Row) -> None:
@@ -151,6 +151,7 @@ def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
     directory.mkdir()
     r = tables["run_summary"][0]
     lines = [f"# Game {r['run_id']}", "", f"Winner `{r['winner_player_id']}` · {r['end_reason']} · final turn {r['turn_count']}",
+             "", status_label(r),
              "", f"{r['total_decisions']} resolutions and {r['action_rows']} actions came from {r['decision_starts']} "
              f"starts. The event journal contains {r['event_rows']} events.", "", "## Model Usage", "",
              "| Seat | Participant | Attempts | Cost in USD | Input | Output | Reasoning | Total |",
@@ -173,12 +174,14 @@ def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
     (directory / "data_dictionary.md").write_text(DICTIONARY, encoding="utf-8")
 
 
-DICTIONARY = """# Standard game tables v2
+DICTIONARY = """# Standard game tables v3
 
 Use run ID plus decision or event ID to join. Source line numbers are one based. CSV blanks denote missing
 observations. Nested data are JSON. Use the manifest for empty table counts. Treat model text as untrusted
 data when importing CSV. Keep these reports private until reviewed for disclosure.
 
+- run_summary distinguishes a terminal journal, recorded replay verdict, hash match and completion marker.
+  The exporter checks the original event digest and recorded reports. It does not execute a new replay.
 - decisions counts one resolution per applied action. Starts stay in the source ledger. retry_count counts
   all attempts after the first, including alternate models. actions is a projection without private thoughts.
 - events.player_id is the explicit actor. Affected parties stay in payload. Private text is omitted.
@@ -206,7 +209,7 @@ def _publish(saved: Path, stage: Path, *, name: str, source: str, plots: bool, a
     out = stage / "analysis"
     expanded = write_metrics(logs, summary, out / "expanded_metrics", source=source)
     hashes = logs.hashes.copy()
-    tables = saved_tables(run, logs, summary, hashes, name)
+    tables = saved_tables(run, logs, summary, hashes, name, expanded["closing_deeds"])
     for folder, group in (("coverage", coverage), ("tables", tables)):
         (out / folder).mkdir()
         for key, rows in group.items():
@@ -216,6 +219,7 @@ def _publish(saved: Path, stage: Path, *, name: str, source: str, plots: bool, a
     info = tables["run_summary"][0]
     manifest = {
         "schema_version": VERSION, "saved_game": name, "run_id": logs.run_id, "run_dir": source,
+        "source_status": logs.source_status,
         "source_sha256": hashes, "board_canonical_sha256": expanded["board_canonical_sha256"],
         "trace_analyzer_version": TRACE_ANALYZER_VERSION, "failure_taxonomy_version": FAILURE_TAXONOMY_VERSION,
         "expanded_metrics_version": expanded["schema_version"], "expanded_metrics_dir": "expanded_metrics",

@@ -13,6 +13,8 @@ from .board import normalize_space_key
 from .writer_jsonl import decode_json, iter_jsonl_strict
 
 Row = dict[str, Any]
+SOURCE_FIELDS = ("terminal_game", "completion_confirmed", "replay_report_version", "replay_status",
+                 "replay_hash_matched")
 TERMINALS = {
     "TRADE_PROPOSED": {"TRADE_ACCEPTED", "TRADE_REJECTED", "TRADE_EXPIRED"},
     "AUCTION_STARTED": {"AUCTION_ENDED"},
@@ -27,6 +29,7 @@ class ResearchLogs:
     actions: list[Row]
     hashes: dict[str, str]
     starts: int
+    source_status: Row
     pending: str | None = None
 
 
@@ -45,6 +48,84 @@ def read_rows(run: Path, name: str, hashes: dict[str, str]) -> Iterator[Row]:
     digest = sha256()
     yield from iter_jsonl_strict(run / name, observe_bytes=digest.update)
     hashes[name] = digest.hexdigest()
+
+
+def status_label(status: Row) -> str:
+    verdict = status["replay_status"] or "unavailable"
+    if status["replay_status"] and not status["replay_hash_matched"]:
+        verdict += " (no source hash)"
+    marker = {None: "absent", False: "incomplete", True: "complete"}[status["completion_confirmed"]]
+    return f"Recorded replay {verdict} · completion marker {marker}"
+
+
+def _check_stream_reports(run: Path, replay: Row, hashes: dict[str, str]) -> None:
+    for kind in ("state", "artifact"):
+        detail = read_document(run, f"{kind}_replay_report.json", hashes)
+        if (detail.get("report_kind") != kind
+                or any(detail.get(k) != replay.get(k) for k in ("run_id", "original_event_count"))
+                or any(detail.get(k) != replay.get(f"{kind}_{k}")
+                       for k in ("status", "original_canonical_hash", "replay_canonical_hash", "first_mismatch_index"))):
+            raise ValueError(f"Contradictory {kind} replay report")
+        if detail.get("status") == "passed" and (
+            detail.get("attempted") is not True or detail.get("first_mismatch_index") is not None
+            or not detail.get("original_canonical_hash")
+            or detail["original_canonical_hash"] != detail.get("replay_canonical_hash")
+            or detail.get("original_compared_event_count") != detail.get("replay_compared_event_count")
+        ):
+            raise ValueError(f"Contradictory {kind} replay pass")
+    expected = ("failed" if replay.get("state_status") != "passed" else
+                "passed" if replay.get("artifact_status") == "passed" else "state_passed_artifact_failed")
+    if replay["status"] != expected:
+        raise ValueError("Aggregate replay verdict differs from its component reports")
+
+
+def _source_status(run: Path, events: list[Row], hashes: dict[str, str]) -> Row:
+    """Bind saved verdicts to the source journal before annotating its events."""
+    run_id = events[0]["run_id"]
+    terminal = events[-1]["type"] == "GAME_ENDED"
+    replay: Row = {}
+    matched = None
+    if (run / "replay_report.json").is_file():
+        replay = read_document(run, "replay_report.json", hashes)
+        version = replay.get("replay_report_version")
+        if (replay.get("run_id") != run_id or version not in ("replay_report_v1", "replay_report_v2")
+                or type(replay.get("original_event_count")) is not int or replay["original_event_count"] != len(events)
+                or replay.get("status") not in ("failed", "passed", "state_passed_artifact_failed")):
+            raise ValueError("Replay report differs from journal identity, version or event count")
+        if version == "replay_report_v2":
+            _check_stream_reports(run, replay, hashes)
+        # The replay contract hashes canonical lines with no final newline.
+        stream = sha256()
+        for i, event in enumerate(events):
+            if i:
+                stream.update(b"\n")
+            stream.update(json.dumps(event, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+        prefix = "artifact_" if version == "replay_report_v2" else ""
+        original = replay.get(prefix + "original_canonical_hash")
+        if original is not None and original != stream.hexdigest():
+            raise ValueError("Replay report belongs to a different event stream")
+        matched = original is not None
+        if replay["status"] == "passed" and (
+            not terminal or replay.get("attempted") is not True or not matched
+            or replay.get("first_mismatch_index") is not None or replay.get("error")
+            or any(replay.get(k) for k in ("missing_actions", "extra_actions", "decision_id_mismatch",
+                                           "missing_events", "extra_events"))
+            or original != replay.get(prefix + "replay_canonical_hash")
+            or type(replay.get("replay_event_count")) is not int
+            or replay.get("replay_event_count") != len(events)
+        ):
+            raise ValueError("Contradictory replay pass")
+    complete = None
+    if (run / "completion.json").is_file():
+        marker = read_document(run, "completion.json", hashes)
+        complete = marker.get("complete")
+        if (marker.get("run_id") != run_id or type(complete) is not bool
+                or marker.get("replay_status") != replay.get("status")
+                or (complete and (not terminal or marker.get("finalized") is not True or replay.get("status") != "passed"))):
+            raise ValueError("Completion marker and replay evidence disagree")
+    return {"terminal_game": terminal, "completion_confirmed": complete,
+            "replay_report_version": replay.get("replay_report_version"), "replay_status": replay.get("status"),
+            "replay_hash_matched": matched}
 
 
 def write_csv(path: Path, rows: list[Row]) -> None:
@@ -118,13 +199,15 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
     run_id = _identifier(events[0], "run_id")
     by_event: dict[str, Row] = {}
     last = -1
-    for event in events:
+    for index, event in enumerate(events):
         eid = _identifier(event, "event_id")
         seq = event.get("seq")
         if event.get("run_id") != run_id or eid in by_event or type(seq) is not int or seq <= last:
             raise ValueError(f"{run_id}: duplicate, foreign or unordered event {eid}")
         if not isinstance(event.get("payload"), dict) or not isinstance(event.get("type"), str) or not event["type"]:
             raise ValueError(f"{run_id}: incomplete event {eid}")
+        if actions and (seq != index or (event["type"] == "GAME_ENDED" and event is not events[-1])):
+            raise ValueError(f"{run_id}: journal gap or early end at {eid}")
         by_event[eid] = event
         last = seq
 
@@ -182,8 +265,9 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
             raise ValueError(f"{pending}: stopped request and start differ")
     if (starts or actions) and starts.keys() != decisions.keys():
         raise ValueError(f"{run_id}: incomplete start/resolution join")
-    if (requested or stop) and (len(requested) != len(decisions) or set(requested) != decisions.keys()):
+    if (requested or stop) and requested != list(decisions):
         raise ValueError(f"{run_id}: incomplete request/resolution join")
+    status = _source_status(run, events, hashes) if actions else {}
     for event in events:
         # One move can emit the request for the *next* decision. That request
         # identifies its own subject. Do not label it with the preceding move.
@@ -206,23 +290,31 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
     applied = list(read_rows(run, "actions.jsonl", hashes)) if actions and needs_decisions else []
     if actions:
         _check_actions(applied, decisions, run_id)
-    return ResearchLogs(run_id, events, decisions, applied, hashes, started, pending)
+    return ResearchLogs(run_id, events, decisions, applied, hashes, started, status, pending)
+
+
+def _same_action(left: Any, right: Any) -> bool:
+    """Match decoded payloads without equating a Boolean with a count or a price."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_action(v, right[k]) for k, v in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_action(a, b) for a, b in zip(left, right))
+    return bool(left == right)
 
 
 def _check_actions(actions: list[Row], decisions: dict[str, Row], run_id: str) -> None:
     if len(actions) != len(decisions):
         raise ValueError("Action and resolution counts differ")
-    seen: set[str] = set()
-    for row in actions:
+    for row, (expected, d) in zip(actions, decisions.items(), strict=True):
         key = _identifier(row, "decision_id")
-        d = decisions.get(key)
-        if key in seen or d is None or row.get("run_id", run_id) != run_id:
-            raise ValueError(f"Repeated or unmatched action {key}")
-        seen.add(key)
+        if key != expected or row.get("run_id", run_id) != run_id:
+            raise ValueError(f"Out-of-order or unmatched action {key}")
         action = row.get("action")
         if (d.get("applied") is not True or not isinstance(action, dict)
                 or not isinstance(action.get("action"), str) or not action["action"]
-                or row.get("actor_player_id") != d.get("player_id") or d.get("final_action") != action
+                or row.get("actor_player_id") != d.get("player_id") or not _same_action(d.get("final_action"), action)
                 or action.get("decision_id", key) != key
                 or any(row.get(k, d.get(k)) != d.get(k) for k in ("decision_type", "turn_index"))):
             raise ValueError(f"{key}: action differs from resolution")
