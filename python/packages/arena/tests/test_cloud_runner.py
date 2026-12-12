@@ -796,15 +796,19 @@ def test_storage_full_during_finalization_stays_retryable(tmp_path, monkeypatch)
 def test_generation_cost_backfills_the_physical_call_ledger(tmp_path, monkeypatch):
     from monopoly_telemetry.execution_cost import execution_cost
     from monopoly_telemetry.run_files import build_run_files
-    from monopoly_telemetry.usage import build_usage_report
+    from monopoly_telemetry.usage import write_usage_artifacts
     store, job, execution = setup_job(tmp_path, monkeypatch)
-    modes = ["credits", "byok", "byok_flag_only_in_generation", "upstream_without_flag",
+    modes = ["credits", "flat_generation", "completion_total", "byok", "byok_flag_only_in_generation", "upstream_without_flag",
              "byok_without_upstream", "byok_flag_only_in_completion"]
     posted = {}
     def response(request):
         if request.method == "GET" and request.url.path.endswith("/generation"):
             mode = posted[request.url.params["id"]]
             data = {"id": request.url.params["id"], "total_cost": 1.25, "tokens_prompt": 10, "tokens_completion": 2}
+            if mode == "flat_generation":
+                return httpx.Response(200, json={"id": data["id"], "usage": 1.25})
+            if mode == "completion_total":
+                return httpx.Response(200, json={"data": {"id": data["id"], "total_cost": 99}})
             if mode != "credits":
                 data.update(total_cost=0, is_byok=True, upstream_inference_cost=1.25)
             if mode == "byok_without_upstream":
@@ -824,7 +828,12 @@ def test_generation_cost_backfills_the_physical_call_ledger(tmp_path, monkeypatc
             usage.update(cost=0, cost_details={"upstream_inference_cost": 1.25})
         elif mode == "byok_flag_only_in_completion":
             usage.update(cost=0, is_byok=True)  # Missing until generation supplies the upstream bill.
-        return httpx.Response(200, json={"id": generation, "model": payload["model"], "provider": payload["provider"]["only"][0], "choices": [{"message": {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "invalid", "arguments": "{}"}}]}}], "usage": usage})
+        metadata = {"id": generation}
+        if mode == "flat_generation":
+            metadata = {"openrouter_metadata": {"generation_id": generation}}
+        elif mode == "completion_total":
+            metadata = {"generation_id": generation, "total_cost": 1.25}
+        return httpx.Response(200, json={**metadata, "model": payload["model"], "provider": payload["provider"]["only"][0], "choices": [{"message": {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "invalid", "arguments": "{}"}}]}}], "usage": usage})
     use_transport(monkeypatch, httpx.MockTransport(response))
     asyncio.run(play(store, job["job_id"], execution))
     calls = store.rows("SELECT * FROM calls WHERE job_id=?", (job["job_id"],))
@@ -836,11 +845,14 @@ def test_generation_cost_backfills_the_physical_call_ledger(tmp_path, monkeypatc
         assert call["cost_status"] == ("missing" if missing else "known"), mode
         assert call["total_cost"] == (None if missing else 1.25), mode
     totals = execution_cost(calls)
-    usage = build_usage_report(build_run_files(store.root / "runs", job["run_id"]))
+    files = build_run_files(store.root / "runs", job["run_id"])
+    usage = write_usage_artifacts(files)
+    assert {r["generation_id"] for r in read_jsonl_strict(files.usage_attempts_path)} == set(posted)
     missing = list(posted.values()).count("byok_without_upstream")
     known = len(posted) - missing
     assert totals["known_total"] == usage["known_cost_subtotal"] == 1.25 * known
-    assert totals["provider_charge"] == 1.25 * (known - list(posted.values()).count("credits"))
+    credits = sum(mode in {"credits", "flat_generation", "completion_total"} for mode in posted.values())
+    assert totals["provider_charge"] == 1.25 * (known - credits)
     assert totals["missing_calls"] == usage["missing_cost_attempt_count"] == missing
     assert usage["totals"]["cost"] is None
 

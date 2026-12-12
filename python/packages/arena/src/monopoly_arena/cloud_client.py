@@ -10,7 +10,7 @@ import time
 from typing import Any
 import uuid
 
-from monopoly_telemetry.execution_cost import call_cost
+from monopoly_telemetry.execution_cost import call_cost, generation_id_from_response
 from monopoly_telemetry.writer_jsonl import atomic_write
 from .budget import check_budget
 from .execution_policy import OperationalPause, UNKNOWN_PER_DECISION, UNKNOWN_PER_GAME, error_pause
@@ -118,22 +118,26 @@ class CloudClient(OpenRouterClient):
 
     def _record_result(self, call_id: str, result: OpenRouterResult) -> None:
         body = result.response_json or {}
-        cost = call_cost(body.get("usage"), unknown=result.error_type in {"network_error", "total_timeout"})
-        self.store.execute("""UPDATE calls SET state=?,http_status=?,error_type=?,model_returned=?,provider_returned=?,generation_id=?,is_byok=?,usage_cost=?,upstream_cost=?,total_cost=?,cost_status=?,completed_at=COALESCE(completed_at,?) WHERE call_id=?""", ("responded" if result.ok else "failed", result.status_code, result.error_type, body.get("model"), body.get("provider"), body.get("id"), cost["is_byok"], cost["usage_cost"], cost["upstream_cost"], cost["total_cost"], cost["cost_status"], time.time(), call_id))
+        cost = call_cost(body.get("usage"), raw=body, unknown=result.error_type in {"network_error", "total_timeout"})
+        self.store.execute("""UPDATE calls SET state=?,http_status=?,error_type=?,model_returned=?,provider_returned=?,
+            generation_id=?,is_byok=?,usage_cost=?,upstream_cost=?,total_cost=?,cost_status=?,
+            completed_at=COALESCE(completed_at,?) WHERE call_id=?""", (
+                "responded" if result.ok else "failed", result.status_code, result.error_type,
+                body.get("model"), body.get("provider"), generation_id_from_response(body),
+                cost["is_byok"], cost["usage_cost"], cost["upstream_cost"], cost["total_cost"],
+                cost["cost_status"], time.time(), call_id))
 
     async def get_generation(self, generation_id: str) -> OpenRouterResult:
         result = await super().get_generation(generation_id)
         payload = result.response_json if result.ok and isinstance(result.response_json, dict) else {}
-        data = payload.get("data")
-        if isinstance(data, dict):
+        data = payload.get("data", payload)
+        if isinstance(data, dict) and data:
             calls = self.store.rows("SELECT call_id,is_byok,usage_cost,upstream_cost,total_cost,cost_status FROM calls WHERE job_id=? AND generation_id=? AND cost_status!='unknown'", (self.job_id, generation_id))
             for call in calls:
                 # Fill only what the completion omitted; never replace a reported value.
                 current = (None if call["is_byok"] is None else bool(call["is_byok"]), call["usage_cost"], call["upstream_cost"])
-                byok = current[0] if current[0] is not None else data.get("is_byok")
-                charge = current[1] if current[1] is not None else data.get("total_cost")
-                upstream = current[2] if current[2] is not None else data.get("upstream_inference_cost")
-                cost = call_cost({"cost": charge, "is_byok": byok, "cost_details": {"upstream_inference_cost": upstream}})
+                cost = call_cost({"is_byok": current[0], "cost": current[1],
+                                  "cost_details": {"upstream_inference_cost": current[2]}}, generation=data)
                 # Persist any change, including a known charge that BYOK evidence makes unknown.
                 if (cost["is_byok"], cost["usage_cost"], cost["upstream_cost"], cost["total_cost"], cost["cost_status"]) != (*current, call["total_cost"], call["cost_status"]):
                     self.store.execute("UPDATE calls SET is_byok=?,usage_cost=?,upstream_cost=?,total_cost=?,cost_status=? WHERE call_id=?",

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .board import Holdings, load_board_spec
-from .execution_cost import first_number, token_count
+from .execution_cost import reported_amount, token_count
 from .run_files import RunFiles, read_json_object
 from .summary import DEFAULT_STARTING_CASH, log_player_ids, turn_owners
 from .writer_jsonl import read_jsonl_strict, write_jsonl
@@ -572,7 +572,7 @@ def _usage_metrics(row: dict[str, Any]) -> dict[str, Any]:
     prompt = token_count(row.get("prompt_tokens"), row.get("input_tokens")) or 0
     completion = token_count(row.get("completion_tokens"), row.get("output_tokens")) or 0
     total = token_count(row.get("total_tokens"))
-    cost = first_number(row.get("cost"))
+    cost = reported_amount(row.get("cost"))
     return {
         "total_input_tokens": prompt,
         "total_output_tokens": completion,

@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable
 
 from monopoly_engine.board import normalize_space_key
 from monopoly_telemetry import RunFiles
-from monopoly_telemetry.execution_cost import first_number
+from monopoly_telemetry.execution_cost import generation_id_from_response, reported_amount, token_count
 
 from .action_validation import validate_action_payload
 from .openrouter_client import OpenRouterResult, is_provider_refusal
@@ -341,7 +341,7 @@ class SharedDecisionResolver:
             return result
         if not _needs_generation_lookup(response_json):
             return result
-        generation_id = _generation_id(response_json)
+        generation_id = generation_id_from_response(response_json)
         if generation_id is None:
             return result
         get_generation = getattr(self._openrouter, "get_generation", None)
@@ -1181,19 +1181,6 @@ def _needs_generation_lookup(response_json: dict[str, Any]) -> bool:
     return not any(isinstance(value, (int, float)) for value in native_fields)
 
 
-def _generation_id(response_json: dict[str, Any]) -> str | None:
-    for key in ("id", "generation_id"):
-        value = response_json.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
-    metadata = response_json.get("openrouter_metadata")
-    if isinstance(metadata, dict):
-        value = metadata.get("generation_id")
-        if isinstance(value, str) and value.strip():
-            return value
-    return None
-
-
 def _attach_generation_metadata(
     response_json: dict[str, Any],
     generation_result: OpenRouterResult,
@@ -1233,14 +1220,15 @@ def _merge_generation_usage(response_json: dict[str, Any], generation_data: dict
         for field in ("prompt", "completion"):
             _backfill(counts, f"{field}_tokens", generation_data.get(f"{prefix}tokens_{field}"))
         _backfill(counts, "total_tokens", generation_data.get(f"{prefix}total_tokens"))
-        prompt = first_number(counts.get("prompt_tokens"))
-        completion = first_number(counts.get("completion_tokens"))
+        prompt = token_count(counts.get("prompt_tokens"))
+        completion = token_count(counts.get("completion_tokens"))
         if prompt is not None and completion is not None:
-            _backfill(counts, "total_tokens", int(prompt) + int(completion))
+            _backfill(counts, "total_tokens", prompt + completion)
     _backfill(usage, "reasoning_tokens", generation_data.get("native_tokens_reasoning"))
     _backfill(usage, "cached_tokens", generation_data.get("native_tokens_cached"))
     # A free generation is a reported charge. Only missing data needs a fallback.
-    cost = first_number(generation_data.get("total_cost"), generation_data.get("usage"))
+    cost = reported_amount(response_json.get("cost"), response_json.get("total_cost"),
+                           generation_data.get("total_cost"), generation_data.get("usage"))
     _backfill(usage, "cost", cost)
     _backfill(response_json, "total_cost", generation_data.get("total_cost"))
     _backfill(response_json, "cost", cost)
@@ -1251,7 +1239,8 @@ def _merge_generation_usage(response_json: dict[str, Any], generation_data: dict
 
 
 def _backfill(target: dict[str, Any], key: str, value: Any) -> None:
-    if first_number(target.get(key)) is None and first_number(value) is not None:
+    valid = reported_amount if key in {"cost", "total_cost"} else token_count
+    if valid(target.get(key)) is None and valid(value) is not None:
         target[key] = value
 
 

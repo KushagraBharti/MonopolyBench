@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .execution_cost import call_cost, first_number, token_count
+from .execution_cost import call_cost, generation_id_from_response, reported_amount, token_count
 from .run_files import RunFiles, evidence_paths
 from .writer_jsonl import read_jsonl_strict, write_jsonl
 
@@ -125,7 +125,7 @@ def _attempt_usage_rows(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]
                     "openrouter_request_id": attempt.get("openrouter_request_id"),
                     "call_id": attempt.get("call_id"),
                     "openrouter_status_code": attempt.get("openrouter_status_code"),
-                    "generation_id": raw.get("id"),
+                    "generation_id": generation_id_from_response(raw),
                     "finish_reason": _finish_reason(raw),
                     "accounting_status": "actual_openrouter_usage" if normalized["usage_seen"] else "missing_openrouter_usage",
                     **{key: value for key, value in normalized.items() if key != "usage_seen"},
@@ -215,7 +215,7 @@ def cost_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
     subtotal = 0.0
     missing = 0
     for row in rows:
-        value = first_number(row.get("cost"))
+        value = reported_amount(row.get("cost"))
         if value is None:
             missing += 1
         else:
