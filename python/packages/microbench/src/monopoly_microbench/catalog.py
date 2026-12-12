@@ -83,6 +83,8 @@ def load_scenario(scenario_id: str) -> dict[str, Any]:
 
 def preflight_selection(scenario_ids: list[str], *, catalog: ScenarioCatalog | None = None) -> dict[str, bytes]:
     """Pin the exact inputs screened before the first model call in a batch."""
+    if len(set(scenario_ids)) != len(scenario_ids):
+        raise ValueError("Duplicate scenario IDs would repeat the same request.")
     catalog = catalog or ScenarioCatalog()
     failures = catalog.selection_errors(scenario_ids)
     if failures:

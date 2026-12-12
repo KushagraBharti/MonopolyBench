@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import ExitStack
 import importlib
 import json
 from pathlib import Path
 from typing import Any, Callable
 
-from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, init_run_files, usage_calls_jsonl
+from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, build_run_files, usage_calls_jsonl
 from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import atomic_write_text, decode_json, read_jsonl_strict, write_jsonl
 
@@ -31,6 +32,7 @@ from .batch_artifacts import (
 )
 from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient, read_openrouter_metadata
+from .ownership import claim_output
 from .paths import artifact_id, default_players_config_path, resolve_repo_path
 from .player_config import build_player_configs, default_provider_for_model, normalize_provider, normalize_reasoning
 from .replay_verification import completed_run_exists
@@ -69,34 +71,45 @@ async def run_batch(
     if not isinstance(root, str) or not root.strip():
         raise ValueError("run_artifact_root must name a runs directory.")
     runs_root = resolve_repo_path(root)
-    paths = batch_paths(runs_root, batch_id)
-    if batch_type_for(config) == "full_game":
-        config = _resume_settings(config, paths)
-    normalized_config = normalized_batch_config(config, batch_id=batch_id, runs_root=runs_root)
-    batch_type = normalized_config["batch_type"]
-    if batch_type in {"micro_suite", "mixed"}:
-        # Screen the entire selection before even the full-game component can spend.
-        catalog = importlib.import_module("monopoly_microbench.catalog")
-        suite_id = str(config.get("micro_suite_id") or config.get("suite_id") or "micro-v1")
-        suite = catalog.get_suite(suite_id)
-        if config.get("prompt_condition", "live_game") not in suite["prompt_conditions"]:
-            raise ValueError("Unsupported prompt_condition for this micro suite.")
-        selected = config.get("scenario_ids")
-        if selected is None:
-            selected = suite["scenario_ids"]
-        if not isinstance(selected, list) or not selected or not all(isinstance(value, str) for value in selected):
-            raise ValueError("Select at least one scenario ID.")
-        if len(set(selected)) != len(selected):
-            raise ValueError("Duplicate scenario IDs would share the same run directory.")
-        sources = catalog.preflight_selection(selected)
-        model_configs = _micro_models(config)
-        micro_id = artifact_id(config.get("micro_batch_id", f"{batch_id}-micro-suite")) if batch_type == "mixed" else batch_id
-        model_ids = [_safe_micro_id(row["openrouter_model_id"]) for row in model_configs]
-        if len({name.casefold() for name in model_ids}) != len(model_ids):
-            raise ValueError("Model IDs would share the same micro run directory.")
+    batch_type = batch_type_for(config)
+    batches = runs_root / "batches"
+    if batch_type == "full_game":
+        with claim_output(batches / batch_id):
+            return await _run_full_batch(config, batch_id, runs_root, openrouter_factory)
+
+    # Screen the complete selection before reserving names or spending on either component.
+    normalized_batch_config(config, batch_id=batch_id, runs_root=runs_root)
+    catalog = importlib.import_module("monopoly_microbench.catalog")
+    snapshot = catalog.ScenarioCatalog()
+    suite_id = str(config.get("micro_suite_id") or config.get("suite_id") or "micro-v1")
+    suite = snapshot.suite(suite_id)
+    if config.get("prompt_condition", "live_game") not in suite["prompt_conditions"]:
+        raise ValueError("Unsupported prompt_condition for this micro suite.")
+    selected = config.get("scenario_ids")
+    if selected is None:
+        selected = suite["scenario_ids"]
+    if not isinstance(selected, list) or not selected or not all(isinstance(value, str) for value in selected):
+        raise ValueError("Select at least one scenario ID.")
+    sources = catalog.preflight_selection(selected, catalog=snapshot)
+    model_configs = _micro_models(config)
+    model_ids = [_safe_micro_id(row["openrouter_model_id"]) for row in model_configs]
+    if len({name.casefold() for name in model_ids}) != len(model_ids):
+        raise ValueError("Model IDs would share the same micro run directory.")
+
+    mixed = batch_type == "mixed"
+    micro_id = artifact_id(config.get("micro_batch_id", f"{batch_id}-micro-suite")) if mixed else batch_id
+    names = [batch_id]
+    if mixed:
+        full_id = artifact_id(config.get("full_game_batch_id", f"{batch_id}-full-game"))
+        names.extend((micro_id, full_id))
+        if len({name.casefold() for name in names}) != 3:
+            raise ValueError("Mixed batch components require distinct batch IDs.")
+    with ExitStack() as owners:
+        for name in sorted(names, key=str.casefold):
+            owners.enter_context(claim_output(batches / name))
         # A micro run has no resume protocol. Check collisions before full games can spend.
         for name in dict.fromkeys((batch_id, micro_id)):
-            directory = runs_root / "batches" / name
+            directory = batches / name
             if directory.exists() and any(directory.iterdir()):
                 raise FileExistsError(f"Batch directory already in use: {directory}")
         for model in model_ids:
@@ -104,11 +117,29 @@ async def run_batch(
                 target = runs_root / "micro" / artifact_id(f"{micro_id}-{model}-{scenario}")
                 if target.exists():
                     raise FileExistsError(f"Micro run already exists: {target}")
-        run_component = _run_mixed_batch if batch_type == "mixed" else _run_micro_suite_batch
-        return await run_component(
-            config, batch_id=batch_id, suite_id=suite_id, sources=sources,
+        components = []
+        full_budget = None
+        if mixed and config.get("seeds"):
+            full_config = {**config, "batch_type": "full_game", "batch_id": full_id}
+            full_index = await _run_full_batch(full_config, full_id, runs_root, openrouter_factory)
+            full_budget = json.loads((full_index.parent / "budget_report.json").read_bytes())
+            components.append({"component_type": "full_game", "run_index_jsonl": str(full_index)})
+        micro_index = await _run_micro_suite_batch(
+            config, batch_id=micro_id, suite_id=suite_id, sources=sources, full_budget=full_budget,
             runs_root=runs_root, model_configs=model_configs, openrouter_factory=openrouter_factory,
         )
+        if not mixed:
+            return micro_index
+        components.append({"component_type": "micro_suite", "run_index_jsonl": str(micro_index)})
+        return _write_mixed_index(batches / batch_id, components)
+
+
+async def _run_full_batch(
+    config: dict[str, Any], batch_id: str, runs_root: Path, openrouter_factory: Callable[[], Any] | None,
+) -> Path:
+    paths = batch_paths(runs_root, batch_id)
+    config = _resume_settings(config, paths)
+    normalized_config = normalized_batch_config(config, batch_id=batch_id, runs_root=runs_root)
     players_path = config.get("players")
     max_turns = normalized_config["max_turns"]
     max_trade_exchanges = normalized_config["max_trade_exchanges"]
@@ -166,32 +197,33 @@ async def run_batch(
             break
         if spec.run_id in seen_run_ids:
             continue
-        run_files = init_run_files(runs_root, spec.run_id)
-        runner = LlmRunner(
-            seed=spec.seed,
-            players=spec.players,
-            run_id=spec.run_id,
-            openrouter=factory(),
-            run_files=run_files,
-            max_turns=max_turns,
-            event_delay_s=0,
-            max_trade_exchanges=max_trade_exchanges,
-            max_auction_actions=max_auction_actions,
-            seat_assignment_metadata=spec.seat_metadata,
-        )
+        run_files = build_run_files(runs_root, spec.run_id)
+        with claim_output(run_files.run_dir, new_run=True):
+            runner = LlmRunner(
+                seed=spec.seed,
+                players=spec.players,
+                run_id=spec.run_id,
+                openrouter=factory(),
+                run_files=run_files,
+                max_turns=max_turns,
+                event_delay_s=0,
+                max_trade_exchanges=max_trade_exchanges,
+                max_auction_actions=max_auction_actions,
+                seat_assignment_metadata=spec.seat_metadata,
+            )
 
-        run_files.write_snapshot(runner.get_snapshot())
+            run_files.write_snapshot(runner.get_snapshot())
 
-        try:
-            await runner.run()
-            entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="completed")
-        except Exception as exc:
-            entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="failed", error=str(exc))
-            if not normalized_config["continue_on_failure"]:
-                run_entries.append(entry)
-                budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
-                publish({})
-                raise
+            try:
+                await runner.run()
+                entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="completed")
+            except Exception as exc:
+                entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="failed", error=str(exc))
+                if not normalized_config["continue_on_failure"]:
+                    run_entries.append(entry)
+                    budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
+                    publish({})
+                    raise
         run_entries.append(entry)
         budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
         publish({})
@@ -205,49 +237,7 @@ async def run_batch(
     return paths["run_index_jsonl"]
 
 
-async def _run_mixed_batch(
-    config: dict[str, Any],
-    *,
-    batch_id: str,
-    suite_id: str,
-    sources: dict[str, bytes],
-    runs_root: Path,
-    model_configs: list[dict[str, Any]],
-    openrouter_factory: Callable[[], Any] | None,
-) -> Path:
-    parent_dir = runs_root / "batches" / batch_id
-    micro_id = artifact_id(config.get("micro_batch_id", f"{batch_id}-micro-suite"))
-    full_id = artifact_id(config.get("full_game_batch_id", f"{batch_id}-full-game"))
-    if len({name.casefold() for name in (batch_id, micro_id, full_id)}) != 3:
-        raise ValueError("Mixed batch components require distinct batch IDs.")
-    parent_dir.mkdir(parents=True, exist_ok=True)
-    component_entries: list[dict[str, Any]] = []
-    full_budget = None
-    if config.get("seeds"):
-        full_config = {
-            **config,
-            "batch_type": "full_game",
-            "batch_id": full_id,
-        }
-        full_index = await run_batch(full_config, runs_dir=runs_root, openrouter_factory=openrouter_factory)
-        full_budget = json.loads((full_index.parent / "budget_report.json").read_bytes())
-        component_entries.append({"component_type": "full_game", "run_index_jsonl": str(full_index)})
-    micro_config = {
-        **config,
-        "batch_type": "micro_suite",
-        "batch_id": micro_id,
-    }
-    micro_index = await _run_micro_suite_batch(
-        micro_config,
-        batch_id=micro_config["batch_id"],
-        suite_id=suite_id,
-        sources=sources,
-        full_budget=full_budget,
-        runs_root=runs_root,
-        model_configs=model_configs,
-        openrouter_factory=openrouter_factory,
-    )
-    component_entries.append({"component_type": "micro_suite", "run_index_jsonl": str(micro_index)})
+def _write_mixed_index(parent_dir: Path, component_entries: list[dict[str, str]]) -> Path:
     parent_index = parent_dir / "run_index.jsonl"
     write_jsonl(parent_index, component_entries)
     _write_json(
@@ -255,7 +245,7 @@ async def _run_mixed_batch(
         {
             "schema_version": "v1",
             "batch_protocol_version": "batch_protocol_v1",
-            "batch_id": batch_id,
+            "batch_id": parent_dir.name,
             "batch_type": "mixed",
             "components": component_entries,
             "prompt_pipeline": {
@@ -350,6 +340,9 @@ async def _run_micro_suite_batch(
                 result = run.result
                 status = "completed"
                 error = None
+            except FileExistsError:
+                # A competing launch owns that directory and any charges inside it.
+                raise
             except Exception as exc:
                 failure = exc
                 result = {}
