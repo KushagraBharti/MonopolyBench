@@ -16,7 +16,7 @@ from monopoly_arena import financing
 from analysis.financing.test_trial import fixture_folder
 from analysis.financing.trial import collect, ledger, prepare, references, report, review, usage
 from analysis.financing.trial.funding import check_endpoint, check_routes, interpret, price_limit
-from analysis.financing.trial.statistics import aggregate, paired_score, randomization_tail
+from analysis.financing.trial.statistics import aggregate, paired_score, randomization_tail, variation
 
 SOL = json.loads((prepare.HERE / "routes.example.json").read_bytes())["routes"][0]
 CONFIG = {"primary": SOL["name"], "routes": [SOL]}
@@ -276,6 +276,13 @@ class Collection(unittest.TestCase):
             self.assertFalse((folder / "wrong").exists())
             queue.write_bytes(saved)
             success = next(r for r in rows if r["arm"] == "alternate")
+            # Changing only execution order preserves both the chosen set and payment.
+            other_order = dict(success, actions=success["actions"][::-1])
+            changes = variation([[success, success, other_order, other_order]])
+            self.assertEqual(changes["sequence_disagreement"]["within"], 0)
+            self.assertEqual(changes["sequence_disagreement"]["matched_between"], 1)
+            self.assertEqual(changes["action_set_disagreement"]["between"], 0)
+            self.assertEqual(changes["terminal_grade_disagreement"]["between"], 0)
             # A fixed legal odd bundle passes every alternate, fails every four,
             # and tracks neither assignment. Check this without running a policy.
             blind = [dict(r, actions=success["actions"], status="paid", paid=True, declared=False,
