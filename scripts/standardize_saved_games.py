@@ -69,82 +69,142 @@ def _inventory(saved: Path, run: Path) -> Tables:
     return {"artifact_presence": presence, "file_inventory": inventory, "file_inventory_summary": totals}
 
 
-def _plots(directory: Path, tables: Tables) -> None:
+def _checkpoints(path: Path, tables: Tables, note: str) -> None:
+    from matplotlib.figure import Figure
+
+    bank = [r for r in tables["bank_inventory_by_turn"] if r["canonical"]]
+    turns = [r["turn_index"] for r in bank]
+    players = [p["player_id"] for p in tables["players"]]
+    data = {p: [] for p in players}
+    for row in tables["state_by_turn_player"]:
+        if row["canonical"]:
+            data[row["player_id"]].append(row)
+    labels = [f"Seat {i+1}" for i in range(len(players))]
+    metrics = {
+        "cash": "Cash", "net_worth_estimate": "Estimated net worth", "property_value": "Deed list value",
+        "building_value": "Building value", "mortgage_liability": "Outstanding principal",
+        "property_count": "Deeds", "houses": "Houses", "hotels": "Hotels",
+    }
+    panels, zeros = [], []
+    for k, title in metrics.items():
+        matrix = [[s[k] for s in data[p]] for p in players]
+        if any(any(row) for row in matrix):
+            unit = " (game dollars)" if k not in ("property_count", "houses", "hotels") else ""
+            panels.append((title + unit, labels, matrix))
+        else:
+            zeros.append(title.lower())
+    stock = [[r[k] for r in bank] for k in ("houses_remaining", "hotels_remaining")]
+    panels.append(("Bank inventory", ["Houses", "Hotels"], stock))
+
+    n = len(panels)
+    figure = Figure(figsize=(11, 1.8 + sum(.64 + .20 * len(rows) for _, rows, _ in panels)), layout="constrained")
+    figure.suptitle(f"First checkpoint per observed turn   /   One game   /   Turns observed {len(turns)}   /   Seats {len(players)}"
+                    f"\n{note}", fontsize=12)
+    axes = figure.subplots(n, 1, squeeze=False, height_ratios=[len(rows) for _, rows, _ in panels])
+    ticks = sorted({round(i * (len(turns) - 1) / 8) for i in range(9)})
+    for (ax,), (title, rows, matrix) in zip(axes, panels, strict=True):
+        low, high = min(0, min(map(min, matrix))), max(0, max(map(max, matrix)))
+        heat = ax.imshow(matrix, aspect="auto", interpolation="nearest", cmap="Blues", vmin=low,
+                         vmax=high if high != low else 1)
+        ax.set_yticks(range(len(rows)), rows)
+        ax.set_xticks(ticks, [turns[i] for i in ticks])
+        ax.tick_params(labelsize=8, length=0, pad=4)
+        ax.set_title(title, loc="left", fontsize=10)
+        ax.spines[:].set_visible(False)
+        for y in range(1, len(rows)):
+            ax.axhline(y - .5, color="white", linewidth=.6)
+        if len(turns) <= 10:
+            for x in range(1, len(turns)):
+                ax.axvline(x - .5, color="white", linewidth=.6)
+            for y, series in enumerate(matrix):
+                for x, v in enumerate(series):
+                    ax.text(x, y, f"{v:,}", fontsize=8, ha="center", va="center",
+                            color="white" if heat.norm(v) > .62 else "#132f42")
+        scale = figure.colorbar(heat, ax=ax, ticks=sorted({low, high}), pad=.018, aspect=8)
+        scale.ax.tick_params(labelsize=8, length=0)
+        scale.outline.set_visible(False)
+    footer = "Observed turn index, equally spaced by checkpoint. Seats follow players.csv. Each panel has its own scale."
+    if zeros:
+        footer += "\nZero for every seat at every checkpoint — " + ", ".join(zeros)
+    figure.supxlabel(footer, fontsize=9)
+    figure.savefig(path, dpi=135)
+
+
+def _frequencies(path: Path, tables: Tables, note: str) -> None:
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
 
-    directory.mkdir()
-    points = [s for s in tables["state_by_turn_player"] if s["canonical"]]
-    palette = ("#0072B2", "#D55E00", "#00896C", "#A24482", "#596B75", "#946C00")
-    figure = Figure(figsize=(13, 9), layout="constrained")
-    panels = figure.subplots(3, 3, sharex=True).flat
-    bank = [r for r in tables["bank_inventory_by_turn"] if r["canonical"]]
-    figure.suptitle(f"First saved checkpoint of each turn · one game · {len(bank)} observed turns\n"
-                    "Balances and assets in game dollars. Check the tables for overlapping points and later states.")
-    for k in ("cash", "net_worth_estimate", "property_value", "building_value", "mortgage_liability",
-              "property_count", "houses", "hotels"):
-        ax = next(panels)
-        for i, p in enumerate(tables["players"]):
-            data = [s for s in points if s["player_id"] == p["player_id"]]
-            ax.scatter([s["turn_index"] for s in data], [s[k] for s in data], s=8, color=palette[i % len(palette)],
-                       label=p["player_id"], alpha=.8)
-        ax.set_title(k.replace("_", " ").capitalize(), fontsize=11)
-        if k == "cash":
-            ax.legend(ncols=2, fontsize=8)
-    ax = next(panels)
-    for i, k in enumerate(("houses_remaining", "hotels_remaining")):
-        ax.scatter([r["turn_index"] for r in bank], [r[k] for r in bank], label=k.split("_")[0], s=8, color=palette[i])
-    ax.set_title("Bank inventory", fontsize=11)
-    ax.legend(fontsize=8)
-    for ax in figure.axes:
-        low, high = ax.get_ylim()
-        ax.set_ylim(low if ax.dataLim.ymin < 0 else 0, max(1, high))
-        ax.grid(axis="y", alpha=.2)
-        ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=6))
-        ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
-    figure.supxlabel("Turn index")
-    figure.savefig(directory / "checkpoints.png", dpi=135)
-
-    figure = Figure(figsize=(13, 8), layout="constrained")
-    for ax, field, label in zip(figure.subplots(1, 2), ("decision_type", "event_type"), ("Resolutions", "Events")):
-        rows = tables["decision_type_counts" if field == "decision_type" else "event_counts"]
+    groups = [("Resolved decisions", "decision_type", tables["decision_type_counts"]),
+              ("Events", "event_type", tables["event_counts"])]
+    heights = [max(1, min(25, len(rows))) for _, _, rows in groups]
+    figure = Figure(figsize=(10, 2.35 + .22 * sum(heights)), layout="constrained")
+    figure.suptitle(f"Counts in one game\n{note}", fontsize=11)
+    maximum = max(r["count"] for _, _, rows in groups for r in rows)
+    for ax, (label, field, rows) in zip(figure.subplots(2, 1, height_ratios=heights), groups, strict=True):
         top = rows[:25][::-1]
         if not top:
-            ax.text(.5, .5, "No records", ha="center", va="center", transform=ax.transAxes)
+            ax.text(.5, .5, f"{label} · no records", ha="center", va="center", transform=ax.transAxes)
             ax.set_axis_off()
             continue
-        ax.barh([r[field].replace("_", " ").lower() for r in top], [r["count"] for r in top], color=palette[0])
-        ax.set_ylim(-.7, max(len(top), 8) - .3)
-        ax.set_title(f"{label} · {sum(r['count'] for r in rows):,} total · {len(top)} of {len(rows)} types")
-        ax.set_xlabel("Count in one game")
+        counts = [r["count"] for r in top]
+        bars = ax.barh(range(len(top)), counts, color="#136b9b", height=.68)
+        ax.set_yticks(range(len(top)), [r[field].replace("_", " ").lower() for r in top])
+        ax.bar_label(bars, padding=4, fontsize=8, fmt="{:,.0f}")
+        ax.set_xlim(0, maximum * 1.13)
+        ax.set_title(f"{label} · {sum(r['count'] for r in rows):,} total · types shown {len(top)} of {len(rows)}",
+                     fontsize=10, loc="left")
         ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=6))
-        ax.tick_params(axis="y", labelsize=8)
-        ax.set_xlim(left=0)
-    figure.savefig(directory / "frequencies.png", dpi=135)
+        ax.grid(axis="x", alpha=.2)
+        ax.set_axisbelow(True)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(labelsize=8, length=0)
+    figure.savefig(path, dpi=135)
 
-    calls = tables["per_call_usage"]
-    if not calls:
-        return
-    figure = Figure(figsize=(12, 7), layout="constrained")
-    figure.suptitle(f"One game · {len(calls)} recorded attempts · gaps indicate missing values")
-    for ax, field, title in zip(figure.subplots(2, 2).flat, ("cost", "latency_ms", "output_tokens", "reasoning_tokens"),
-                                ("Reported cost (USD)", "Latency (ms)", "Output tokens", "Reasoning tokens")):
-        known = [row for row in calls if row[field] is not None]
-        if not known:
-            ax.set_title(title, fontsize=11)
-            ax.set_axis_off()
-            ax.text(.5, .5, f"No values reported in {len(calls)} calls", ha="center", va="center", transform=ax.transAxes)
-            continue
-        ax.scatter([r["call_index"] for r in known], [r[field] for r in known], color=palette[0], s=12)
-        ax.set_title(f"{title} · {len(known)} of {len(calls)} reported", fontsize=11)
-        ax.set_ylim(0, ax.get_ylim()[1] if any(r[field] for r in known) else 1)
-        ax.set_xlim(-.5, len(calls) - .5)
-        ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=6))
-        if field != "cost":
-            ax.yaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
-        ax.grid(axis="y", alpha=.2)
-    figure.supxlabel("Usage ledger row (zero based)")
-    figure.savefig(directory / "usage.png", dpi=135)
+
+def _usage_plot(path: Path, calls: list[Row], note: str) -> None:
+    from matplotlib.figure import Figure
+    from matplotlib.ticker import MaxNLocator
+
+    fields = {"cost": "Cost (USD)", "latency_ms": "Latency (ms)", "output_tokens": "Output tokens",
+              "reasoning_tokens": "Reasoning tokens"}
+    known = {k: [r for r in calls if r[k] is not None] for k in fields}
+    shown = [k for k in fields if known[k]]
+    missing = [label for k, label in fields.items() if not known[k]]
+    figure = Figure(figsize=(10, 1.5 + 1.8 * max(1, len(shown))), layout="constrained")
+    figure.suptitle(f"One game   /   Recorded calls {len(calls):,}\n{note}", fontsize=11)
+    if not shown:
+        figure.text(.5, .5, "No usage values reported for the four fields below", ha="center")
+    else:
+        axes = figure.subplots(len(shown), 1, squeeze=False, sharex=True)
+        for (ax,), k in zip(axes, shown, strict=True):
+            data = known[k]
+            ax.set_title(f"{fields[k]} · {len(data):,} of {len(calls):,} reported", loc="left", fontsize=10)
+            high = max(r[k] for r in data) or 1
+            ax.set_ylim(-.18 * high, 1.12 * high)
+            ax.set_xlim(-.5, len(calls) - .5)
+            ax.axhline(0, linewidth=.7, color="#8397a4")
+            ax.scatter([r["call_index"] for r in data], [r[k] for r in data], color="#00679c", s=16, zorder=3)
+            gaps = [r["call_index"] for r in calls if r[k] is None]
+            ax.scatter(gaps, [-.10 * high] * len(gaps), marker="|", color="#b24614", s=32)
+            ax.spines[:].set_visible(False)
+            ax.grid(axis="y", alpha=.2)
+            ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=10))
+            ax.yaxis.set_major_locator(MaxNLocator(integer=k != "cost", nbins=5))
+            ax.tick_params(labelsize=8, length=0)
+    footer = "Usage row, starting at zero. Orange marks below zero indicate missing reports." if shown else ""
+    if missing:
+        footer += "\nAbsent on every call — " + ", ".join(missing)
+    figure.supxlabel(footer, fontsize=9)
+    figure.savefig(path, dpi=135)
+
+
+def _plots(directory: Path, tables: Tables) -> None:
+    directory.mkdir()
+    note = status_label(tables["run_summary"][0])
+    _checkpoints(directory / "checkpoints.png", tables, note)
+    _frequencies(directory / "frequencies.png", tables, note)
+    if tables["per_call_usage"]:
+        _usage_plot(directory / "usage.png", tables["per_call_usage"], note)
 
 
 def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
@@ -242,7 +302,10 @@ def _publish(saved: Path, stage: Path, *, name: str, source: str, plots: bool, a
             for p in sorted(out.rglob("*")):
                 if p.is_file():
                     entry = zipfile.ZipInfo(p.relative_to(stage).as_posix())
-                    bundle.writestr(entry, p.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+                    entry.file_size = p.stat().st_size
+                    entry.compress_type = zipfile.ZIP_DEFLATED
+                    with p.open("rb") as source_file, bundle.open(entry, "w") as dest_file:
+                        shutil.copyfileobj(source_file, dest_file)
     _json(stage / "saved_game_manifest.json", {
         "schema_version": "saved_game_layout_v2", "run_id": logs.run_id, "saved_game": name,
         "layout": {"run_dir": source, "standard_analysis_dir": "analysis", "standard_analysis_zip": zip_name,

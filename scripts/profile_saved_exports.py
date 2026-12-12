@@ -20,6 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "b96ba5e04ab629bdfbce0be75df3baac74a90869"
+BEFORE_PLOTS = "728cba134fc0d0fd8e10d73feb2e3ea989f99137"
 LOGS = ("events.jsonl", "actions.jsonl", "decisions.jsonl")
 SRC = Path("python/packages/telemetry/src")
 
@@ -44,10 +45,15 @@ def _worker(mode: str, home: Path, folder: Path) -> dict:
     run = folder / "run"
     reads: Counter[str] = Counter()
     tracked = {str(run / k): k for k in LOGS}
+    inputs = {str(p): p.stat().st_size for p in run.rglob("*") if p.is_file()}
+    inputs[str(home / "contracts/data/board.json")] = (home / "contracts/data/board.json").stat().st_size
+    input_reads: Counter[str] = Counter()
 
     def opened(event, args):
         if event == "open" and args[0] in tracked:
             reads[tracked[args[0]]] += 1
+        if event == "open" and args[0] in inputs:
+            input_reads[args[0]] += 1
         if event in {"socket.connect", "socket.sendto"}:
             raise RuntimeError("Profiling must stay offline")
 
@@ -91,7 +97,16 @@ def _worker(mode: str, home: Path, folder: Path) -> dict:
         units, digest = 1, None
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     output = folder.parent / "tables" if mode == "tables" else folder
+    if mode in {"cloud-prior", "cloud-current"}:
+        # Outside the timer. The rendering-only revision must preserve the complete non-PNG product.
+        evidence = {p.relative_to(output).as_posix(): sha256(p.read_bytes()).hexdigest()
+                    for p in sorted(output.rglob("*")) if p.is_file() and run not in p.parents and p.suffix != ".png"}
+        if not evidence:
+            raise ValueError("No analysis product")
+        digest = sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
     return {"mode": mode, "seconds": elapsed, "units_per_second": units / elapsed,
+            "input_bytes": sum(inputs[k] * n for k, n in input_reads.items()),
+            "input_opens": sum(input_reads.values()),
             "peak_mib": rss / (2**20 if sys.platform == "darwin" else 1024), "common_sha256": digest,
             "journal_opens": sum(reads.values()), "journal_bytes": sum(n * (run / k).stat().st_size for k, n in reads.items()),
             "product_bytes": sum(p.stat().st_size for p in output.rglob("*") if p.is_file() and run not in p.parents)}
@@ -110,18 +125,19 @@ def main() -> None:
     with TemporaryDirectory(dir=out) as tmp:
         scratch = Path(tmp)
         _pad(scratch / "bytes/run")
+        homes = {"cloud-original": scratch / "before", "cloud-prior": scratch / "prior"}
         if not args.io_only:
-            # Use only the pinned pre-refactor exporter, package and board in an isolated temporary directory.
-            tree = subprocess.check_output(["git", "archive", BASE, "scripts/standardize_saved_games.py",
-                                            str(SRC), "contracts/data/board.json"], cwd=ROOT)
-            with tarfile.open(fileobj=BytesIO(tree)) as archive:
-                archive.extractall(scratch / "before", filter="data")
+            for mode, ref in (("cloud-original", BASE), ("cloud-prior", BEFORE_PLOTS)):
+                tree = subprocess.check_output(["git", "archive", ref, "scripts/standardize_saved_games.py",
+                                                str(SRC), "contracts/data/board.json"], cwd=ROOT)
+                with tarfile.open(fileobj=BytesIO(tree)) as archive:
+                    archive.extractall(homes[mode], filter="data")
             factory = runpy.run_path(str(ROOT / "python/packages/telemetry/tests/test_expanded_metrics.py"))["_make_saved_game"]
-            modes += ["cloud-original", "cloud-current", "tables"]
+            modes += ["cloud-original", "cloud-prior", "cloud-current", "tables"]
         samples = defaultdict(list)
         for i in range(args.repeat + 1):
             for mode in (modes if i % 2 == 0 else modes[::-1]):
-                home = scratch / "before" if mode == "cloud-original" else ROOT
+                home = homes.get(mode, ROOT)
                 folder = scratch / "bytes"
                 if not mode.startswith("io"):
                     folder = scratch / f"{i}-{mode}" / "fixture"
@@ -135,10 +151,15 @@ def main() -> None:
                     samples[mode].append(result)
         if len({r["common_sha256"] for mode in modes[:3] for r in samples[mode]}) != 1:
             raise ValueError("Loader projections differ")
-        metrics = ("seconds", "units_per_second", "peak_mib", "journal_opens", "journal_bytes", "product_bytes")
+        if not args.io_only and len({r["common_sha256"] for m in ("cloud-prior", "cloud-current")
+                                     for r in samples[m]}) != 1:
+            raise ValueError("Rendering changed the non-PNG export")
+        metrics = ("seconds", "units_per_second", "peak_mib", "journal_opens", "journal_bytes", "input_opens",
+                   "input_bytes", "product_bytes")
         summary = {m: {k: [func(r[k] for r in samples[m]) for func in (min, statistics.median, max)]
                        for k in metrics} for m in modes}
         print(json.dumps({"python": platform.python_version(), "platform": platform.platform(), "base": BASE,
+                          "before_plots": BEFORE_PLOTS,
                           "min_median_max": summary, "samples": samples}, indent=2))
 
 
