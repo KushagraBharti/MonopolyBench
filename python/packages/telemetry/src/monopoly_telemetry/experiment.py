@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timezone
-import json
+from heapq import nlargest
 from pathlib import Path
 from typing import Any
 
+from .execution_cost import reported_amount
 from .run_files import RunFiles
-from .usage import USAGE_FIELDS, cost_totals
-from .writer_jsonl import read_jsonl_strict, write_jsonl
+from .usage import USAGE_FIELDS, checked_attempts, cost_totals
+from .writer_jsonl import iter_jsonl_strict, write_jsonl
+
+Row = dict[str, Any]
 
 
 EXPERIMENT_MANIFEST_VERSION = "experiment_manifest_v1"
@@ -95,16 +99,29 @@ def build_review_cost_aggregate(
     batch_type: str,
     entries: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    calls, decisions, missing = _collect_usage_rows(entries)
-    totals = _usage_totals(calls)
-    if missing:
-        totals["cost"] = None
-    totals["retry_call_count"] = sum(bool(row.get("retry_used")) for row in calls)
-    totals["fallback_call_count"] = sum(bool(row.get("fallback_used")) for row in calls)
-    totals["missing_usage_call_count"] = sum(row.get("accounting_status") == "missing_openrouter_usage" for row in calls)
+    calls, decisions, missing, missing_decisions = _collect_usage_rows(entries)
+    totals = _usage_totals(calls, incomplete=bool(missing))
+    # A retry flag is repeated on the original request and every retry.
+    # Index 1 identifies each retried decision exactly once, even with recovery.
+    linked = [r for r in calls if r.get("applied", True)]
+    totals.update(
+        retry_call_count=sum(r["attempt_index"] > 0 for r in linked),
+        retry_decision_count=sum(r["attempt_index"] == 1 for r in linked),
+        calls_on_retried_decisions=sum(bool(r.get("retry_used")) for r in linked),
+        fallback_call_count=sum(r.get("fallback_model_used") is True for r in calls)
+        if all("fallback_model_used" in r for r in calls) else None,
+        missing_fallback_model_flags=sum("fallback_model_used" not in r for r in calls),
+        fallback_decision_count=sum(r["attempt_index"] == 0 and bool(r.get("fallback_used")) for r in linked),
+        calls_on_fallback_decisions=sum(bool(r.get("fallback_used")) for r in linked),
+        linked_decision_count=sum(r["attempt_index"] == 0 for r in linked),
+        unlinked_call_count=len(calls) - len(linked),
+        missing_usage_call_count=sum(r.get("accounting_status") == "missing_openrouter_usage" for r in calls),
+    )
+    queue, eligible = _manual_review_queue(entries, calls, decisions)
     return {
         "schema_version": "v1",
         "review_cost_aggregate_version": REVIEW_COST_AGGREGATE_VERSION,
+        "review_metrics_version": "review_metrics_v2",
         "batch_id": batch_id,
         "batch_type": batch_type,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -114,15 +131,19 @@ def build_review_cost_aggregate(
         "call_count": len(calls),
         "decision_count": len(decisions),
         "missing_usage_ledger_count": missing,
+        "missing_decision_ledger_count": missing_decisions,
         "totals": totals,
         "by_model": _group(calls, "openrouter_model_id"),
+        "by_participant": _group(calls, "participant_model_id"),
         "by_run": _group(calls, "run_id"),
         "by_decision_type": _group(calls, "decision_type"),
         "by_player": _group(calls, "player_id"),
         "by_turn": _group_by_turn(calls),
         "per_call": calls,
         "per_decision": decisions,
-        "manual_review_queue": _manual_review_queue(entries, calls, decisions),
+        "manual_review_queue": queue,
+        "eligible_review_items": eligible,
+        "omitted_review_items": eligible - len(queue),
     }
 
 
@@ -209,151 +230,175 @@ def _provider_from_model_id(model_id: str) -> str:
     return model_id.split("/", 1)[0] if "/" in model_id else "unknown"
 
 
-def _collect_usage_rows(
-    entries: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    calls: list[dict[str, Any]] = []
-    decisions: list[dict[str, Any]] = []
-    missing = 0
+def _collect_usage_rows(entries: list[Row]) -> tuple[list[Row], list[Row], int, int]:
+    calls: list[Row] = []
+    decisions: list[Row] = []
+    missing = missing_decisions = 0
+    seen: set[str] = set()
+    call_ids: set[str] = set()
     for entry in entries:
-        directory = entry.get("run_dir")
-        if not directory:
-            # Path("") is the current working directory, never a failed run's ledger.
+        run_id = entry.get("run_id")
+        if not isinstance(run_id, str) or not run_id or run_id in seen:
+            raise ValueError("Missing or repeated review run ID")
+        seen.add(run_id)
+        if not entry.get("run_dir"):
             missing += 1
+            missing_decisions += 1
             continue
-        run_dir = Path(directory)
-        if not (run_dir / "usage_attempts.jsonl").is_file():
-            missing += 1
-        for filename, target in (("usage_attempts.jsonl", calls), ("usage_decisions.jsonl", decisions)):
-            for row in read_jsonl_strict(run_dir / filename):
-                if row.get("input_tokens") is None:
-                    row["input_tokens"] = row.get("prompt_tokens")
-                if row.get("output_tokens") is None:
-                    row["output_tokens"] = row.get("completion_tokens")
-                row["batch_run_id"] = str(entry.get("run_id") or "")
-                row["batch_run_index"] = entry.get("run_index")
-                row["batch_status"] = entry.get("status")
-                row["run_dir"] = str(run_dir)
-                target.append(row)
-    return calls, decisions, missing
+        run = Path(entry["run_dir"])
+        source = dict(batch_run_id=run_id, batch_run_index=entry.get("run_index"),
+                      batch_status=entry.get("status"), run_dir=str(run))
+        attempts, summaries = run / "usage_attempts.jsonl", run / "usage_decisions.jsonl"
+        observed = attempts.is_file()
+        missing += not observed
+        by_decision: dict[str, list[Row]] = defaultdict(list)
+        for call in checked_attempts(iter_jsonl_strict(attempts), run_id, call_ids=call_ids):
+            by_decision[call["decision_id"]].append(call)
+            if call.get("cost_status", "known") != "known":
+                call["cost"] = None
+            call.update(source)
+            calls.append(call)
+        if not summaries.is_file():
+            missing_decisions += 1
+            continue
+        linked = set()
+        for decision in iter_jsonl_strict(summaries):
+            key = decision.get("decision_id")
+            n = decision.get("attempt_count")
+            if (decision.get("run_id") != run_id or not isinstance(key, str) or not key or key in linked
+                    or type(n) is not int or n < 1):
+                raise ValueError(f"{run_id}: conflicting decision usage")
+            linked.add(key)
+            if observed:
+                _check_decision(decision, by_decision.pop(key, []))
+            decision.update(source)
+            decisions.append(decision)
+        if by_decision:
+            raise ValueError(f"{run_id}: decision usage is missing calls")
+    for rows in calls, decisions:
+        for row in rows:
+            if row.get("input_tokens") is None:
+                row["input_tokens"] = row.get("prompt_tokens")
+            if row.get("output_tokens") is None:
+                row["output_tokens"] = row.get("completion_tokens")
+    return calls, decisions, missing, missing_decisions
 
 
-def _usage_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    totals = {field: 0 for field in USAGE_FIELDS if field != "cost"}
+def _check_decision(decision: Row, calls: list[Row]) -> None:
+    key = decision["decision_id"]
+    if len(calls) != decision["attempt_count"]:
+        raise ValueError(f"{key}: decision and attempt counts disagree")
+    for call in calls:
+        if call.get("applied", True) and any(call.get(k) != decision.get(k)
+                                             for k in ("decision_type", "player_id", "turn_index")):
+            raise ValueError(f"{key}: decision and attempt refer to different observations")
+    # Historical usage files sometimes saved the known part as the whole.
+    # Keep it available while making a partial bill or token sum explicit.
+    if len(calls) == 1:
+        total = reported_amount(calls[0].get("cost"))
+        known = total or 0.0
+    else:
+        metrics = _usage_totals(calls)
+        total, known = metrics["cost"], metrics["known_cost_subtotal"]
+        for field in metrics.get("known_subtotals", {}):
+            decision[field] = None
+        if metrics.get("known_subtotals"):
+            decision["known_subtotals"] = metrics["known_subtotals"]
+    price = reported_amount(decision.get("cost"))
+    if price is not None and abs(price - known) > 1e-9:
+        raise ValueError(f"{key}: decision and attempt costs disagree")
+    if total is None and price is not None:
+        decision["recorded_cost"] = price
+        decision["known_cost_subtotal"] = known
+    decision["cost"] = total
+
+
+_FIELDS = tuple(k for k in USAGE_FIELDS if k != "cost")
+
+
+def _usage_totals(rows: list[Row], *, incomplete: bool = False) -> Row:
+    totals = cost_totals(rows)
+    if incomplete:
+        totals["cost"] = None
+    missing: dict[str, int] = {}
+    known: dict[str, int] = {}
+    for key in _FIELDS:
+        values = [v for r in rows if type(v := r.get(key)) is int and v >= 0]
+        if len(values) < len(rows) or incomplete:
+            totals[key] = None
+            if values:
+                known[key] = sum(values)
+            if len(values) != len(rows):
+                missing[key] = len(rows) - len(values)
+        else:
+            totals[key] = sum(values)
+    if missing:
+        totals["missing_by_field"] = missing
+    if known:
+        totals["known_subtotals"] = known
+    return totals
+
+
+def _group(rows: list[Row], key: str) -> Row:
+    groups: dict[str, list[Row]] = defaultdict(list)
     for row in rows:
-        for field in totals:
-            value = row.get(field)
-            if type(value) is int:
-                totals[field] += value
-    return {**totals, **cost_totals(rows)}
+        value = row.get(key)
+        if key == "participant_model_id" and not value:
+            value = row.get("openrouter_model_id")
+        groups[value or "unknown"].append(row)
+    return {name: {"count": len(calls), **_usage_totals(calls)} for name, calls in groups.items()}
 
 
-def _group(rows: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        grouped.setdefault(str(row.get(key) or "unknown"), []).append(row)
-    return {name: {"count": len(calls), **_usage_totals(calls)} for name, calls in grouped.items()}
-
-
-def _group_by_turn(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+def _group_by_turn(rows: list[Row]) -> list[Row]:
+    groups: dict[tuple[str, int], list[Row]] = defaultdict(list)
     for row in rows:
         turn = row.get("turn_index")
         if type(turn) is int:
-            grouped.setdefault((str(row.get("run_id") or "unknown"), turn), []).append(row)
+            groups[row["run_id"], turn].append(row)
     return [
         {"run_id": run_id, "turn_index": turn, "call_count": len(calls), **_usage_totals(calls)}
-        for (run_id, turn), calls in sorted(grouped.items())
+        for (run_id, turn), calls in sorted(groups.items())
     ]
 
 
-def _manual_review_queue(
-    entries: list[dict[str, Any]],
-    calls: list[dict[str, Any]],
-    decisions: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    queue: list[dict[str, Any]] = []
-    queue.extend(_outlier_rows(calls, "cost", "high_cost_call"))
-    queue.extend(_outlier_rows(calls, "reasoning_tokens", "high_reasoning_tokens_call"))
-    for row in calls:
-        if row.get("fallback_used") or row.get("retry_used") or row.get("accounting_status") == "missing_openrouter_usage":
-            queue.append(_queue_item(row, "reliability_review"))
-    for entry in entries:
-        if entry.get("status") != "completed":
-            queue.append(
-                {
-                    "queue_item_type": "failed_run",
-                    "run_id": entry.get("run_id"),
-                    "run_dir": entry.get("run_dir"),
-                    "status": entry.get("status"),
-                    "error": entry.get("error"),
-                    "suggested_labels": ["tool_reliability_issue"],
-                }
-            )
-    decision_scores = {
-        (row["run_dir"], str(row["decision_id"])): row
-        for row in decisions
-        if row.get("decision_id") is not None
-    }
-    seen: set[str] = set()
-    unique: list[dict[str, Any]] = []
-    for item in queue:
-        marker = json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        if marker in seen:
-            continue
-        seen.add(marker)
-        # The same micro fixture can have the same decision ID in several runs.
-        key = (item.get("run_dir"), str(item.get("decision_id")))
-        if item.get("decision_id") is not None and key in decision_scores:
-            item["decision_usage"] = decision_scores[key]
-        unique.append(item)
-    return unique[:500]
+_REVIEW_FIELDS = (
+    "run_id", "run_dir", "decision_id", "attempt_index", "call_id", "turn_index", "decision_type", "player_id",
+    "openrouter_model_id", "participant_model_id", "cost", "input_tokens", "output_tokens", "reasoning_tokens",
+    "total_tokens", "latency_ms", "retry_used", "fallback_used", "fallback_model_used", "response_condition",
+    "accounting_status", "error_type",
+)
 
 
-def _outlier_rows(rows: list[dict[str, Any]], field: str, item_type: str) -> list[dict[str, Any]]:
-    numeric = [row for row in rows if isinstance(row.get(field), (int, float)) and float(row[field]) > 0]
-    numeric.sort(key=lambda row: float(row.get(field) or 0), reverse=True)
-    return [_queue_item(row, item_type) for row in numeric[:25]]
-
-
-def _queue_item(row: dict[str, Any], item_type: str) -> dict[str, Any]:
-    return {
-        "queue_item_type": item_type,
-        "run_id": row.get("run_id"),
-        "run_dir": row.get("run_dir"),
-        "decision_id": row.get("decision_id"),
-        "attempt_index": row.get("attempt_index"),
-        "turn_index": row.get("turn_index"),
-        "decision_type": row.get("decision_type"),
-        "player_id": row.get("player_id"),
-        "openrouter_model_id": row.get("openrouter_model_id"),
-        "cost": row.get("cost"),
-        "input_tokens": row.get("input_tokens"),
-        "output_tokens": row.get("output_tokens"),
-        "reasoning_tokens": row.get("reasoning_tokens"),
-        "total_tokens": row.get("total_tokens"),
-        "latency_ms": row.get("latency_ms"),
-        "retry_used": row.get("retry_used"),
-        "fallback_used": row.get("fallback_used"),
-        "suggested_labels": _suggested_labels(row, item_type),
-    }
-
-
-def _suggested_labels(row: dict[str, Any], item_type: str) -> list[str]:
-    labels: list[str] = []
-    decision_type = str(row.get("decision_type") or "")
-    if "TRADE" in decision_type:
-        labels.append("bad_trade")
-    if "LIQUIDATION" in decision_type or "BUILD" in decision_type or "MORTGAGE" in decision_type:
-        labels.append("cash_buffer_error")
-    if "AUCTION" in decision_type:
-        labels.append("auction_overpay")
-    if "JAIL" in decision_type:
-        labels.append("jail_policy_error")
-    if row.get("fallback_used") or item_type == "reliability_review":
-        labels.append("tool_reliability_issue")
-    if item_type == "high_cost_call":
-        labels.append("cost_outlier")
-    if item_type == "high_reasoning_tokens_call":
-        labels.append("reasoning_token_outlier")
-    return labels or ["manual_review"]
+def _manual_review_queue(entries: list[Row], calls: list[Row], decisions: list[Row]) -> tuple[list[Row], int]:
+    """Keep failed runs visible. Spread the remaining review slots over the whole ledger."""
+    limit = 500
+    failed = [{"queue_item_type": "failed_run", "run_id": e["run_id"], "run_dir": e.get("run_dir"),
+               "status": e.get("status"), "error": e.get("error"), "suggested_labels": ["manual_review"]}
+              for e in entries if e.get("status") != "completed"]
+    queue = failed[:limit]
+    reasons: dict[int, list[str]] = defaultdict(list)
+    for field, label in (("cost", "high_cost_call"), ("reasoning_tokens", "high_reasoning_tokens_call")):
+        valid = (i for i, r in enumerate(calls) if type(r.get(field)) in (int, float) and r[field] > 0)
+        for i in nlargest(25, valid, key=lambda i: calls[i][field]):
+            reasons[i].append(label)
+    priority = list(reasons)
+    others = []
+    for i, row in enumerate(calls):
+        if (not row.get("applied", True) or row.get("fallback_used") or row.get("retry_used") or row["attempt_index"] > 0
+                or row.get("accounting_status") == "missing_openrouter_usage"):
+            if i not in reasons:
+                others.append(i)
+            reasons[i].append("reliability_review")
+    take = min(len(others), max(0, limit - len(queue) - len(priority)))
+    priority.extend(others[(2 * i + 1) * len(others) // (2 * take)] for i in range(take))
+    usage = {(r["run_id"], r["decision_id"]): r for r in decisions}
+    for i in priority[:limit - len(queue)]:
+        row = calls[i]
+        item = {k: row.get(k) for k in _REVIEW_FIELDS}
+        item.update(queue_item_type=reasons[i][0], reasons=reasons[i], suggested_labels=["manual_review"],
+                    linked_attempt=row.get("applied", True))
+        key = row["run_id"], row["decision_id"]
+        if row.get("applied", True) and key in usage:
+            item["decision_usage"] = usage[key]
+        queue.append(item)
+    return queue, len(failed) + len(reasons)

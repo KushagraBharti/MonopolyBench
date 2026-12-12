@@ -99,6 +99,25 @@ A decision may have a corrective retry or a changed response format. A request w
 - Version 5 reads `cloud/execution_cost.json` once per game if present. It is available in staging before the final ledger is packaged. The 20 files total 5,798,352 bytes. Their call details agree with all 8,687 records in `cloud/ledger.json`. Only the extra rows need a separate table. Missing call IDs, duplicate IDs, an unmatched usage row, a wrong stage or a contradictory generation invalidate the join. Neither estimates nor unverified amounts enter the known subtotal.
 - Supply the game root for this check. The manifest fingerprints the cost file separately under `cloud_source_sha256`. The `--copy-run` option includes this one file alongside the raw run and quality checks. The CLI does not copy the cloud request store. When the file is absent the cloud counts are unavailable. A present, verified empty ledger reports zero.
 
+### Reviewing retry and token coverage
+
+The [cost review](../python/packages/telemetry/src/monopoly_telemetry/experiment.py) retains the `review_cost_aggregate_v2` envelope and labels the new counters `review_metrics_v2`. Older aggregates counted calls with the decision's retry or fallback flag. The flags apply to the entire decision. Use `calls_on_retried_decisions` and `calls_on_fallback_decisions` to reproduce those historical counts.
+
+| Twenty railway games | Unit | Count |
+|---|---|---:|
+| `calls_on_retried_decisions` | Every flagged linked request, including originals | 3,380 |
+| `retry_call_count` | Linked resolver requests after stage zero | 1,690 |
+| `retry_decision_count` | Stage one, once per decision even with further attempts | 1,690 |
+| `calls_on_fallback_decisions` | Linked requests on decisions ending in a default move | 132 |
+| `fallback_decision_count` | Decisions ending in a deterministic default | 66 |
+| `fallback_call_count` | Calls explicitly routed to an alternate model | 0 |
+
+An older format without alternate-model flags leaves that count null. The reported model string stays in `by_model`. Compare seats using `by_participant`, which uses the ledger model when the participant field is absent. `decision_count` counts records in the decision usage ledger. `linked_decision_count` counts stage-zero attempts linked to a resolution. An unlinked physical charge remains in spend. Transport retries outside both usage journals need the separate cloud records above.
+
+Totals for incompletely reported fields are null. Inspect `known_subtotals` and `missing_by_field` for partial reporting, and check missing ledgers separately. The 20 games report 39,432,549 tokens on 7,076 of 8,679 attempt rows. Two older summaries (`mock-39153` decision 75 and `frontier-191` decision 389) give the price of one attempt as the decision total while another attempt lacks a price. The projection preserves `recorded_cost` and marks the total unknown.
+
+The queue gives failed runs priority, takes up to 25 calls with the largest positive charges and 25 with the largest reported reasoning counts, and spreads remaining slots over eligible reliability records in ledger order. One call can have multiple reasons. This is a diagnostic sample with a 500-item limit. It cannot estimate prevalence. In a read-only check of the 20 games in path order, the previous queue showed 476 distinct calls across 14 games. The new one includes 500 distinct calls across 20 games and reports 2,905 omitted items. A costly auction or trade no longer gets a suggested economic error label purely from its decision type.
+
 ### Software measurements
 
 Seven repetitions after one warm-up per mode on an Apple M5 Pro, macOS 27.3, CPython 3.14.7. Alternating order, one fresh process per measurement. Values show the median and full range. Peak resident memory includes the worker interpreter. [Recorded samples](research_export_timings.jsonl) and [measurement code](../scripts/profile_saved_exports.py) are included. Use revision `25cb1fe153cf6dd9ad8c7c4de539f33ee605c4af` with history and the Python workspace dependencies for the exact software fixture. The current profiler pins the three optimization revisions separately and checks that repeated current exports agree. Its padded input now includes both requests and responses. Compare modes from the same invocation. Later table schemas and bytes differ from the recorded samples.
