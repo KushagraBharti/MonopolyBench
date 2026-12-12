@@ -174,9 +174,10 @@ Substantive post-freeze changes require a versioned amendment and a decision abo
 which results need repeating. Model-facing changes require explicit authorization.
 Historical BYOK availability, balance, and prices must be refreshed before spending.
 
-The old E1/E2 code and generated readiness reports are unchanged. A future scoped
-task must adapt reusable controls into a new campaign contract and test it. Do not
-fake E1 completion or bypass existing gates.
+The [E1/E2 archive](research_protocol/README.md) preserves the generated reports
+and original code revision. The July program recorded no completed E1 games.
+Future campaign controls require a new tested contract. Keep the historical
+gates and evidence separate.
 
 ## 5. Work packages
 
