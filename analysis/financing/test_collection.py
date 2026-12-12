@@ -62,6 +62,34 @@ def operator(reply, ceiling="20"):
         yield folder, send, posts
 
 
+@contextmanager
+def scripted_fixture():
+    # One excluded board, scripted actions. Replace every policy by a fixed
+    # declaration. This exercises reporting without running the study.
+    def reply(n, body):
+        view = json.loads(body["messages"][1]["content"])
+        choices = {
+            "READING_RAILROAD": ["mortgage:VIRGINIA_AVENUE", "mortgage:PACIFIC_AVENUE",
+                                 "mortgage:NORTH_CAROLINA_AVENUE"],
+            "PACIFIC_AVENUE": ["mortgage:ILLINOIS_AVENUE", "declare"],
+        }
+        script = choices.get(view["keep_unmortgaged"], ["declare"])
+        reply = answer(n, script[len(view["your_actions_since_prior_pledge"])])
+        if view["keep_unmortgaged"] == "PACIFIC_AVENUE":
+            del reply["usage"]["total_tokens"]
+        return reply
+
+    with (operator(reply) as (folder, send, posts),
+          patch.dict(review.PORTFOLIOS, pilot=1),
+          patch.object(report.sampling, "prior_holdings", return_value=set()),
+          patch.object(review, "HISTORY_HASH", sha256(b"").hexdigest()),
+          patch.object(review, "RULES", {"fixture"}),
+          patch.object(references, "REFERENCES", ("fixture",)),
+          patch.object(report, "REFERENCES", ("fixture",)),
+          patch.object(references, "select", return_value="declare")):
+        yield folder, send, posts
+
+
 class Collection(unittest.TestCase):
     def test_identical_repeats_are_distinct_but_a_lost_receipt_is_never_resent(self):
         def reply(n, _):
@@ -160,26 +188,7 @@ class Collection(unittest.TestCase):
             self.assertEqual(len(posts), 2)
 
     def test_sealed_example_regrades_to_the_known_contrast_and_expands_a_loss(self):
-        # One excluded board, scripted actions. Replace every policy by a fixed
-        # declaration. This exercises reporting without running the study.
-        def reply(n, body):
-            view = json.loads(body["messages"][1]["content"])
-            choices = {
-                "READING_RAILROAD": ["mortgage:VIRGINIA_AVENUE", "mortgage:PACIFIC_AVENUE",
-                                     "mortgage:NORTH_CAROLINA_AVENUE"],
-                "PACIFIC_AVENUE": ["mortgage:ILLINOIS_AVENUE", "declare"],
-            }
-            script = choices.get(view["keep_unmortgaged"], ["declare"])
-            return answer(n, script[len(view["your_actions_since_prior_pledge"])])
-
-        with (operator(reply) as (folder, send, posts),
-              patch.dict(review.PORTFOLIOS, pilot=1),
-              patch.object(report.sampling, "prior_holdings", return_value=set()),
-              patch.object(review, "HISTORY_HASH", sha256(b"").hexdigest()),
-              patch.object(review, "RULES", {"fixture"}),
-              patch.object(references, "REFERENCES", ("fixture",)),
-              patch.object(report, "REFERENCES", ("fixture",)),
-              patch.object(references, "select", return_value="declare")):
+        with scripted_fixture() as (folder, send, posts):
             with self.assertRaisesRegex(ValueError, "closed"):
                 report.report(folder, "000")
             identity = send()["ledger_sha256"]
@@ -223,6 +232,28 @@ class Collection(unittest.TestCase):
             self.assertEqual(json.loads((trace / "manifest.json").read_bytes())["replay_sha256"],
                              failed["replay_sha256"])
             self.assertEqual(len((trace / "actions.jsonl").read_bytes().splitlines()), 3)
+            # These four lost episodes also have missing token counts. Preserve
+            # both reasons while writing each set of raw bytes exactly once.
+            group = folder / "traces"
+            packed = report.export(folder, identity, group, report_sha=result,
+                                   groups=["failure_or_missing", "missing_token_counts"])
+            with ZipFile(group / "traces.zip") as z:
+                index = json.loads(z.read("index.json"))["traces"]
+                self.assertEqual(len(index), packed["traces"])
+                self.assertEqual({r["slot"] for r in index}, {r["slot"] for r in rows if r["arm"] in ("four", "either")})
+                selected, = [r for r in index if r["slot"] == failed["slot"]]
+                self.assertEqual(selected["groups"], ["failure_or_missing", "missing_token_counts"])
+                prefix = selected["directory"]
+                self.assertEqual({p.relative_to(trace).as_posix(): p.read_bytes()
+                                  for p in trace.rglob("*") if p.is_file()},
+                                 {k.removeprefix(prefix): z.read(k) for k in z.namelist() if k.startswith(prefix)})
+            queue = folder / "analysis/review_queue.json"
+            saved = queue.read_bytes()
+            queue.write_bytes(saved.replace(b'"ordinary"', b'"unexpected"'))
+            with self.assertRaisesRegex(ValueError, "changed review queue"):
+                report.export(folder, identity, folder / "wrong", report_sha=result)
+            self.assertFalse((folder / "wrong").exists())
+            queue.write_bytes(saved)
             success = next(r for r in rows if r["arm"] == "alternate")
             # A fixed legal odd bundle passes every alternate, fails every four,
             # and tracks neither assignment. Check this without running a policy.

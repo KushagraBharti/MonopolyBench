@@ -75,7 +75,13 @@ D="$R/$PHASE"
 - `episodes.jsonl.gz` contains one row per scheduled episode including unstarted slots. `attempts.jsonl.gz` lists reservations, keyed by route, zero-based schedule slot and step. `references.jsonl.gz` contains deterministic controls once per display. Read `review_queue.json` for failures, unstarted slots, missing core token counts, output overruns and seeded samples of ordinary and blocked cases. Inspect the attempt rows for each flagged slot.
 - The private ZIP contains cases, exclusions, allocation, schedule, route aliases with model and endpoint, board, action traces and a standalone checker. Run the trusted source copy of `review.py` above. It verifies the historical list digest, disjointness, design constraints, schedule, cash, stopping consistency, signed and paired counts, signed bounds and the exact test. It cannot establish which actor supplied a trace, why a stop occurred, whether every prior exposure was disclosed, how random the assignments were or how an action was chosen. The receipt ledger, raw prompts, replies, generation IDs, charges and bootstrap ranges remain outside the ZIP. Keep it private until separate release approval.
 
-Review raw failures and a sample of ordinary responses. For each attempted slot choose `ROUTE` and `SLOT` from the queue. A trace destination must be new.
+Review raw failures and a sample of ordinary responses. Set `REPORT` to the separately saved report manifest SHA-256 from `grade`. The following **private** archive contains the original requests and replies. Never include it in the smaller independent review ZIP.
+
+```sh
+"$P" -B -m "$T.report" pack "$D" --ledger-sha256 "${LEDGER:?}" --report-sha256 "${REPORT:?}" --out "$D/traces/queue"
+```
+
+This verifies the queue against the pinned report and walks the sealed ledger once. Inside `traces/queue/traces.zip`, read `index.json` to find each route and zero-based slot. Each attempted selection appears once even when several flags overlap. Unstarted slots stay in the report. To restrict the export, repeat `--group` for any of `failure_or_missing`, `ordinary`, `blocked`, `missing_token_counts` and `above_requested_output`. For one attempted slot only, choose `ROUTE` and `SLOT` from the queue and use the command below instead. Each destination must be new and outside the original evidence.
 
 ```sh
 "$P" -B -m "$T.report" extract "$D" --ledger-sha256 "${LEDGER:?}" --route "${ROUTE:?}" --slot "${SLOT:?}" --out "$D/traces/$ROUTE-$SLOT"
