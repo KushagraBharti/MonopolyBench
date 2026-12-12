@@ -220,7 +220,22 @@ def test_cancel_stops_open_games_and_keeps_the_failed_original(store):
     assert repeated["job_id"] == queued["job_id"] and repeated["status"] == "cancelled"
 
 
-def test_individual_technical_rerun_reuses_seed_seats_and_rank_only_once(store, campaign):
+def test_individual_technical_rerun_reuses_seed_seats_and_rank_only_once(store, campaign, monkeypatch):
+    connect = store.connect
+
+    @contextmanager
+    def inspect_publication():
+        with connect() as db:
+            yield db
+            changed = db.total_changes
+        if changed:
+            # A concurrent dashboard must never see a chargeable game
+            # without a cell, even if the process exits at this commit.
+            with connect() as reader:
+                assert not reader.execute("""SELECT 1 FROM jobs LEFT JOIN cells USING(job_id)
+                    WHERE jobs.status='queued' AND cells.job_id IS NULL""").fetchone()
+
+    monkeypatch.setattr(store, "connect", inspect_publication)
     start_cell(store, campaign, 0)
     original, = jobs(store)
     store.execute("UPDATE jobs SET status='failed'")

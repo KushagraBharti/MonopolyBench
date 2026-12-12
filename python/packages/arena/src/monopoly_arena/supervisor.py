@@ -52,18 +52,17 @@ class Supervisor:
                     continue
                 self.finalizer = subprocess.Popen([sys.executable, "-m", "monopoly_arena.finalizer", "--job", candidate["job_id"]])
                 break
-        for job in store.rows("SELECT jobs.* FROM jobs JOIN campaigns USING(campaign_id) WHERE jobs.status='failed' AND jobs.kind='campaign' AND campaigns.status!='cancelled'"):
-            cell = store.rows("SELECT * FROM cells WHERE campaign_id=? AND cell_index=?", (job["campaign_id"], job["cell_index"]))[0]
-            if cell["rerun_count"] == 0:
-                config = json.loads(job["config_json"])
-                config["run_id"] += "-rerun1"
-                try:
-                    rerun = store.create_job(config, kind="campaign", key="rerun:"+job["job_id"], campaign_id=job["campaign_id"], cell_index=job["cell_index"], rank=job["execution_rank"], rerun_of=job["job_id"])
-                except CampaignClosed:
-                    continue
-                store.execute("UPDATE cells SET rerun_count=1,job_id=?,status='queued' WHERE campaign_id=? AND cell_index=?", (rerun["job_id"], job["campaign_id"], job["cell_index"]))
-                if store.state("individual_start:" + job["job_id"]):
-                    store.set_state("individual_start:" + rerun["job_id"], True)
+        for job in store.rows("""SELECT jobs.* FROM jobs JOIN campaigns USING(campaign_id)
+                JOIN cells USING(job_id) WHERE jobs.status='failed' AND jobs.kind='campaign'
+                AND campaigns.status NOT IN ('cancelled','done') AND cells.rerun_count=0"""):
+            config = json.loads(job["config_json"])
+            config["run_id"] += "-rerun1"
+            try:
+                store.create_job(config, kind="campaign", key="rerun:" + job["job_id"],
+                                 campaign_id=job["campaign_id"], cell_index=job["cell_index"],
+                                 rank=job["execution_rank"], rerun_of=job["job_id"])
+            except CampaignClosed:
+                continue
         if store.state("drain") or store.state("account_stop"):
             return
         if shutil.disk_usage(store.root).free < float(os.getenv("MB_DISK_RESERVE_GB", "5"))*1e9:

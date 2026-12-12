@@ -128,21 +128,47 @@ class JobStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT * FROM jobs WHERE idempotency_key=?", (key,)).fetchone()
-            if old:
-                if old["config_sha256"] != digest:
-                    raise ValueError("Idempotency key reused with different configuration")
-                return dict(old)
+            if old and old["config_sha256"] != digest:
+                raise ValueError("Idempotency key reused with different configuration")
             if campaign_id is not None:
-                campaign = db.execute("SELECT status FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
-                if campaign and campaign[0] in {"cancelled", "done"}:
+                campaign = db.execute("SELECT status,git_sha,image_digest FROM campaigns WHERE campaign_id=?",
+                                      (campaign_id,)).fetchone()
+                if campaign and campaign["status"] in {"cancelled", "done"}:
+                    if old:
+                        return dict(old)
                     raise CampaignClosed("This campaign has finished or was cancelled.")
-            db.execute("""INSERT INTO jobs(job_id,run_id,kind,campaign_id,cell_index,execution_rank,
-                rerun_of_job_id,config_json,config_sha256,seed,git_sha,image_digest,idempotency_key,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (job_id, run_id, kind, campaign_id, cell_index, rank, rerun_of, raw, digest,
-                 config["seed"], config["git_sha"], config["image_digest"], key, time.time()))
-        job = self.job(job_id)
-        atomic_write(self.root / "jobs" / job_id / "job.json", encode(job).encode())
+                if cell_index is not None and (not campaign or any(
+                    campaign[k] != config[k] for k in ("git_sha", "image_digest")
+                )):
+                    raise ValueError("The app version changed. Create a new campaign before starting games.")
+            if old:
+                job = dict(old)
+            else:
+                db.execute("""INSERT INTO jobs(job_id,run_id,kind,campaign_id,cell_index,execution_rank,
+                    rerun_of_job_id,config_json,config_sha256,seed,git_sha,image_digest,idempotency_key,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (job_id, run_id, kind, campaign_id, cell_index, rank, rerun_of, raw, digest,
+                     config["seed"], config["git_sha"], config["image_digest"], key, time.time()))
+                job = dict(db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone())
+            if campaign_id is not None and cell_index is not None:
+                # Link both new jobs and interrupted admissions from older deployments.
+                # A stale request cannot replace the newer technical rerun.
+                if rerun_of:
+                    changed = db.execute("""UPDATE cells SET rerun_count=1, job_id=?, status='queued'
+                        WHERE campaign_id=? AND cell_index=? AND job_id=? AND rerun_count=0""",
+                        (job["job_id"], campaign_id, cell_index, rerun_of)).rowcount
+                    if changed:
+                        db.execute("""INSERT OR REPLACE INTO account_state
+                            SELECT ?, 'true', ? FROM account_state WHERE key=? AND value_json='true'""",
+                            ("individual_start:" + job["job_id"], time.time(), "individual_start:" + rerun_of))
+                else:
+                    changed = db.execute("""UPDATE cells SET job_id=?, not_started_reason=NULL
+                        WHERE campaign_id=? AND cell_index=? AND job_id IS NULL AND run_id=?""",
+                        (job["job_id"], campaign_id, cell_index, run_id)).rowcount
+                if not changed and not old:
+                    raise CampaignClosed("This game is no longer awaiting admission.")
+        if not old:
+            atomic_write(self.root / "jobs" / job_id / "job.json", encode(job).encode())
         return job
 
     def claim(self, job_id: str) -> str | None:
