@@ -362,3 +362,25 @@ def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
         write_trace_failure_artifacts(files)
     assert read_jsonl_strict(files.review_queue_path) == queue
 
+    # A declared stop can censor one menu. Its start can exist even when
+    # no action was applied. Preserve the event without inventing a grade.
+    stopped = init_run_files(tmp_path, "interrupted")
+    request = {"decision_id": "open", "player_id": "p1", "decision_type": "BUY_DECISION"}
+    for i, (kind, data) in enumerate([("GAME_STARTED", {}), ("LLM_DECISION_REQUESTED", request),
+                                      ("GAME_ENDED", {"reason": "STOPPED"})]):
+        stopped.write_event({"run_id": stopped.run_id, "turn_index": 1, "event_id": f"e{i}", "seq": i,
+                             "type": kind, "actor": {"player_id": None}, "payload": data})
+    marker = {"schema_version": "v1", "run_id": stopped.run_id, "event_count": 2, "action_count": 0, "reason": "STOPPED"}
+    path = stopped.run_dir / "operator_stop.json"
+    stopped.write_json_artifact(path, marker)
+    assert write_trace_failure_artifacts(stopped)["trace_summary"]["unanswered_request"] == "open"
+    stopped.write_decision(dict(request, run_id=stopped.run_id, turn_index=1, phase="decision_started"))
+    assert write_trace_failure_artifacts(stopped)["failure_summary"]["total_findings"] == 0
+    assert not json.loads(stopped.decision_index_path.read_bytes())["decisions"]
+    stopped.write_json_artifact(path, dict(marker, action_count=1))
+    with pytest.raises(ValueError, match="operator stop"):
+        write_trace_failure_artifacts(stopped)
+    path.unlink()
+    with pytest.raises(ValueError, match="incomplete start"):
+        write_trace_failure_artifacts(stopped)
+
