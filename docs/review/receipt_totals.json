@@ -44,9 +44,17 @@
       "elapsed_ms": 139665,
       "median_ms": 3040,
       "above_180s": 0,
+      "p95_ms": 4815,
+      "max_ms": 7484,
       "credits_usd": "0",
       "upstream_byok_usd": "0.070082",
-      "after_strict_stop_usd": "0"
+      "after_strict_stop_usd": "0",
+      "outcomes": {
+        "passing_pairs": 8,
+        "passing_portfolios": 8,
+        "lost_by_action_step": {},
+        "stops_by_accepted_actions": {}
+      }
     },
     "opus": {
       "passing": 16,
@@ -74,9 +82,17 @@
       "elapsed_ms": 140759,
       "median_ms": 3080,
       "above_180s": 0,
+      "p95_ms": 4395,
+      "max_ms": 5357,
       "credits_usd": "0",
       "upstream_byok_usd": "0.345448",
-      "after_strict_stop_usd": "0"
+      "after_strict_stop_usd": "0",
+      "outcomes": {
+        "passing_pairs": 8,
+        "passing_portfolios": 8,
+        "lost_by_action_step": {},
+        "stops_by_accepted_actions": {}
+      }
     },
     "gemini": {
       "passing": 12,
@@ -104,9 +120,20 @@
       "elapsed_ms": 221609,
       "median_ms": 4681.0,
       "above_180s": 0,
+      "p95_ms": 6869,
+      "max_ms": 9938,
       "credits_usd": "0.057770",
       "upstream_byok_usd": "0",
-      "after_strict_stop_usd": "0"
+      "after_strict_stop_usd": "0",
+      "outcomes": {
+        "passing_pairs": 5,
+        "passing_portfolios": 5,
+        "lost_by_action_step": {
+          "mortgage_1": 2,
+          "mortgage_2": 2
+        },
+        "stops_by_accepted_actions": {}
+      }
     },
     "grok": {
       "passing": 16,
@@ -134,9 +161,17 @@
       "elapsed_ms": 1430320,
       "median_ms": 20332,
       "above_180s": 1,
+      "p95_ms": 76616,
+      "max_ms": 222812,
       "credits_usd": "0.668192",
       "upstream_byok_usd": "0",
-      "after_strict_stop_usd": "0"
+      "after_strict_stop_usd": "0",
+      "outcomes": {
+        "passing_pairs": 8,
+        "passing_portfolios": 8,
+        "lost_by_action_step": {},
+        "stops_by_accepted_actions": {}
+      }
     }
   },
   "replication": {
@@ -166,9 +201,31 @@
       "elapsed_ms": 701007,
       "median_ms": 3518.0,
       "above_180s": 0,
+      "p95_ms": 5132,
+      "max_ms": 6158,
       "credits_usd": "0",
       "upstream_byok_usd": "0.326802",
-      "after_strict_stop_usd": "0"
+      "after_strict_stop_usd": "0",
+      "outcomes": {
+        "passing_pairs": 32,
+        "passing_portfolios": 8,
+        "lost_by_action_step": {},
+        "stops_by_accepted_actions": {},
+        "repeat": {
+          "observed": 32,
+          "changed_first": 2,
+          "changed_path": 2,
+          "changed_actions": 0,
+          "changed_grade": 0
+        },
+        "order": {
+          "observed": 32,
+          "changed_first": 4,
+          "changed_path": 17,
+          "changed_actions": 4,
+          "changed_grade": 0
+        }
+      }
     },
     "opus": {
       "passing": 64,
@@ -196,9 +253,54 @@
       "elapsed_ms": 753474,
       "median_ms": 3542.0,
       "above_180s": 0,
+      "p95_ms": 4959,
+      "max_ms": 6580,
       "credits_usd": "1.382980",
       "upstream_byok_usd": "0.222760",
-      "after_strict_stop_usd": "0.911416"
+      "after_strict_stop_usd": "0.911416",
+      "outcomes": {
+        "passing_pairs": 32,
+        "passing_portfolios": 8,
+        "lost_by_action_step": {},
+        "stops_by_accepted_actions": {},
+        "repeat": {
+          "observed": 32,
+          "changed_first": 1,
+          "changed_path": 5,
+          "changed_actions": 1,
+          "changed_grade": 0
+        },
+        "order": {
+          "observed": 32,
+          "changed_first": 1,
+          "changed_path": 16,
+          "changed_actions": 5,
+          "changed_grade": 0
+        }
+      },
+      "strict_outcomes": {
+        "passing_pairs": 0,
+        "passing_portfolios": 0,
+        "lost_by_action_step": {},
+        "stops_by_accepted_actions": {
+          "3": 1,
+          "0": 55
+        },
+        "repeat": {
+          "observed": 0,
+          "changed_first": 0,
+          "changed_path": 0,
+          "changed_actions": 0,
+          "changed_grade": 0
+        },
+        "order": {
+          "observed": 1,
+          "changed_first": 1,
+          "changed_path": 1,
+          "changed_actions": 1,
+          "changed_grade": 0
+        }
+      }
     },
     "gemini": {
       "passing": 58,
@@ -226,9 +328,34 @@
       "elapsed_ms": 1161265,
       "median_ms": 4838,
       "above_180s": 0,
+      "p95_ms": 8133,
+      "max_ms": 53762,
       "credits_usd": "0.303202",
       "upstream_byok_usd": "0",
-      "after_strict_stop_usd": "0"
+      "after_strict_stop_usd": "0",
+      "outcomes": {
+        "passing_pairs": 26,
+        "passing_portfolios": 6,
+        "lost_by_action_step": {
+          "mortgage_3": 4,
+          "mortgage_2": 2
+        },
+        "stops_by_accepted_actions": {},
+        "repeat": {
+          "observed": 32,
+          "changed_first": 0,
+          "changed_path": 4,
+          "changed_actions": 1,
+          "changed_grade": 0
+        },
+        "order": {
+          "observed": 32,
+          "changed_first": 2,
+          "changed_path": 17,
+          "changed_actions": 10,
+          "changed_grade": 2
+        }
+      }
     },
     "grok": {
       "passing": 63,
@@ -256,9 +383,33 @@
       "elapsed_ms": 12234173,
       "median_ms": 24738.5,
       "above_180s": 19,
+      "p95_ms": 272700,
+      "max_ms": 706787,
       "credits_usd": "4.851548",
       "upstream_byok_usd": "0",
-      "after_strict_stop_usd": "0"
+      "after_strict_stop_usd": "0",
+      "outcomes": {
+        "passing_pairs": 31,
+        "passing_portfolios": 7,
+        "lost_by_action_step": {
+          "declaration_1": 1
+        },
+        "stops_by_accepted_actions": {},
+        "repeat": {
+          "observed": 32,
+          "changed_first": 4,
+          "changed_path": 9,
+          "changed_actions": 1,
+          "changed_grade": 1
+        },
+        "order": {
+          "observed": 32,
+          "changed_first": 4,
+          "changed_path": 19,
+          "changed_actions": 7,
+          "changed_grade": 1
+        }
+      }
     }
   }
 }
