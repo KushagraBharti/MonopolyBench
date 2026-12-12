@@ -9,7 +9,7 @@ from typing import Any, Literal, TypedDict
 from monopoly_telemetry.execution_cost import execution_cost, reported_amount
 
 from .execution_policy import OperationalPause
-from .job_store import JobStore, control_pause
+from .job_store import JobStore
 
 
 class BudgetScope(TypedDict):
@@ -101,7 +101,7 @@ def _read_budget(store: JobStore, job_id: str, *, check_controls: bool) -> Budge
         if job is None:
             raise KeyError(job_id)
         if check_controls:
-            pause = control_pause(db)
+            pause = store.control_pause(db)
             if pause:
                 raise OperationalPause(pause)
             if job["status"] in {"paused", "cancelled"}:

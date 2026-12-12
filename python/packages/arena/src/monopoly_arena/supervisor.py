@@ -8,13 +8,12 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Callable
 
 from .cloud_campaign import enqueue_cells
 from .campaign_controls import resume_campaign_jobs
 from .cloud_preflight import preflight
 from .execution_policy import data_root, worker_limits
-from .job_store import JobStore, CampaignClosed, boot_ready, control_pause
+from .job_store import JobStore, CampaignClosed, boot_ready
 from .worker import writer_lock
 
 
@@ -47,7 +46,7 @@ class Supervisor:
                     jobs.cell_index, jobs.execution_rank FROM jobs JOIN campaigns USING(campaign_id)
                 JOIN cells USING(job_id) WHERE jobs.status='failed' AND jobs.kind='campaign'
                 AND campaigns.status NOT IN ('cancelled','done') AND cells.rerun_count=0""").fetchall()
-            campaigns = None if control_pause(db) else [
+            campaigns = None if store.control_pause(db) else [
                 row[0] for row in db.execute("SELECT campaign_id FROM campaigns WHERE status='running'")
             ]
 
@@ -91,7 +90,7 @@ class Supervisor:
 
         with store.admission() as batch:
             db = batch.db
-            if control_pause(db):
+            if store.control_pause(db):
                 return
             db.execute("""UPDATE jobs SET status='recovering',pause_reason=NULL WHERE status='paused'
                 AND job_id IN (SELECT job_id FROM pauses WHERE next_retry_at<=?)
@@ -150,16 +149,17 @@ class Supervisor:
                     campaign_active[campaign_id] += 1
 
 
-async def run_supervisor(store: JobStore, stopping: Callable[[], bool]) -> None:
+async def run_supervisor(store: JobStore) -> None:
     # Preflight can take minutes. Keep recovery and the drain signal responsive
     # while new jobs remain gated on a fresh successful report.
     store.set_state("preflight", {"passed": False, "status": "running"})
     check = asyncio.create_task(preflight(store))
     supervisor = Supervisor(store)
     try:
-        while not stopping():
+        while not store.drain_requested:
             supervisor.tick()
-            await asyncio.sleep(2)
+            if not store.drain_requested:
+                await asyncio.sleep(2)
     finally:
         check.cancel()
         await asyncio.gather(check, return_exceptions=True)
@@ -180,16 +180,9 @@ def main() -> None:
     with writer_lock(store.root / ".supervisor.lock"):
         store.set_state("drain", False)
         store.execute("UPDATE jobs SET status='recovering',pause_reason=NULL WHERE status='paused' AND pause_reason='drain'")
-        stopping = False
-
-        def stop(*_: object) -> None:
-            nonlocal stopping
-            stopping = True
-            store.set_state("drain", True)
-
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
-        asyncio.run(run_supervisor(store, lambda: stopping))
+        signal.signal(signal.SIGTERM, store.request_drain)
+        signal.signal(signal.SIGINT, store.request_drain)
+        asyncio.run(run_supervisor(store))
 
 
 if __name__ == "__main__":

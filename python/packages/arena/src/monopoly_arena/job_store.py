@@ -1,6 +1,7 @@
 """Short, serialized SQLite transactions; files hold research evidence."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 import hashlib
 import json
@@ -73,12 +74,6 @@ def read_state(db: sqlite3.Connection, key: str, default: Any = None) -> Any:
     return json.loads(row[0]) if row else default
 
 
-def control_pause(db: sqlite3.Connection) -> str | None:
-    if read_state(db, "account_stop"):
-        return "account_error"
-    return "drain" if read_state(db, "drain") else None
-
-
 def boot_ready(db: sqlite3.Connection) -> bool:
     report = read_state(db, "preflight")
     return isinstance(report, dict) and report.get("passed") is True
@@ -91,9 +86,26 @@ class CampaignClosed(ValueError):
 class JobStore:
     def __init__(self, root: Path):
         self.root = root
+        self.drain_requested = False
         root.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.executescript(SCHEMA)
+
+    def request_drain(self, *_: object) -> None:
+        """Stop admission now. A signal may have interrupted our own write transaction."""
+        if self.drain_requested:
+            return
+        self.drain_requested = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # Before startup or after shutdown, no other tasks are running here.
+        loop.call_soon_threadsafe(self.set_state, "drain", True)
+
+    def control_pause(self, db: sqlite3.Connection) -> str | None:
+        if read_state(db, "account_stop"):
+            return "account_error"
+        return "drain" if self.drain_requested or read_state(db, "drain") else None
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -150,7 +162,7 @@ class JobStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status,started_at FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-            if not row or row["status"] not in {"queued", "recovering"} or control_pause(db):
+            if not row or row["status"] not in {"queued", "recovering"} or self.control_pause(db):
                 return None
             # A hold can arrive between queue selection and taking the writer lock.
             # The offline soak uses direct claims without a boot preflight.
