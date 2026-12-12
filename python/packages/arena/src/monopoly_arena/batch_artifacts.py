@@ -384,16 +384,23 @@ def _run_actual_tokens(entry: dict[str, Any]) -> int | None:
     return int(value) if isinstance(value, (int, float)) else None
 
 
+def recorded_cost_stop(budget: float, actual: float, *, complete: bool) -> str | None:
+    if actual >= budget:
+        return f"actual_cost_{actual}_meets_or_exceeds_budget_{budget}"
+    if not complete:
+        return "incomplete_cost_coverage_cannot_verify_remaining_budget"
+    return None
+
+
 def should_stop_for_budget(config: dict[str, Any], run_entries: list[dict[str, Any]]) -> str | None:
     if str(config.get("budget_policy") or "stop_immediately") != "stop_immediately":
         return None
     budget = config.get("cost_budget")
     if isinstance(budget, (int, float)):
-        actual = batch_actual_cost(run_entries)
-        if actual >= float(budget):
-            return f"actual_cost_{actual}_meets_or_exceeds_budget_{float(budget)}"
-        if batch_cost_coverage(run_entries) != "complete":
-            return "incomplete_cost_coverage_cannot_verify_remaining_budget"
+        stop = recorded_cost_stop(float(budget), batch_actual_cost(run_entries),
+                                  complete=batch_cost_coverage(run_entries) == "complete")
+        if stop:
+            return stop
         preflight = budget_preflight_estimate(config, run_entries)
         estimate = preflight.get("estimated_next_run_cost")
         remaining = preflight.get("remaining_budget")

@@ -50,16 +50,17 @@ async def run_scenario(
     fixture_errors = validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"])
     if fixture_errors:
         raise ValueError(f"Quarantined legacy fixture {config.scenario_id}: {fixture_errors}")
-    return await _run_fixture(config, scenario, runs_dir=runs_dir, openrouter_factory=openrouter_factory)
+    return await run_fixture(config, scenario, runs_dir=runs_dir, openrouter_factory=openrouter_factory)
 
 
-async def _run_fixture(
+async def run_fixture(
     config: MicroRunConfig,
     scenario: dict[str, Any],
     *,
     runs_dir: Path | None,
     openrouter_factory: Callable[[], Any],
 ) -> dict[str, Any]:
+    """Execute a private copy of a fixture already screened by the caller."""
     decision = scenario["decision_point"]
     focal_player_id = scenario["focal_player_id"]
     focal_name = next(
@@ -228,7 +229,7 @@ async def run_suite(
     results: list[dict[str, Any]] = []
     for scenario_id in suite["scenario_ids"]:
         results.append(
-            await _run_fixture(
+            await run_fixture(
                 MicroRunConfig(
                     scenario_id=scenario_id,
                     openrouter_model_id=model_id,
@@ -298,7 +299,7 @@ class MicroBatch:
         }
         self._entries.append(entry)
         try:
-            result = await _run_fixture(
+            result = await run_fixture(
                 MicroRunConfig(
                     scenario_id=scenario_id, openrouter_model_id=model, run_id=run_id,
                     prompt_condition=self.request.prompt_condition, reasoning=self.request.reasoning,

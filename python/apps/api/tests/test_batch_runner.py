@@ -11,58 +11,21 @@ from monopoly_arena.batch_run import run_batch
 from monopoly_arena.paths import default_players_config_path
 
 
-def _extract_payload(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
-    for message in messages:
-        if message.get("role") != "user":
-            continue
-        try:
-            payload = json.loads(message.get("content", "{}"))
-        except json.JSONDecodeError:
-            continue
-        if "action_state" in payload and "game_state" in payload:
-            action_state = payload.get("action_state", {})
-            legal_actions = [
-                {"action": tool.get("function", {}).get("name")}
-                for tool in tools or []
-                if tool.get("function", {}).get("name")
-            ]
-            normalized = dict(payload)
-            normalized["decision"] = {
-                "decision_type": action_state.get("decision_type"),
-                "player_id": action_state.get("actor_player_id"),
-                "legal_actions": legal_actions,
-            }
-            normalized["decision_focus"] = action_state
-            normalized["full_state"] = payload.get("game_state")
-            return normalized
-        if "decision" in payload and "full_state" in payload:
-            return payload
-    return None
-
-
 class DeterministicOpenRouter:
-    async def create_chat_completion(self, *, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, **_: Any):
-        payload = _extract_payload(messages, tools)
-        decision = payload["decision"] if payload else {}
-        legal = {entry.get("action") for entry in decision.get("legal_actions", [])}
-        if "buy_property" in legal:
-            action_name, args = "buy_property", {}
-        elif "start_auction" in legal:
-            action_name, args = "start_auction", {}
-        elif "end_turn" in legal:
-            action_name, args = "end_turn", {}
-        elif "reject_trade" in legal:
-            action_name, args = "reject_trade", {}
-        else:
-            action_name, args = next(iter(legal)), {}
-        args = {
-            **args,
-            "public_message": "",
-            "private_thought": "test",
-        }
+    def __init__(self, prices=(0.0,)):
+        self.calls = 0
+        self.prices = prices
+
+    async def create_chat_completion(self, *, tools, **kwargs):
+        legal = [tool["function"]["name"] for tool in tools]
+        preferred = ("buy_property", "start_auction", "end_turn", "reject_trade")
+        action_name = next((name for name in preferred if name in legal), legal[0])
+        args = {"public_message": "", "private_thought": "test"}
+        price = self.prices[min(self.calls, len(self.prices) - 1)]
+        self.calls += 1
         payload = {
-            "id": "resp-1",
-            "usage": {"cost": 0.0},
+            "id": f"resp-{self.calls}",
+            "usage": {"cost": price, "total_tokens": 10},
             "choices": [
                 {
                     "message": {
@@ -92,27 +55,12 @@ class DeterministicOpenRouter:
         )
 
 
-class CountingOpenRouter(DeterministicOpenRouter):
-    create_calls = 0
-
-    async def create_chat_completion(
-        self,
-        *,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        **kwargs: Any,
-    ):
-        type(self).create_calls += 1
-        return await super().create_chat_completion(messages=messages, tools=tools, **kwargs)
-
-
 class FailingOpenRouter:
     async def create_chat_completion(self, **_: Any):
         raise RuntimeError("scripted batch failure")
 
 
-def test_batch_runner_writes_index_and_summaries(tmp_path: Path) -> None:
-    config_path = tmp_path / "batch.json"
+def test_batch_runner_writes_index_and_resumes_without_charging_twice(tmp_path: Path) -> None:
     config = {
         "batch_id": "batch-test",
         "seeds": [11, 12],
@@ -122,19 +70,16 @@ def test_batch_runner_writes_index_and_summaries(tmp_path: Path) -> None:
         "batch_seed": 99,
         "max_turns": 8,
     }
-    config_path.write_text(json.dumps(config), encoding="utf-8")
-
-    index_path = asyncio.run(
-        run_batch(
-            json.loads(config_path.read_text(encoding="utf-8")),
-            runs_dir=tmp_path,
-            openrouter_factory=DeterministicOpenRouter,
-        )
-    )
-
-    assert index_path.exists()
+    client = DeterministicOpenRouter()
+    index_path = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+    calls = client.calls
+    assert calls > 0
+    before = index_path.read_bytes()
+    asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+    assert client.calls == calls and index_path.read_bytes() == before
     batch_dir = tmp_path / "batches" / "batch-test"
     assert index_path == batch_dir / "run_index.jsonl"
+    assert json.loads((batch_dir / "batch_config.json").read_text())["max_turns"] == 8
     for artifact_name in [
         "batch_config.json",
         "batch_manifest.json",
@@ -184,6 +129,7 @@ def test_batch_runner_writes_index_and_summaries(tmp_path: Path) -> None:
 
     for line in lines:
         entry = json.loads(line)
+        assert entry["status"] == "completed"
         run_dir = Path(entry["run_dir"])
         summary_path = run_dir / "summary.json"
         assert summary_path.exists()
@@ -259,30 +205,6 @@ def test_batch_failure_continuation_obeys_unknown_cost_budget_guard(tmp_path: Pa
     assert (batch_dir / "artifact_manifest.json").exists()
 
 
-def test_batch_runner_resume_skips_existing_completed_runs(tmp_path: Path) -> None:
-    config = {
-        "batch_id": "batch-resume-test",
-        "seeds": [31],
-        "matches": 1,
-        "players": str(default_players_config_path()),
-        "resume": True,
-        "max_turns": 8,
-    }
-    CountingOpenRouter.create_calls = 0
-    asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=CountingOpenRouter))
-    first_call_count = CountingOpenRouter.create_calls
-    assert first_call_count > 0
-
-    index_path = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=CountingOpenRouter))
-
-    assert CountingOpenRouter.create_calls == first_call_count
-    rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(rows) == 1
-    assert rows[0]["status"] == "completed"
-    batch_config = json.loads((tmp_path / "batches" / "batch-resume-test" / "batch_config.json").read_text(encoding="utf-8"))
-    assert batch_config["max_turns"] == 8
-
-
 def test_batch_budget_preflight_uses_historical_actual_costs() -> None:
     config = {"cost_budget": 1.6, "budget_policy": "stop_immediately"}
     entries = [
@@ -299,23 +221,65 @@ def test_batch_budget_preflight_uses_historical_actual_costs() -> None:
     assert should_stop_for_budget(config, entries) == "remaining_budget_0.5_less_than_historical_max_run_cost_0.6"
 
 
-@pytest.mark.parametrize("second_usage", [{"totals": {"cost": 0.25}, "known_cost_subtotal": 0.25},
-                                          {"totals": {"cost": None}, "known_cost_subtotal": 0.1}, None])
-def test_micro_batch_cost_aggregates_keep_unknown_cost_unknown(tmp_path, second_usage) -> None:
-    import json
-    from monopoly_arena.batch_run import _micro_cost_report, _micro_token_report
-    entries = []
-    for index, usage in enumerate(({"totals": {"cost": 0.5}, "known_cost_subtotal": 0.5}, second_usage)):
-        run_dir = tmp_path / f"micro-{index}"
-        run_dir.mkdir()
-        if usage is not None:
-            (run_dir / "usage.json").write_text(json.dumps(usage))
-        entries.append({"run_dir": str(run_dir), "run_id": f"micro-{index}", "model_id": "test/model"})
-    cost = _micro_cost_report(entries)
-    tokens = _micro_token_report(entries)
-    known = 0.5 + ((second_usage or {}).get("known_cost_subtotal") or 0)
-    expected = 0.75 if second_usage and second_usage["totals"]["cost"] is not None else None
-    assert cost["total_actual_cost"] == expected
-    assert tokens["totals"]["cost"] == expected and tokens["totals"]["known_cost_subtotal"] == known
-    assert cost["by_model"]["test/model"]["cost"] == expected
-    assert cost["by_run"]["micro-0"]["cost"] == 0.5
+SCENARIOS = [
+    "buy-or-auction-vermont-light-blue-tempo-01",
+    "buy-or-auction-connecticut-light-blue-low-buffer-02",
+    "buy-or-auction-new-york-orange-high-traffic-03",
+]
+
+
+@pytest.mark.parametrize("budget,prices,expected_calls,total", [
+    (0, [0.5], 0, 0.0),
+    (1, [0.5], 2, 1.0),
+    (1, [0.5, None], 2, None),
+])
+def test_micro_batch_uses_recorded_spend_before_another_scenario(tmp_path, budget, prices, expected_calls, total):
+    client = DeterministicOpenRouter(prices)
+    config = {"batch_type": "micro_suite", "model_ids": ["test/model"], "scenario_ids": SCENARIOS, "cost_budget": budget}
+    index = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+    assert client.calls == expected_calls
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    assert [row["scenario_id"] for row in rows] == SCENARIOS[:expected_calls]
+    cost = json.loads((index.parent / "cost_report.json").read_text())
+    tokens = json.loads((index.parent / "token_report.json").read_text())
+    report = json.loads((index.parent / "budget_report.json").read_text())
+    assert report["stop_reason"]
+    assert cost["total_actual_cost"] == tokens["totals"]["cost"] == report["actual_cost"] == total
+    assert tokens["totals"]["known_cost_subtotal"] == (0.5 if total is None else total)
+    if rows:
+        assert cost["by_model"]["test/model"]["cost"] == total
+        assert cost["by_run"][rows[0]["run_id"]]["cost"] == 0.5
+
+
+def test_mixed_batch_keeps_full_game_expenses_in_the_shared_cap(tmp_path):
+    client = DeterministicOpenRouter([0.5])
+    config = {"batch_type": "mixed", "model_ids": ["test/model"], "scenario_ids": SCENARIOS,
+              "cost_budget": 0.5, "seeds": [11], "max_turns": 2}
+    index = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+    full, micro = [Path(json.loads(line)["run_index_jsonl"]) for line in index.read_text().splitlines()]
+    assert json.loads(full.read_text())["status"] == "completed"
+    assert micro.read_text() == ""
+    assert json.loads((micro.parent / "budget_report.json").read_text())["stop_reason"]
+
+
+def test_mixed_batch_screens_all_fixtures_before_spending_on_full_games(tmp_path):
+    config = {"batch_type": "mixed", "seeds": [11], "max_turns": 2,
+              "scenario_ids": [SCENARIOS[0], "unknown-fixture"]}
+    with pytest.raises(ValueError, match="Quarantined"):
+        asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
+
+
+def test_failed_micro_scenario_without_usage_records_unknown_spend_before_raising(tmp_path):
+    config = {"batch_type": "micro_suite", "model_ids": ["test/model"], "scenario_ids": SCENARIOS}
+
+    def fail_during_setup():
+        raise RuntimeError("client setup failed")
+
+    clients = iter([object, fail_during_setup])
+    with pytest.raises(RuntimeError, match="client setup failed"):
+        asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: next(clients)()))
+    batch = tmp_path / "batches" / "batch"
+    assert json.loads((batch / "run_index.jsonl").read_text())["status"] == "failed"
+    report = json.loads((batch / "budget_report.json").read_text())
+    assert report["actual_cost"] is None
+    assert report["stop_reason"] == "incomplete_cost_coverage_cannot_verify_remaining_budget"

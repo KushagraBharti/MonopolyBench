@@ -17,6 +17,7 @@ from .batch_artifacts import (
     build_batch_run_specs,
     build_run_entry,
     normalized_batch_config,
+    recorded_cost_stop,
     should_stop_for_budget,
     write_batch_dynamic_artifacts,
     write_batch_static_artifacts,
@@ -35,19 +36,23 @@ async def run_batch(
 ) -> Path:
     batch_id = str(config.get("batch_id") or config.get("output_dir") or "batch")
     batch_type = str(config.get("batch_type") or "full_game")
-    if batch_type == "micro_suite":
-        return await _run_micro_suite_batch(
-            config,
-            batch_id=batch_id,
-            runs_dir=runs_dir,
-            openrouter_factory=openrouter_factory,
-        )
-    if batch_type == "mixed":
-        return await _run_mixed_batch(
-            config,
-            batch_id=batch_id,
-            runs_dir=runs_dir,
-            openrouter_factory=openrouter_factory,
+    if batch_type in {"micro_suite", "mixed"}:
+        # Screen the entire selection before even the full-game component can spend.
+        catalog = importlib.import_module("monopoly_microbench.catalog")
+        suite_id = str(config.get("micro_suite_id") or config.get("suite_id") or "micro-v1")
+        suite = catalog.get_suite(suite_id)
+        selected = config.get("scenario_ids")
+        if selected is None:
+            selected = suite["scenario_ids"]
+        if not isinstance(selected, list) or not selected or not all(isinstance(value, str) for value in selected):
+            raise ValueError("Select at least one scenario ID.")
+        if len(set(selected)) != len(selected):
+            raise ValueError("Duplicate scenario IDs would share the same run directory.")
+        sources = catalog.preflight_selection(selected)
+        run_component = _run_mixed_batch if batch_type == "mixed" else _run_micro_suite_batch
+        return await run_component(
+            config, batch_id=batch_id, suite_id=suite_id, sources=sources,
+            runs_dir=runs_dir, openrouter_factory=openrouter_factory,
         )
     seeds = [int(seed) for seed in config.get("seeds", []) if isinstance(seed, (int, float))]
     matches = int(config.get("matches", len(seeds) if seeds else 0))
@@ -148,25 +153,8 @@ async def run_batch(
 
         run_files.write_snapshot(runner.get_snapshot())
 
-        async def on_event(event: dict[str, Any]) -> None:
-            run_files.write_event(event)
-
-        async def on_snapshot(snapshot: dict[str, Any]) -> None:
-            run_files.write_snapshot(snapshot)
-
-        async def on_summary(summary: dict[str, Any]) -> None:
-            run_files.write_summary(summary)
-
-        async def on_decision(entry: dict[str, Any]) -> None:
-            run_files.write_decision(entry)
-
         try:
-            await runner.run(
-                on_event=on_event,
-                on_snapshot=on_snapshot,
-                on_summary=on_summary,
-                on_decision=on_decision,
-            )
+            await runner.run()
             entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="completed")
         except Exception as exc:
             entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="failed", error=str(exc))
@@ -212,6 +200,8 @@ async def _run_mixed_batch(
     config: dict[str, Any],
     *,
     batch_id: str,
+    suite_id: str,
+    sources: dict[str, bytes],
     runs_dir: Path | None,
     openrouter_factory: Callable[[], Any] | None,
 ) -> Path:
@@ -219,6 +209,7 @@ async def _run_mixed_batch(
     parent_dir = runs_root / "batches" / batch_id
     parent_dir.mkdir(parents=True, exist_ok=True)
     component_entries: list[dict[str, Any]] = []
+    full_budget = None
     if config.get("seeds"):
         full_config = {
             **config,
@@ -226,6 +217,7 @@ async def _run_mixed_batch(
             "batch_id": str(config.get("full_game_batch_id") or f"{batch_id}-full-game"),
         }
         full_index = await run_batch(full_config, runs_dir=runs_root, openrouter_factory=openrouter_factory)
+        full_budget = json.loads((full_index.parent / "budget_report.json").read_bytes())
         component_entries.append({"component_type": "full_game", "run_index_jsonl": str(full_index)})
     micro_config = {
         **config,
@@ -235,6 +227,9 @@ async def _run_mixed_batch(
     micro_index = await _run_micro_suite_batch(
         micro_config,
         batch_id=micro_config["batch_id"],
+        suite_id=suite_id,
+        sources=sources,
+        full_budget=full_budget,
         runs_dir=runs_root,
         openrouter_factory=openrouter_factory,
     )
@@ -261,7 +256,10 @@ async def _run_mixed_batch(
 async def _run_micro_suite_batch(
     config: dict[str, Any],
     *,
+    full_budget: dict[str, Any] | None = None,
     batch_id: str,
+    suite_id: str,
+    sources: dict[str, bytes],
     runs_dir: Path | None,
     openrouter_factory: Callable[[], Any] | None,
 ) -> Path:
@@ -269,13 +267,7 @@ async def _run_micro_suite_batch(
     paths = batch_paths(runs_root, batch_id)
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
-    suite_id = str(config.get("micro_suite_id") or config.get("suite_id") or "micro-v1")
     prompt_condition = str(config.get("prompt_condition") or "live_game")
-    scenario_ids = [
-        str(value)
-        for value in config.get("scenario_ids", [])
-        if isinstance(value, str)
-    ] or None
     model_configs = _micro_model_configs(config)
     if not model_configs:
         players_path = config.get("players")
@@ -293,11 +285,7 @@ async def _run_micro_suite_batch(
     model_ids = [str(row["openrouter_model_id"]) for row in model_configs]
 
     micro_runner = importlib.import_module("monopoly_microbench.runner")
-    micro_catalog = importlib.import_module("monopoly_microbench.catalog")
-    run_scenario = getattr(micro_runner, "run_scenario")
-    micro_config_cls = getattr(micro_runner, "MicroRunConfig")
-    suite = micro_catalog.get_suite(suite_id)
-    selected_scenarios = scenario_ids or list(suite["scenario_ids"])
+    selected_scenarios = list(sources)
     normalized_config = {
         **normalized_batch_config(
             {
@@ -337,7 +325,8 @@ async def _run_micro_suite_batch(
     _write_json(paths["model_pricing_snapshot"], pricing_snapshot)
 
     result_entries: list[dict[str, Any]] = []
-    budget_stop_reason: str | None = None
+    usage = _MicroUsage()
+    budget_stop_reason = usage.stop_reason(normalized_config, full_budget)
     factory = openrouter_factory or OpenRouterClient
     continue_on_failure = bool(config.get("continue_on_failure", False))
     for model_config in model_configs:
@@ -347,23 +336,24 @@ async def _run_micro_suite_batch(
             if budget_stop_reason:
                 break
             run_id = f"{batch_id}-{_safe_micro_id(model_id)}-{scenario_id}"
+            failure = None
             try:
-                result = await run_scenario(
-                    micro_config_cls(
+                result = await micro_runner.run_fixture(
+                    micro_runner.MicroRunConfig(
                         scenario_id=scenario_id,
                         openrouter_model_id=model_id,
                         prompt_condition=prompt_condition,
                         reasoning=reasoning,
                         run_id=run_id,
                     ),
+                    json.loads(sources[scenario_id]),
                     runs_dir=runs_root,
                     openrouter_factory=factory,
                 )
                 status = "completed"
                 error = None
             except Exception as exc:
-                if not continue_on_failure:
-                    raise
+                failure = exc
                 result = {}
                 status = "failed"
                 error = str(exc)
@@ -385,14 +375,17 @@ async def _run_micro_suite_batch(
                 "result": result,
             }
             result_entries.append(entry)
-            budget_stop_reason = _micro_should_stop_for_budget(normalized_config, result_entries)
-            _write_micro_batch_dynamic(paths, normalized_config, result_entries, credits_before, {}, budget_stop_reason)
+            usage.record(entry)
+            budget_stop_reason = usage.stop_reason(normalized_config, full_budget)
+            _write_micro_batch_dynamic(paths, normalized_config, result_entries, usage, credits_before, {}, budget_stop_reason)
+            if failure is not None and not continue_on_failure:
+                raise failure
         if budget_stop_reason:
             break
     credits_client = factory()
     credits_after = await _openrouter_metadata_snapshot(credits_client, method_name="get_credits")
     await _maybe_close(credits_client)
-    _write_micro_batch_dynamic(paths, normalized_config, result_entries, credits_before, credits_after, budget_stop_reason)
+    _write_micro_batch_dynamic(paths, normalized_config, result_entries, usage, credits_before, credits_after, budget_stop_reason)
     return paths["run_index_jsonl"]
 
 
@@ -458,28 +451,47 @@ def _micro_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
     return model_configs
 
 
-def _micro_should_stop_for_budget(config: dict[str, Any], entries: list[dict[str, Any]]) -> str | None:
-    if str(config.get("budget_policy") or "stop_immediately") != "stop_immediately":
+class _MicroUsage:
+    """Account once when a scenario finishes. Round only the published totals."""
+
+    def __init__(self) -> None:
+        self.totals = _empty_usage_totals()
+        self.by_model: dict[str, dict[str, Any]] = {}
+        self.by_run: dict[str, dict[str, Any]] = {}
+
+    def record(self, entry: dict[str, Any]) -> None:
+        totals = _run_usage_totals(entry)
+        _add_usage_totals(self.totals, totals)
+        for groups, key in ((self.by_model, "model_id"), (self.by_run, "run_id")):
+            row = groups.setdefault(entry[key], _empty_usage_totals())
+            row["run_count"] = row.get("run_count", 0) + 1
+            _add_usage_totals(row, totals)
+
+    def stop_reason(self, config: dict[str, Any], full_budget: dict[str, Any] | None) -> str | None:
+        if config["budget_policy"] != "stop_immediately":
+            return None
+        # In a mixed batch the full games have already consumed part of both caps.
+        known = self.totals["known_cost_subtotal"]
+        tokens = self.totals["total_tokens"]
+        complete = self.totals["cost"] is not None
+        if full_budget is not None:
+            known += full_budget["known_cost_subtotal"]
+            tokens += full_budget["total_actual_tokens"]
+            complete = complete and full_budget["cost_coverage"] == "complete"
+        reason = recorded_cost_stop(config["cost_budget"], round(known, 10), complete=complete)
+        if reason:
+            return reason
+        token_budget = config.get("token_budget")
+        if isinstance(token_budget, (int, float)) and tokens >= int(token_budget):
+            return f"actual_tokens_{tokens}_meets_or_exceeds_budget_{int(token_budget)}"
         return None
-    token_budget = config.get("token_budget")
-    if isinstance(token_budget, (int, float)):
-        actual_tokens = 0
-        for entry in entries:
-            usage_path = Path(str(entry.get("run_dir"))) / "usage.json"
-            usage = read_json_object(usage_path)
-            totals = usage.get("totals") if isinstance(usage.get("totals"), dict) else {}
-            total_tokens = totals.get("total_tokens") if isinstance(totals, dict) else None
-            if isinstance(total_tokens, (int, float)):
-                actual_tokens += int(total_tokens)
-        if actual_tokens >= int(token_budget):
-            return f"actual_tokens_{actual_tokens}_meets_or_exceeds_budget_{int(token_budget)}"
-    return None
 
 
 def _write_micro_batch_dynamic(
     paths: dict[str, Path],
     config: dict[str, Any],
     entries: list[dict[str, Any]],
+    usage: _MicroUsage,
     credits_before: dict[str, Any],
     credits_after: dict[str, Any],
     budget_stop_reason: str | None,
@@ -492,9 +504,24 @@ def _write_micro_batch_dynamic(
     _write_json(paths["category_breakdown"], _micro_category_breakdown(entries))
     _write_json(paths["scorecard_summary"], {"schema_version": "v1", "batch_type": "micro_suite", "leaderboard": leaderboard})
     _write_json(paths["statistical_summary"], _micro_statistical_summary(entries))
-    _write_json(paths["usage_summary"], _micro_usage_summary(entries))
-    _write_json(paths["token_report"], _micro_token_report(entries))
-    _write_json(paths["cost_report"], _micro_cost_report(entries))
+    totals = _rounded_usage(usage.totals)
+    groups = {
+        "by_model": {key: _rounded_usage(row) for key, row in usage.by_model.items()},
+        "by_run": {key: _rounded_usage(row) for key, row in usage.by_run.items()},
+    }
+    source = {"source": "openrouter_actuals_only", "local_tokenizer_estimates_used": False}
+    _write_json(paths["usage_summary"], {
+        "schema_version": "v1", "usage_accounting_version": "micro_batch_usage_summary_v1", **source,
+        "total_tokens": totals["total_tokens"], "total_cost": totals["cost"],
+    })
+    _write_json(paths["token_report"], {
+        "schema_version": "v1", "usage_accounting_version": "micro_batch_token_report_v1", **source,
+        "totals": totals, **groups,
+    })
+    _write_json(paths["cost_report"], {
+        "schema_version": "v1", "usage_accounting_version": "micro_batch_cost_report_v1", **source,
+        "total_actual_cost": totals["cost"], **groups,
+    })
     review_cost_aggregate = build_review_cost_aggregate(
         batch_id=str(config.get("batch_id") or "micro_suite"),
         batch_type="micro_suite",
@@ -509,9 +536,9 @@ def _write_micro_batch_dynamic(
             "budget_report_version": "micro_batch_budget_report_v1",
             "budget_policy": config.get("budget_policy"),
             "token_budget": config.get("token_budget"),
-            "actual_tokens": _micro_total_tokens(entries),
+            "actual_tokens": totals["total_tokens"],
             "cost_budget": config.get("cost_budget"),
-            "actual_cost": _micro_total_cost(entries),
+            "actual_cost": totals["cost"],
             "stop_reason": budget_stop_reason,
             "credits_before": credits_before,
             "credits_after": credits_after,
@@ -591,75 +618,10 @@ def _micro_statistical_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _micro_usage_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "usage_accounting_version": "micro_batch_usage_summary_v1",
-        "source": "openrouter_actuals_only",
-        "local_tokenizer_estimates_used": False,
-        "total_tokens": _micro_total_tokens(entries),
-        "total_cost": _micro_total_cost(entries),
-    }
-
-
-def _micro_token_report(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "usage_accounting_version": "micro_batch_token_report_v1",
-        "source": "openrouter_actuals_only",
-        "local_tokenizer_estimates_used": False,
-        "totals": _micro_usage_totals(entries),
-        "by_model": _micro_usage_by_key(entries, "model_id"),
-        "by_run": _micro_usage_by_key(entries, "run_id"),
-    }
-
-
-def _micro_cost_report(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "usage_accounting_version": "micro_batch_cost_report_v1",
-        "source": "openrouter_actuals_only",
-        "local_tokenizer_estimates_used": False,
-        "total_actual_cost": _micro_total_cost(entries),
-        "by_model": _micro_usage_by_key(entries, "model_id"),
-        "by_run": _micro_usage_by_key(entries, "run_id"),
-    }
-
-
-def _micro_total_tokens(entries: list[dict[str, Any]]) -> int:
-    return int(_micro_usage_totals(entries).get("total_tokens") or 0)
-
-
-def _micro_total_cost(entries: list[dict[str, Any]]) -> float | None:
-    return _micro_usage_totals(entries).get("cost")
-
-
-def _micro_usage_totals(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    total = _empty_usage_totals()
-    for entry in entries:
-        _add_usage_totals(total, _run_usage_totals(entry))
-    _round_costs(total)
-    return total
-
-
-def _micro_usage_by_key(entries: list[dict[str, Any]], key: str) -> dict[str, Any]:
-    grouped: dict[str, dict[str, Any]] = {}
-    for entry in entries:
-        group_key = str(entry.get(key) or "unknown")
-        row = grouped.setdefault(group_key, _empty_usage_totals())
-        row["run_count"] = int(row.get("run_count") or 0) + 1
-        _add_usage_totals(row, _run_usage_totals(entry))
-    for row in grouped.values():
-        _round_costs(row)
-    return grouped
-
-
 def _run_usage_totals(entry: dict[str, Any]) -> dict[str, Any]:
     usage = read_json_object(Path(str(entry.get("run_dir"))) / "usage.json")
-    totals = usage.get("totals") if isinstance(usage.get("totals"), dict) else {}
+    totals = _dict(usage.get("totals"))
     row = _empty_usage_totals()
-    if not isinstance(totals, dict):
-        return row
     for key in row:
         value = totals.get(key)
         if isinstance(value, (int, float)):
@@ -708,10 +670,12 @@ def _add_usage_totals(target: dict[str, Any], row: dict[str, Any]) -> None:
             target[key] = int(target.get(key) or 0) + int(value)
 
 
-def _round_costs(row: dict[str, Any]) -> None:
+def _rounded_usage(totals: dict[str, Any]) -> dict[str, Any]:
+    row = totals.copy()
     for key in ("cost", "known_cost_subtotal"):
         if isinstance(row.get(key), (int, float)):
             row[key] = round(float(row[key]), 10)
+    return row
 
 
 def _micro_batch_manifest(config: dict[str, Any], entries: list[dict[str, Any]], paths: dict[str, Path]) -> dict[str, Any]:
