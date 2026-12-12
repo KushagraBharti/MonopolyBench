@@ -102,6 +102,8 @@ def completion(monkeypatch, body, *, stream=False):
         payload = json.loads(request.content)
         assert payload.get("stream", False) is stream
         headers = {"x-request-id": "http-1"}
+        if isinstance(body, httpx.AsyncByteStream):
+            return httpx.Response(200, headers={**headers, "x-generation-id": "gen-started"}, stream=body)
         if isinstance(body, dict):
             return httpx.Response(200, headers=headers, json=body)
         return httpx.Response(200, headers=headers, text=body)
@@ -135,18 +137,24 @@ def stream_result(monkeypatch, tail):
 def test_streamed_usage_and_generation_survive_separate_request_header(monkeypatch):
     usage = {"cost": 0, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.12},
              "completion_tokens_details": {"reasoning_tokens": 13}}
-    chunks = [{"choices": [{"delta": {"vendor_marker": 42}}]}, {"choices": [{"delta": {"content": ""}}]},
+    # Unicode line separators are ordinary text inside an SSE data field.
+    note = "Paid\u2028rent\u0085today."
+    chunks = [{"choices": [{"delta": {"content": note}}]}, {"choices": [{"delta": {"vendor_marker": 42}}]},
+              {"choices": [{"delta": {"content": ""}}]},
               {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}, {"choices": [], "usage": usage}]
-    tail = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    tail = "".join(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
     result, events = stream_result(monkeypatch, tail)
     assert result.ok and result.request_id == "http-1" and result.response_json["id"] == "gen-1"
     assert result.response_json["usage"] == usage and result.response_json["provider"] == "OpenAI"
     call, = parse_tool_calls(result.response_json)[0]
     assert call["name"] == "buy_property" and json.loads(call["arguments"]) == {"public_message": "", "private_thought": "test"}
-    assert [e["type"] for e in events] == ["tool_name_delta", "tool_arguments_delta", "tool_arguments_delta", "raw_delta"]
+    assert [e["type"] for e in events] == [
+        "tool_name_delta", "tool_arguments_delta", "tool_arguments_delta", "content_delta", "raw_delta",
+    ]
     assert events[1]["text"] + events[2]["text"] == call["arguments"]
+    assert events[3]["text"] == result.response_json["choices"][0]["message"]["content"] == note
     assert json.loads(events[-1]["text"]) == {"vendor_marker": 42}
-    recorded = [json.loads(line) for line in result.response_text.splitlines()]
+    recorded = [json.loads(line) for line in result.response_text.split("\n")]
     assert recorded[0]["choices"][0]["delta"] == {"role": "assistant", "content": None}
     assert recorded[3:] == chunks
 
@@ -170,6 +178,19 @@ def test_error_before_first_stream_event_keeps_provider_usage(monkeypatch):
     result, _ = completion(monkeypatch, body, stream=True)
     assert not result.ok and result.error_type == "network_error"
     assert json.loads(result.response_text) == body and result.response_json["usage"] == body["usage"]
+
+
+def test_disconnect_after_generation_headers_never_resubmits(monkeypatch):
+    class Interrupted(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b": OPENROUTER PROCESSING\r"
+            yield b"\n\r\n"
+            raise httpx.ReadError("connection lost")
+
+    result, events = completion(monkeypatch, Interrupted(), stream=True)
+    assert not result.ok and not events and result.status_code == 200
+    assert result.request_id == "http-1" and result.response_json["generation_id"] == "gen-started"
+    assert "choices" not in result.response_json
 
 
 @pytest.mark.parametrize("chunk,error_type", [
