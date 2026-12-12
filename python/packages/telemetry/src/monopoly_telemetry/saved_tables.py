@@ -35,10 +35,14 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
         if call_id is not None:
             seen.add(call_id)
         # An interrupted call may share an attempt index with its eventual replacement.
-        linked = u.get("applied") is not False
+        linked = u.get("applied", True)
+        if type(linked) is not bool:
+            raise ValueError(f"{key}: ambiguous usage linkage")
+        if d and any(u.get(k) != d.get(k) for k in ("player_id", "turn_index", "decision_type")
+                     if linked or u.get(k) is not None):
+            raise ValueError(f"{key}: attempt {n} does not match the decision")
         if linked:
-            if (d is None or (key, n) not in expected or expected.pop((key, n)) != call_id
-                    or any(u.get(k) != d.get(k) for k in ("player_id", "turn_index", "decision_type"))):
+            if d is None or (key, n) not in expected or expected.pop((key, n)) != call_id:
                 raise ValueError(f"{key}: attempt {n} does not match the decision")
         elif not call_id:
             raise ValueError("Unlinked physical call needs a unique call_id")
@@ -46,9 +50,22 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
         if u.get("participant_model_id") and participant != u["participant_model_id"]:
             raise ValueError(f"{key}: participant and decision differ")
         cost = reported_amount(u.get("cost"))
-        if u.get("cost_status") in {"unknown", "missing"}:
+        if u.get("cost_status", "known") != "known":
             cost = None
         row = {k: v for k, v in u.items() if k != "raw_usage"}
+        # Preserve the saved accounting convention. Separately count gateway
+        # credits plus upstream charges only for explicit customer-key calls.
+        raw = u.get("raw_usage")
+        byok = raw.get("is_byok") if isinstance(raw, dict) else None
+        gateway = reported_amount(u.get("gateway_charge"))
+        upstream = reported_amount(u.get("upstream_inference_cost"))
+        row["reported_is_byok"] = byok if type(byok) is bool else None
+        row["credit_plus_byok"] = None
+        if cost is not None and gateway is not None:
+            if byok is False:
+                row["credit_plus_byok"] = gateway
+            elif byok is True and upstream is not None:
+                row["credit_plus_byok"] = reported_amount(gateway + upstream)
         row.update(call_index=i, participant_model_id=participant, linked_attempt=linked, cost=cost,
                    latency_ms=token_count(u.get("latency_ms")))
         aliases = {"input_tokens": "prompt_tokens", "output_tokens": "completion_tokens", "cached_tokens": "cache_read_tokens"}
@@ -60,10 +77,18 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
     return calls
 
 
-def _totals(calls: list[Row]) -> Row:
+def _costs(calls: list[Row]) -> Row:
     result = cost_totals(calls)
-    result["calls"] = len(calls)
     result["missing_cost_calls"] = result.pop("missing_cost_attempt_count")
+    explicit = cost_totals(calls, field="credit_plus_byok")
+    return {**result, "credit_plus_byok": explicit["cost"],
+            "known_credit_plus_byok_subtotal": explicit["known_cost_subtotal"],
+            "missing_credit_plus_byok_calls": explicit["missing_cost_attempt_count"]}
+
+
+def _totals(calls: list[Row]) -> Row:
+    result = _costs(calls)
+    result["calls"] = len(calls)
     for key in (*TOKENS, "latency_ms"):
         values = [c[key] for c in calls if c[key] is not None]
         result[f"missing_{key}_calls"] = len(calls) - len(values)
@@ -292,6 +317,7 @@ def saved_tables(run: Path, logs: ResearchLogs, summary: Row, hashes: dict[str, 
         "invalid_attempts": sum(bool(errors) for d in decisions for errors in d["validation_errors"]),
         "fallbacks": sum(bool(d["fallback_used"]) for d in decisions),
         "summary_total_cost": usage.get("total_cost"), "summary_total_tokens": usage.get("total_tokens"),
+        **_costs(calls),
         "usage_rows": len(calls), "action_rows": len(actions), "event_rows": len(events),
         "state_snapshots": sum(b["canonical"] for b in state["bank_inventory_by_turn"]),
     }

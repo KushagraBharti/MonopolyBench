@@ -209,12 +209,12 @@ def _participant(row: dict[str, Any]) -> str:
     return str(row.get("participant_model_id") or row.get("openrouter_model_id") or "unknown")
 
 
-def cost_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def cost_totals(rows: list[dict[str, Any]], *, field: str = "cost") -> dict[str, Any]:
     """Only an empty ledger or a price for every call establishes the full cost."""
     subtotal = 0.0
     missing = 0
     for row in rows:
-        value = reported_amount(row.get("cost"))
+        value = reported_amount(row.get(field))
         if value is None:
             missing += 1
         else:

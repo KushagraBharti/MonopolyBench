@@ -19,7 +19,7 @@ For a concrete discrepancy, inspect the first railway game's `run/events.jsonl` 
 
 ## Eligibility of saved evidence
 
-Version 3 of the game and negotiation exports separates five fields in `source_status` and the negotiation CSV files. The final event, completion marker, replay format, recorded verdict and match to the original event digest answer different questions. Missing evidence stays missing. The loader checks the run ID and event count, hashes the canonical journal before annotation, checks both component reports in replay v2 and rejects contradictions. The engine [defines canonicalization](../python/packages/engine/src/monopoly_engine/replay.py). The [replay writer](../python/packages/arena/src/monopoly_arena/replay_verification.py) stores the outcome. No engine replay happens during export.
+Since version 3 the game and negotiation exports have separated five fields in `source_status` and the negotiation CSV files. The final event, completion marker, replay format, recorded verdict and match to the original event digest answer different questions. Missing evidence stays missing. The loader checks the run ID and event count, hashes the canonical journal before annotation, checks both component reports in replay v2 and rejects contradictions. The engine [defines canonicalization](../python/packages/engine/src/monopoly_engine/replay.py). The [replay writer](../python/packages/arena/src/monopoly_arena/replay_verification.py) stores the outcome. No engine replay happens during export.
 
 | Saved journal | Games | Recorded replay | Completion marker |
 |---|---:|---|---|
@@ -59,6 +59,19 @@ The first file for each turn is a checkpoint. In game 1, `state/turn_0216.json` 
 Across those 28 sources, 4,645 canonical checkpoints and 20 later terminal observations are distinct from 10,667 decision snapshots. All 15,332 saved boards account for 32 houses and 12 hotels including the bank. Terminal cash, bankruptcy and all four reported asset estimates agree for 112 player records. These are direct field reconciliations. The v3 standardizer additionally checks stock conservation across included checkpoints, the board contract and each closing deed against the projected event ledger. Equal prices can hide a changed deed in a balance-only check.
 
 Across all 28 saved games the 12,469 usage rows match recorded attempt identities. Of those, 1,604 lack both cost and total tokens. There are 144 rows flagged for deterministic fallback on 72 distinct decisions. These are field counts, independent of the new tables. Use `fallback_rows` for distinct fallback decisions in a seat and `fallback_model_calls` for calls to an alternate configured model. Every reported total requires complete coverage. Known subtotals and missing counts survive at both seat and turn level. The original summary can report a partial token subtotal. Do not add reasoning tokens to a provider's total.
+
+### Which cost did a saved game record?
+
+Standard game tables v4 retain `cost` from the attempt ledger. The [historical accounting code](../python/packages/telemetry/src/monopoly_telemetry/execution_cost.py) adds upstream cost to an explicit BYOK call **or** to a zero gateway charge. A second measure, `credit_plus_byok`, counts gateway credits and adds upstream costs only for an explicit customer key in `raw_usage.is_byok`. A missing flag, amount required by that rule or unsettled bill leaves the second measure blank. The [OpenRouter field definitions](https://openrouter.ai/docs/cookbook/administration/usage-accounting) distinguish credits and provider cost. Neither measure establishes who ultimately paid an invoice. The prospective financing study has a separate approval ledger.
+
+| Archived calls | Recorded cost coverage | Recorded subtotal | Credit plus BYOK coverage | Credit plus BYOK subtotal |
+|---|---:|---:|---:|---:|
+| Twenty railway games | 7,076 / 8,679 | $141.7078384 | 7,076 / 8,679 | $141.3942324 |
+| Eight earlier games | 3,789 / 3,790 | $113.84159595 | 0 / 3,790 | Unavailable |
+
+In the twenty games the two measures cover exactly the same calls. Router credits sum to $76.044988 and explicit BYOK upstream amounts to $65.3492444. All $0.313606 of the difference comes from 14 non-BYOK calls with zero gateway cost and positive upstream cost. All 14 are HTTP 200 replies with a 502 error inside the choice and a valid second attempt. For instance, see [game 20, decision 274](../saved_games/railway-research-8-games-2026-10-26/game-20-115turns-0d6c065e/run/decisions.jsonl#L550). Retrying did not erase the first usage record. The earlier ledgers have no raw payer flag. Do not treat those missing values as zero or add the two columns together.
+
+To check this directly, filter the original `run/usage_attempts.jsonl` files by `usage_accounting_version`. The twenty games use `usage_accounting_v3` and the eight earlier games use `usage_accounting_v1`. Read decimal amounts, count every row and keep the non-null `cost` values. On the same v3 rows sum `raw_usage.cost` and add `raw_usage.cost_details.upstream_inference_cost` when `raw_usage.is_byok` is true. The [CSV projection](../python/packages/telemetry/src/monopoly_telemetry/saved_tables.py) checks decision, call, seat and attempt identities, including extra interrupted requests with their own IDs. It uses the ledger's normalized gateway and upstream amounts. These agree with the raw fields on every covered v3 call.
 
 ### Software measurements
 
