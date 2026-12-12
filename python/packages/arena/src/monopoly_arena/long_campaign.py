@@ -124,7 +124,8 @@ def _has_campaign_results(plan: dict[str, Any], paths: dict[str, Path]) -> bool:
         return False
     prior = _list(_read_json(paths["run_matrix"]).get("runs"))
     root = paths["campaign_dir"].parent.parent
-    published = paths["results"].exists() or paths["run_results"].exists()
+    published = (paths["results"].exists() or paths["run_results"].exists()
+                 or _read_json(paths["campaign_manifest"]).get("planning_only") is False)
     if not published and not any(
         (root / artifact_id(row.get("run_id"))).exists() for row in prior
     ):
@@ -138,8 +139,10 @@ def _has_campaign_results(plan: dict[str, Any], paths: dict[str, Path]) -> bool:
     return True
 
 
-def _check_previous_runs(paths: dict[str, Path], existing: dict[str, Any]) -> None:
-    """An archived or lost run directory is not permission to repeat a paid cell."""
+def _check_previous_runs(paths: dict[str, Path], existing: dict[str, Any]) -> bool:
+    """Restore recorded times and flag reports that lag verified game evidence."""
+    unmatched = set(existing)
+    stale = False
     if paths["results"].is_file():
         results = iter_jsonl_strict(paths["results"])
     else:
@@ -150,16 +153,38 @@ def _check_previous_runs(paths: dict[str, Path], existing: dict[str, Any]) -> No
         saved = existing.get(row["run_id"])
         if saved is None:
             raise ValueError(f"Restore missing run {row['run_id']} or use a new campaign_id.")
+        if row["run_id"] not in unmatched:
+            raise ValueError(f"Duplicate campaign result for {row['run_id']}.")
+        unmatched.remove(row["run_id"])
+        if ((saved["status"] == "failed") != (row["status"] == "failed")
+                or saved["cost_report"] != row.get("cost_report")):
+            stale = True
         for key in ("campaign_row_started_at_utc", "campaign_row_ended_at_utc"):
             saved[key] = row.get(key)
         if saved["status"] == row["status"] == "failed" and row.get("error"):
             saved["error"] = row["error"]
+    report = _read_json(paths["execution_result"])
+    counts = [report.get(key, 0) for key in ("completed_count", "failed_count")]
+    if any(type(n) is not int or n < 0 for n in counts):
+        raise ValueError("Invalid campaign result counts.")
+    published = sum(counts)
+    if published > len(existing):
+        raise ValueError("Restore missing campaign runs before resuming.")
+    failed = sum(entry["status"] == "failed" for entry in existing.values())
+    if stale or unmatched or published != len(existing) or counts[1] != failed:
+        return True
+    # The inventory is published last. An interrupt can leave new rows and an
+    # old aggregate, or new aggregates with the old inventory still in place.
+    if not report or not all(paths[k].is_file() for k in ("results", "run_results", "budget_report")):
+        return True
+    artifacts = _list(_read_json(paths["artifact_manifest"]).get("artifacts"))
+    digest = next((a.get("sha256") for a in artifacts if a.get("label") == "execution_result"), None)
+    return digest != file_fingerprint(paths["execution_result"])["sha256"]
 
 
-def _write_campaign_plan(plan: dict[str, Any], paths: dict[str, Path]) -> None:
+def _write_campaign_plan(plan: dict[str, Any], paths: dict[str, Path], *, planning: bool = True) -> None:
     paths["campaign_dir"].mkdir(parents=True, exist_ok=True)
     _write_json(paths["campaign_config"], plan["campaign_config"])
-    _write_json(paths["campaign_manifest"], plan["campaign_manifest"])
     _write_json(paths["seed_manifest"], plan["seed_manifest"])
     _write_json(paths["model_roster"], plan["model_roster"])
     _write_json(paths["baseline_roster"], plan["baseline_roster"])
@@ -170,7 +195,9 @@ def _write_campaign_plan(plan: dict[str, Any], paths: dict[str, Path]) -> None:
     _write_json(paths["execution_manifest"], plan["execution_manifest"])
     write_jsonl(paths["execution_manifest_jsonl"], plan["execution_manifest"]["ordered_runs"], sort_keys=True)
     _write_json(paths["batch_runner_compatibility"], plan["batch_runner_compatibility"])
-    _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
+    if planning:
+        _write_json(paths["campaign_manifest"], plan["campaign_manifest"])
+        _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
 
 
 async def run_campaign(
@@ -233,8 +260,7 @@ async def _execute_campaign(
             existing[row["run_id"]] = prior
     if existing and not resume:
         raise FileExistsError("This campaign already has runs. Enable resume or use a new campaign_id.")
-    if published:
-        _check_previous_runs(paths, existing)
+    refresh = not published or _check_previous_runs(paths, existing)
 
     def requires_halt(entry: dict[str, Any]) -> bool:
         return entry["status"] == "failed" and (
@@ -253,6 +279,12 @@ async def _execute_campaign(
     if pending and max_runs != 0 and not stop_reason:
         stop_reason = (_credit_gate_stop_reason(config, credits_before)
                        or _preflight_gate_stop_reason(config, execution_preflight))
+    if not published or (pending and max_runs != 0 and not stop_reason):
+        # A game may finish before the first aggregate report is published.
+        if not existing:
+            _write_json(paths["endpoint_snapshot_before"], endpoint_snapshot_before)
+            _write_json(paths["credits_before"], credits_before)
+        _write_json(paths["execution_preflight_snapshot"], execution_preflight)
 
     run_entries: list[dict[str, Any]] = []
     executed = 0
@@ -281,37 +313,26 @@ async def _execute_campaign(
                     stop_reason = f"campaign_halted_after_failed_run_{run_id}"
         run_entries.append(entry)
 
-    endpoint_snapshot_after, credits_after = await read_openrouter_metadata(metadata, timestamps=True)
-    # A repeat inspection must not replace the actual observation times, prices or credits.
-    if executed or not published or not paths["run_results"].exists():
+    if executed or not published:
+        endpoint_snapshot_after, credits_after = await read_openrouter_metadata(metadata, timestamps=True)
+        _write_json(paths["endpoint_snapshot_after"], endpoint_snapshot_after)
+        _write_json(paths["credits_after"], credits_after)
+    totals = _execution_totals(run_entries)
+    if executed or refresh:
+        for key in ("endpoint_snapshot_before", "credits_before", "endpoint_snapshot_after",
+                    "credits_after", "execution_preflight_snapshot"):
+            if not paths[key].exists():
+                _write_json(paths[key], {"schema_version": "v1", "status": "unavailable", "reason": "not_recorded"})
         if published:
-            if existing:
-                endpoint_snapshot_before = _read_json(paths["endpoint_snapshot_before"]) or endpoint_snapshot_before
-                credits_before = _read_json(paths["credits_before"]) or credits_before
-            _write_campaign_plan(plan, paths)
+            _write_campaign_plan(plan, paths, planning=False)
         _write_campaign_dynamic_artifacts(
-            paths, config, plan, run_entries, stop_reason=stop_reason,
-            endpoint_snapshot_before=endpoint_snapshot_before,
-            endpoint_snapshot_after=endpoint_snapshot_after,
-            credits_before=credits_before,
-            credits_after=credits_after,
-            execution_preflight=execution_preflight,
+            paths, config, plan, run_entries, totals=totals, stop_reason=stop_reason,
         )
     return {
         "schema_version": "v1",
         "campaign_id": config["campaign_id"],
         "status": "executed",
-        "run_count": len(run_entries),
-        "completed_count": sum(
-            1
-            for entry in run_entries
-            if entry["status"] in {"completed", "resumed_completed"}
-        ),
-        "failed_count": sum(1 for entry in run_entries if entry["status"] == "failed"),
-        "status_counts": _status_counts(run_entries),
-        "actual_cost": batch_actual_cost(run_entries) if batch_cost_coverage(run_entries) == "complete" else None,
-        "known_cost_subtotal": batch_actual_cost(run_entries),
-        "cost_coverage": batch_cost_coverage(run_entries),
+        **totals,
         "stop_reason": stop_reason,
         "campaign_dir": str(paths["campaign_dir"]),
         "prompt_pipeline": _prompt_marker(
@@ -988,16 +1009,16 @@ def _campaign_result_entry(
     campaign_row_started_at_utc: str | None = None,
     campaign_row_ended_at_utc: str | None = None,
 ) -> dict[str, Any]:
-    summary = _read_json(run_dir / "summary.json")
-    scorecard = _read_json(run_dir / "scorecard.json")
-    scorecard_players = _read_json_value(run_dir / "scorecard_players.json")
-    usage = _read_json(run_dir / "usage.json")
-    cost_report = _read_json(run_dir / "cost_report.json")
-    replay_report = _read_json(run_dir / "replay_report.json")
-    state_replay_report = _read_json(run_dir / "state_replay_report.json")
-    artifact_replay_report = _read_json(run_dir / "artifact_replay_report.json")
-    trace_summary = _read_json(run_dir / "trace_summary.json")
-    failure_summary = _read_json(run_dir / "failure_summary.json")
+    # Pending cells do not have an evidence directory. Never read another
+    # launcher's newly appeared files into a cell we did not start.
+    started = status in {"completed", "resumed_completed", "failed"}
+
+    def report(name: str) -> dict[str, Any]:
+        return _read_json(run_dir / f"{name}.json") if started else {}
+
+    summary = report("summary")
+    scorecard = report("scorecard")
+    scorecard_players = _read_json_value(run_dir / "scorecard_players.json") if started else None
     run_metrics = _dict(scorecard.get("run")) if scorecard else {}
 
     return {
@@ -1046,21 +1067,18 @@ def _campaign_result_entry(
             "decision_stats": run_metrics.get("decision_stats"),
         },
         "players": _campaign_result_players(row, summary, scorecard_players),
-        "usage": usage,
-        "cost_report": cost_report,
-        "replay_report": _compact_replay_report(replay_report),
-        "state_replay_report": _compact_replay_report(state_replay_report),
-        "artifact_replay_report": _compact_replay_report(artifact_replay_report),
-        "trace_summary": trace_summary,
-        "failure_summary": failure_summary,
+        "usage": report("usage"),
+        "cost_report": report("cost_report"),
+        "replay_report": _compact_replay_report(report("replay_report")),
+        "state_replay_report": _compact_replay_report(report("state_replay_report")),
+        "artifact_replay_report": _compact_replay_report(report("artifact_replay_report")),
+        "trace_summary": report("trace_summary"),
+        "failure_summary": report("failure_summary"),
         "artifact_counts": {
-            "events": _jsonl_line_count(run_dir / "events.jsonl"),
-            "actions": _jsonl_line_count(run_dir / "actions.jsonl"),
-            "decisions": _jsonl_line_count(run_dir / "decisions.jsonl"),
-            "prompts": _file_count(run_dir / "prompts"),
-            "replay_steps": _jsonl_line_count(run_dir / "replay_steps.jsonl"),
-            "replay_flags": _jsonl_line_count(run_dir / "replay_flags.jsonl"),
-            "review_queue": _jsonl_line_count(run_dir / "review_queue.jsonl"),
+            **{name: _jsonl_line_count(run_dir / f"{name}.jsonl") if started else 0 for name in (
+                "events", "actions", "decisions", "replay_steps", "replay_flags", "review_queue",
+            )},
+            "prompts": _file_count(run_dir / "prompts") if started else 0,
         },
         "prompt_pipeline": _prompt_marker(
             "Campaign result extraction reads completed artifacts only; it does not alter model-facing payloads."
@@ -1166,11 +1184,7 @@ def _write_campaign_dynamic_artifacts(
     run_entries: list[dict[str, Any]],
     *,
     stop_reason: str | None,
-    endpoint_snapshot_before: dict[str, Any],
-    endpoint_snapshot_after: dict[str, Any],
-    credits_before: dict[str, Any],
-    credits_after: dict[str, Any],
-    execution_preflight: dict[str, Any],
+    totals: dict[str, Any],
 ) -> None:
     results = {"schema_version": "v1", "runs": run_entries}
     leaderboard = _leaderboard_payload(config, run_entries)
@@ -1184,11 +1198,6 @@ def _write_campaign_dynamic_artifacts(
     _write_csv(paths["leaderboard_csv"], _leaderboard_csv_rows(leaderboard))
     _write_json(paths["statistics"], statistics)
     _write_json(paths["baseline_comparison"], baseline_comparison)
-    _write_json(paths["endpoint_snapshot_before"], endpoint_snapshot_before)
-    _write_json(paths["endpoint_snapshot_after"], endpoint_snapshot_after)
-    _write_json(paths["credits_before"], credits_before)
-    _write_json(paths["credits_after"], credits_after)
-    _write_json(paths["execution_preflight_snapshot"], execution_preflight)
     _write_json(
         paths["budget_report"],
         {
@@ -1198,14 +1207,14 @@ def _write_campaign_dynamic_artifacts(
             "budget_policy": config.get("budget_policy"),
             "cost_budget": config.get("cost_budget"),
             "minimum_available_credits": config.get("minimum_available_credits"),
-            "actual_cost": batch_actual_cost(run_entries) if batch_cost_coverage(run_entries) == "complete" else None,
-            "known_cost_subtotal": batch_actual_cost(run_entries),
-            "cost_coverage": batch_cost_coverage(run_entries),
+            "actual_cost": totals["actual_cost"],
+            "known_cost_subtotal": totals["known_cost_subtotal"],
+            "cost_coverage": totals["cost_coverage"],
             "stop_reason": stop_reason,
             "next_run_preflight": budget_preflight_estimate(config, run_entries),
-            "credits_before": credits_before,
-            "credits_after": credits_after,
-            "execution_preflight": execution_preflight,
+            "credits_before": _read_json(paths["credits_before"]),
+            "credits_after": _read_json(paths["credits_after"]),
+            "execution_preflight": _read_json(paths["execution_preflight_snapshot"]),
             "source": "openrouter_actuals_only",
             "local_tokenizer_estimates_used": False,
             "prompt_pipeline": _prompt_marker(
@@ -1220,33 +1229,15 @@ def _write_campaign_dynamic_artifacts(
         ),
     )
     _write_json(
-        paths["execution_result"], _execution_result_payload(config, paths, run_entries)
+        paths["execution_result"], _execution_result_payload(config, paths, run_entries, totals)
     )
     manifest = {
         **plan["campaign_manifest"],
         "planning_only": False,
         "execution_status": _campaign_execution_status(run_entries),
-        "completed_run_count": sum(
-            1
-            for entry in run_entries
-            if entry["status"] in {"completed", "resumed_completed"}
-        ),
-        "failed_run_count": sum(
-            1 for entry in run_entries if entry["status"] == "failed"
-        ),
-        "skipped_run_count": sum(
-            1
-            for entry in run_entries
-            if entry["status"]
-            in {
-                "not_runnable",
-                "not_started_max_runs_limit",
-                "not_started_budget_stop",
-                "not_started_credit_gate",
-                "not_started_preflight_gate",
-                "not_started_after_failure",
-            }
-        ),
+        "completed_run_count": totals["completed_count"],
+        "failed_run_count": totals["failed_count"],
+        "skipped_run_count": totals["run_count"] - totals["completed_count"] - totals["failed_count"],
         "stop_reason": stop_reason,
         "artifacts": [
             "campaign_config.json",
@@ -1473,26 +1464,32 @@ def _baseline_comparison_payload(
     }
 
 
+def _execution_totals(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = _status_counts(entries)
+    cost = batch_actual_cost(entries)
+    coverage = batch_cost_coverage(entries)
+    return {
+        "run_count": len(entries),
+        "completed_count": counts.get("completed", 0) + counts.get("resumed_completed", 0),
+        "failed_count": counts.get("failed", 0),
+        "status_counts": counts,
+        "actual_cost": cost if coverage == "complete" else None,
+        "known_cost_subtotal": cost,
+        "cost_coverage": coverage,
+    }
+
+
 def _execution_result_payload(
     config: dict[str, Any],
     paths: dict[str, Path],
     run_entries: list[dict[str, Any]],
+    totals: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "schema_version": "v1",
         "campaign_id": config["campaign_id"],
         "status": _campaign_execution_status(run_entries),
-        "run_count": len(run_entries),
-        "completed_count": sum(
-            1
-            for entry in run_entries
-            if entry["status"] in {"completed", "resumed_completed"}
-        ),
-        "failed_count": sum(1 for entry in run_entries if entry["status"] == "failed"),
-        "status_counts": _status_counts(run_entries),
-        "actual_cost": batch_actual_cost(run_entries) if batch_cost_coverage(run_entries) == "complete" else None,
-        "known_cost_subtotal": batch_actual_cost(run_entries),
-        "cost_coverage": batch_cost_coverage(run_entries),
+        **totals,
         "campaign_dir": str(paths["campaign_dir"]),
         "artifacts": {
             "results": str(paths["results"]),
