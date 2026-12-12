@@ -7,28 +7,17 @@ from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
-from jsonschema.validators import validator_for  # type: ignore[import-untyped]
 from monopoly_arena.decision_resolver import validate_decision_action
-from monopoly_arena.schema_registry import get_schema, get_schema_registry
+from monopoly_arena.fixture_validation import validate_fixture_action
+from monopoly_arena.schema_registry import validation_errors
 
 from .paths import scenarios_dir, suites_dir
 
 
-def _validator(schema_id: str) -> Draft202012Validator:
-    schema = get_schema(schema_id)
-    validator_cls = validator_for(schema)
-    validator_cls.check_schema(schema)
-    return validator_cls(schema, registry=get_schema_registry())
-
-
-@lru_cache(maxsize=1)
-def _scenario_validator() -> Draft202012Validator:
-    return _validator("micro_scenario.schema.json")
-
-
-@lru_cache(maxsize=1)
-def _suite_validator() -> Draft202012Validator:
-    return _validator("micro_suite.schema.json")
+@lru_cache(maxsize=64)
+def _check_args_schema(source: str) -> None:
+    # The 315 legal actions in micro-v1 use just seven argument schemas.
+    Draft202012Validator.check_schema(json.loads(source))
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -90,6 +79,26 @@ def load_scenario(scenario_id: str) -> dict[str, Any]:
     return json.loads(source)
 
 
+def preflight_selection(scenario_ids: list[str]) -> dict[str, bytes]:
+    """Pin the exact inputs screened before the first model call in a batch."""
+    sources = _scenario_sources()
+    selected = {}
+    failures = {}
+    for scenario_id in dict.fromkeys(scenario_ids):
+        if scenario_id not in sources:
+            failures[scenario_id] = ["Unknown fixture"]
+            continue
+        scenario = json.loads(sources[scenario_id])
+        errors = validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"])
+        if errors:
+            failures[scenario_id] = errors
+        else:
+            selected[scenario_id] = sources[scenario_id]
+    if failures:
+        raise ValueError(f"Quarantined/invalid fixture selection; no model calls were made: {failures}")
+    return selected
+
+
 def list_suites() -> list[dict[str, Any]]:
     suites = [_load_json(path) for path in sorted(suites_dir().glob("*.json"))]
     for suite in suites:
@@ -106,7 +115,7 @@ def get_suite(suite_id: str | None = None) -> dict[str, Any]:
 
 
 def validate_scenario(payload: dict[str, Any]) -> None:
-    errors = [_format_error(error) for error in _scenario_validator().iter_errors(payload)]
+    errors = validation_errors("micro_scenario.schema.json", payload)
     if errors:
         raise ValueError("; ".join(errors))
     decision = payload["decision_point"]
@@ -120,7 +129,7 @@ def validate_scenario(payload: dict[str, Any]) -> None:
         if "args_schema" not in legal:
             raise ValueError(f"{payload['scenario_id']}: legal action missing args_schema.")
         try:
-            Draft202012Validator.check_schema(legal["args_schema"])
+            _check_args_schema(json.dumps(legal["args_schema"], sort_keys=True))
         except Exception as exc:
             raise ValueError(
                 f"{payload['scenario_id']}: legal action {legal.get('action')} has invalid args_schema: {exc}"
@@ -137,7 +146,7 @@ def validate_scenario(payload: dict[str, Any]) -> None:
 
 
 def validate_suite(payload: dict[str, Any]) -> None:
-    errors = [_format_error(error) for error in _suite_validator().iter_errors(payload)]
+    errors = validation_errors("micro_suite.schema.json", payload)
     if errors:
         raise ValueError("; ".join(errors))
     scenario_ids = payload["scenario_ids"]
@@ -173,10 +182,3 @@ def _validate_references(payload: dict[str, Any]) -> None:
                 raise ValueError(f"{payload['scenario_id']}: unknown space_key {params[key]}.")
         if "player_id" in params and params["player_id"] not in player_ids:
             raise ValueError(f"{payload['scenario_id']}: unknown player_id {params['player_id']}.")
-
-
-def _format_error(error: Any) -> str:
-    path = "$"
-    for part in error.path:
-        path += f"[{part}]" if isinstance(part, int) else f".{part}"
-    return f"{path}: {error.message}"

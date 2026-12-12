@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -20,10 +21,11 @@ from monopoly_telemetry import (
     write_experiment_review_artifacts,
     write_usage_artifacts,
 )
-from monopoly_telemetry.writer_jsonl import append_jsonl
+from monopoly_telemetry.writer_jsonl import append_jsonl, atomic_write_text, write_jsonl
 
+from .api_models import MicroBatchRequest
 from .artifacts import batch_dir, compact_result_for_jsonl, micro_run_files
-from .catalog import get_suite, list_scenarios, load_scenario
+from .catalog import get_suite, load_scenario, preflight_selection
 from .paths import default_runs_dir
 from .scorer import score_action
 
@@ -48,7 +50,17 @@ async def run_scenario(
     fixture_errors = validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"])
     if fixture_errors:
         raise ValueError(f"Quarantined legacy fixture {config.scenario_id}: {fixture_errors}")
-    decision = json.loads(json.dumps(scenario["decision_point"]))
+    return await _run_fixture(config, scenario, runs_dir=runs_dir, openrouter_factory=openrouter_factory)
+
+
+async def _run_fixture(
+    config: MicroRunConfig,
+    scenario: dict[str, Any],
+    *,
+    runs_dir: Path | None,
+    openrouter_factory: Callable[[], Any],
+) -> dict[str, Any]:
+    decision = scenario["decision_point"]
     focal_player_id = scenario["focal_player_id"]
     focal_name = next(
         (player.get("name") for player in decision["state"]["players"] if player["player_id"] == focal_player_id),
@@ -67,29 +79,19 @@ async def run_scenario(
         prompt_condition=config.prompt_condition,
     )
     run_files = micro_run_files(runs_dir or default_runs_dir(), run_id)
-    scenario_for_run = json.loads(json.dumps(scenario))
-    scenario_for_run["run_id"] = run_id
-    scenario_for_run["prompt_condition"] = config.prompt_condition
-    scenario_for_run["decision_point"]["run_id"] = run_id
-    if config.prompt_condition != "live_game":
-        scenario_for_run["decision_point"]["micro_prompt_condition"] = config.prompt_condition
-    scenario_for_run["decision_point"]["state"]["run_id"] = run_id
-    decision = scenario_for_run["decision_point"]
-    run_files.run_dir.mkdir(parents=True, exist_ok=True)
-    if run_files.quality_dir is not None:
-        run_files.quality_dir.mkdir(parents=True, exist_ok=True)
-    (run_files.run_dir / "scenario.json").write_text(
-        json.dumps(scenario_for_run, separators=(",", ":"), ensure_ascii=True),
-        encoding="utf-8",
-    )
+    scenario.update(run_id=run_id, prompt_condition=config.prompt_condition)
+    decision["run_id"] = decision["state"]["run_id"] = run_id
+    run_files.write_json_artifact(run_files.run_dir / "scenario.json", scenario)
     run_files.write_snapshot(decision["state"])
 
+    client = openrouter_factory()
+    space_keys = build_space_key_by_index()
     resolver = SharedDecisionResolver(
         rules_validator=validate_fixture_action,
-        openrouter=openrouter_factory(),
+        openrouter=client,
         run_files=run_files,
-        prompt_memory=PromptMemory(space_key_by_index=build_space_key_by_index()),
-        space_key_by_index=build_space_key_by_index(),
+        prompt_memory=PromptMemory(space_key_by_index=space_keys),
+        space_key_by_index=space_keys,
     )
 
     async def log_writer(entry: dict[str, Any]) -> None:
@@ -113,14 +115,14 @@ async def run_scenario(
         )
         if outcome.fallback_used:
             raise RuntimeError(f"Micro model run failed without a valid action: {outcome.fallback_reason or 'fallback_used'}")
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         run_files.write_json_artifact(run_files.run_dir / "failure.json", {
-            "run_id": run_id, "error": str(exc), "complete": False,
+            "run_id": run_id, "error": str(exc) or type(exc).__name__, "complete": False,
         })
         write_usage_artifacts(run_files)
         raise
     finally:
-        close = getattr(resolver._openrouter, "aclose", None)
+        close = getattr(client, "aclose", None)
         if close is not None:
             maybe = close()
             if asyncio.iscoroutine(maybe):
@@ -138,7 +140,7 @@ async def run_scenario(
             "prompt_condition": config.prompt_condition,
         }
     )
-    score = score_action(scenario_for_run, action, fallback_used=bool(outcome.fallback_used))
+    score = score_action(scenario, action, fallback_used=bool(outcome.fallback_used))
     result = {
         "schema_version": "v1",
         "run_id": run_id,
@@ -160,10 +162,7 @@ async def run_scenario(
         },
         "score": score,
     }
-    (run_files.run_dir / "result.json").write_text(
-        json.dumps(result, separators=(",", ":"), ensure_ascii=True),
-        encoding="utf-8",
-    )
+    run_files.write_json_artifact(run_files.run_dir / "result.json", result)
     summary = {
         "run_id": run_id,
         "mode": "micro",
@@ -215,22 +214,6 @@ async def run_scenario(
     return result
 
 
-def _preflight_selection(scenario_ids: list[str]) -> None:
-    """Reject an invalid selection before any provider client is constructed."""
-    catalog = {scenario["scenario_id"]: scenario for scenario in list_scenarios()}
-    failures: dict[str, list[str]] = {}
-    for scenario_id in scenario_ids:
-        if scenario_id not in catalog:
-            failures[scenario_id] = ["Unknown fixture"]
-            continue
-        scenario = catalog[scenario_id]
-        errors = validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"])
-        if errors:
-            failures[scenario_id] = errors
-    if failures:
-        raise ValueError(f"Quarantined/invalid fixture selection; no model calls were made: {failures}")
-
-
 async def run_suite(
     suite_id: str,
     *,
@@ -241,22 +224,115 @@ async def run_suite(
     openrouter_factory: Callable[[], Any] = OpenRouterClient,
 ) -> list[dict[str, Any]]:
     suite = get_suite(suite_id)
-    _preflight_selection(suite["scenario_ids"])
+    selected = preflight_selection(suite["scenario_ids"])
     results: list[dict[str, Any]] = []
     for scenario_id in suite["scenario_ids"]:
         results.append(
-            await run_scenario(
+            await _run_fixture(
                 MicroRunConfig(
                     scenario_id=scenario_id,
                     openrouter_model_id=model_id,
                     prompt_condition=prompt_condition,
                     reasoning=reasoning,
                 ),
+                json.loads(selected[scenario_id]),
                 runs_dir=runs_dir,
                 openrouter_factory=openrouter_factory,
             )
         )
     return results
+
+
+class MicroBatch:
+    """One preflight, journal and cost ledger for CLI, TUI and streaming batches."""
+
+    def __init__(self, request: MicroBatchRequest, root: Path, *, continue_on_failure: bool = False):
+        suite = get_suite(request.suite_id)
+        self.selected = request.scenario_ids if request.scenario_ids is not None else suite["scenario_ids"]
+        if not request.openrouter_model_ids or any(not m.strip() for m in request.openrouter_model_ids):
+            raise ValueError("At least one OpenRouter model id is required.")
+        if not self.selected:
+            raise ValueError("Select at least one scenario.")
+        _system_prompt_for_condition(request.prompt_condition)
+        self._sources = preflight_selection(self.selected)
+        self.request = request
+        self.root = root
+        self.batch_id = f"micro-batch-{request.suite_id}-{time.time_ns()}"
+        self.out_dir = batch_dir(root, self.batch_id)
+        self.results: list[dict[str, Any]] = []
+        self.failures: list[dict[str, Any]] = []
+        self.continue_on_failure = continue_on_failure
+        self._entries: list[dict[str, Any]] = []
+        self.work = [(scenario, model) for model in request.openrouter_model_ids for scenario in self.selected]
+        config: dict[str, Any] = {
+            "batch_id": self.batch_id,
+            "suite_id": request.suite_id,
+            "model_ids": request.openrouter_model_ids,
+            "prompt_condition": request.prompt_condition,
+            "scenario_ids": self.selected,
+            "reasoning": request.reasoning,
+        }
+        if continue_on_failure:
+            config["continue_on_failure"] = True
+        self._write("config.json", config)
+        self._write("experiment_manifest.json", build_experiment_manifest(
+            experiment_id=self.batch_id,
+            benchmark_tracks=["micro_suite"],
+            models=[{"openrouter_model_id": m, "reasoning": request.reasoning} for m in request.openrouter_model_ids],
+            reasoning_policy=request.reasoning,
+            batch_type="micro_suite",
+            run_count=len(self.work),
+        ))
+
+    def _write(self, filename: str, data: dict[str, Any]) -> None:
+        atomic_write_text(self.out_dir / filename, json.dumps(data, indent=2, ensure_ascii=True))
+
+    async def run_one(self, scenario_id: str, model: str, factory: Callable[[], Any]) -> dict[str, Any] | None:
+        run_id = generate_micro_run_id(
+            scenario_id=scenario_id, model_id=model, prompt_condition=self.request.prompt_condition,
+        )
+        # Preserve submission order for accounting, even when concurrent requests finish out of order.
+        entry: dict[str, Any] = {
+            "run_id": run_id, "run_index": len(self._entries), "scenario_id": scenario_id, "model_id": model,
+            "run_dir": str(self.root / "micro" / run_id),
+        }
+        self._entries.append(entry)
+        try:
+            result = await _run_fixture(
+                MicroRunConfig(
+                    scenario_id=scenario_id, openrouter_model_id=model, run_id=run_id,
+                    prompt_condition=self.request.prompt_condition, reasoning=self.request.reasoning,
+                ),
+                json.loads(self._sources[scenario_id]),
+                runs_dir=self.root, openrouter_factory=factory,
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            failure = {"scenario_id": scenario_id, "model": model, "run_id": run_id,
+                       "error": str(exc) or type(exc).__name__}
+            entry.update(status="failed", error=failure["error"])
+            self.failures.append(failure)
+            append_jsonl(self.out_dir / "failures.jsonl", failure)
+            if not self.continue_on_failure or isinstance(exc, (asyncio.CancelledError, OSError)):
+                raise
+            return None
+        entry.update(status="completed", result=result)
+        self.results.append(result)
+        append_jsonl(self.out_dir / "results.jsonl", compact_result_for_jsonl(result))
+        return result
+
+    def write_usage(self) -> None:
+        aggregate = build_review_cost_aggregate(batch_id=self.batch_id, batch_type="micro_suite", entries=self._entries)
+        self._write("review_cost_aggregate.json", aggregate)
+        write_jsonl(self.out_dir / "review_cost_calls.jsonl", usage_calls_jsonl(aggregate))
+
+    def finish(self) -> dict[str, Any]:
+        leaderboard = build_leaderboard(self.results)
+        if self.failures:
+            leaderboard["failed_by_model"] = dict(Counter(item["model"] for item in self.failures))
+        self.write_usage()
+        self._write("category_breakdown.json", leaderboard["category_breakdown"])
+        self._write("leaderboard.json", leaderboard)
+        return {"batch_id": self.batch_id, "leaderboard": leaderboard}
 
 
 async def run_batch(
@@ -269,67 +345,17 @@ async def run_batch(
     runs_dir: Path | None = None,
     openrouter_factory: Callable[[], Any] = OpenRouterClient,
 ) -> dict[str, Any]:
-    root = runs_dir or default_runs_dir()
-    batch_id = f"micro-batch-{suite_id}-{int(time.time() * 1000)}"
-    suite = get_suite(suite_id)
-    selected = scenario_ids or suite["scenario_ids"]
-    _preflight_selection(selected)
-    out_dir = batch_dir(root, batch_id)
-    config = {
-        "batch_id": batch_id,
-        "suite_id": suite_id,
-        "model_ids": model_ids,
-        "prompt_condition": prompt_condition,
-        "scenario_ids": selected,
-        "reasoning": reasoning,
-    }
-    (out_dir / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=True), encoding="utf-8")
-    (out_dir / "experiment_manifest.json").write_text(
-        json.dumps(
-            build_experiment_manifest(
-                experiment_id=batch_id,
-                benchmark_tracks=["micro_suite"],
-                models=[{"openrouter_model_id": model_id, "reasoning": reasoning} for model_id in model_ids],
-                reasoning_policy=reasoning,
-                batch_type="micro_suite",
-                run_count=len(model_ids) * len(selected),
-            ),
-            indent=2,
-            ensure_ascii=True,
-        ),
-        encoding="utf-8",
-    )
-    failures_path = out_dir / "failures.jsonl"
-    result_items: list[dict[str, Any]] = []
-    model_targets = model_ids
-    if not model_targets:
-        raise ValueError("At least one OpenRouter model id is required.")
-    for model in model_targets:
-        for scenario_id in selected:
-            try:
-                result = await run_scenario(
-                    MicroRunConfig(
-                        scenario_id=scenario_id,
-                        openrouter_model_id=model,
-                        prompt_condition=prompt_condition,
-                        reasoning=reasoning,
-                    ),
-                    runs_dir=root,
-                    openrouter_factory=openrouter_factory,
-                )
-            except Exception as exc:
-                append_jsonl(failures_path, {"scenario_id": scenario_id, "model": model, "error": str(exc)})
-                raise
-            result_items.append(result)
-            append_jsonl(out_dir / "results.jsonl", compact_result_for_jsonl(result))
-    leaderboard = build_leaderboard(result_items)
-    _write_batch_usage_artifacts(out_dir, batch_id=batch_id, results=result_items, failures=[])
-    (out_dir / "leaderboard.json").write_text(json.dumps(leaderboard, indent=2, ensure_ascii=True), encoding="utf-8")
-    (out_dir / "category_breakdown.json").write_text(
-        json.dumps(leaderboard.get("category_breakdown", {}), indent=2, ensure_ascii=True),
-        encoding="utf-8",
-    )
-    return {"batch_id": batch_id, "leaderboard": leaderboard}
+    batch = MicroBatch(MicroBatchRequest(
+        suite_id=suite_id, openrouter_model_ids=model_ids, prompt_condition=prompt_condition,
+        reasoning=reasoning, scenario_ids=scenario_ids,
+    ), runs_dir or default_runs_dir())
+    try:
+        for scenario_id, model in batch.work:
+            await batch.run_one(scenario_id, model, openrouter_factory)
+    except (Exception, asyncio.CancelledError):
+        batch.write_usage()
+        raise
+    return batch.finish()
 
 
 async def run_batch_with_progress(
@@ -343,123 +369,26 @@ async def run_batch_with_progress(
     openrouter_factory: Callable[[], Any] = OpenRouterClient,
     progress_callback: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> dict[str, Any]:
-    root = runs_dir or default_runs_dir()
-    batch_id = f"micro-batch-{suite_id}-{int(time.time() * 1000)}"
-    suite = get_suite(suite_id)
-    selected = scenario_ids or suite["scenario_ids"]
-    _preflight_selection(selected)
-    out_dir = batch_dir(root, batch_id)
-    config = {
-        "batch_id": batch_id,
-        "suite_id": suite_id,
-        "model_ids": [model_id],
-        "prompt_condition": prompt_condition,
-        "scenario_ids": selected,
-        "reasoning": reasoning,
-        "continue_on_failure": True,
-    }
-    (out_dir / "config.json").write_text(json.dumps(config, indent=2, ensure_ascii=True), encoding="utf-8")
-    (out_dir / "experiment_manifest.json").write_text(
-        json.dumps(
-            build_experiment_manifest(
-                experiment_id=batch_id,
-                benchmark_tracks=["micro_suite"],
-                models=[{"openrouter_model_id": model_id, "reasoning": reasoning}],
-                reasoning_policy=reasoning,
-                batch_type="micro_suite",
-                run_count=len(selected),
-            ),
-            indent=2,
-            ensure_ascii=True,
-        ),
-        encoding="utf-8",
-    )
-    result_items: list[dict[str, Any]] = []
-    failure_items: list[dict[str, Any]] = []
-    await _emit_progress(
-        progress_callback,
-        {
-            "event": "batch_started",
-            "batch_id": batch_id,
-            "suite_id": suite_id,
-            "model": model_id,
-            "total": len(selected),
-        },
-    )
-    for index, scenario_id in enumerate(selected, start=1):
-        await _emit_progress(
-            progress_callback,
-            {
-                "event": "scenario_started",
-                "batch_id": batch_id,
-                "scenario_id": scenario_id,
-                "index": index,
-                "total": len(selected),
-            },
-        )
-        try:
-            result = await run_scenario(
-                MicroRunConfig(
-                    scenario_id=scenario_id,
-                    openrouter_model_id=model_id,
-                    prompt_condition=prompt_condition,
-                    reasoning=reasoning,
-                ),
-                runs_dir=root,
-                openrouter_factory=openrouter_factory,
-            )
-        except Exception as exc:  # pragma: no cover - exercised through integration paths
-            failure = {
-                "scenario_id": scenario_id,
-                "model": model_id,
-                "error": str(exc),
-            }
-            failure_items.append(failure)
-            append_jsonl(out_dir / "failures.jsonl", failure)
-            await _emit_progress(
-                progress_callback,
-                {
-                    "event": "scenario_failed",
-                    "batch_id": batch_id,
-                    "scenario_id": scenario_id,
-                    "index": index,
-                    "total": len(selected),
-                    "failure": failure,
-                },
-            )
-            continue
-        result_items.append(result)
-        append_jsonl(out_dir / "results.jsonl", compact_result_for_jsonl(result))
-        await _emit_progress(
-            progress_callback,
-            {
-                "event": "scenario_completed",
-                "batch_id": batch_id,
-                "scenario_id": scenario_id,
-                "index": index,
-                "total": len(selected),
-                "result": result,
-            },
-        )
-    leaderboard = build_leaderboard(result_items)
-    _write_batch_usage_artifacts(out_dir, batch_id=batch_id, results=result_items, failures=failure_items)
-    (out_dir / "leaderboard.json").write_text(json.dumps(leaderboard, indent=2, ensure_ascii=True), encoding="utf-8")
-    (out_dir / "category_breakdown.json").write_text(
-        json.dumps(leaderboard.get("category_breakdown", {}), indent=2, ensure_ascii=True),
-        encoding="utf-8",
-    )
-    await _emit_progress(
-        progress_callback,
-        {
-            "event": "batch_completed",
-            "batch_id": batch_id,
-            "total": len(selected),
-            "completed": len(result_items),
-            "failed": len(failure_items),
-            "leaderboard": leaderboard,
-        },
-    )
-    return {"batch_id": batch_id, "leaderboard": leaderboard, "results": result_items, "failures": failure_items}
+    batch = MicroBatch(MicroBatchRequest(
+        suite_id=suite_id, openrouter_model_ids=[model_id], prompt_condition=prompt_condition,
+        reasoning=reasoning, scenario_ids=scenario_ids,
+    ), runs_dir or default_runs_dir(), continue_on_failure=True)
+    common = {"batch_id": batch.batch_id, "total": len(batch.work)}
+    await _emit_progress(progress_callback, {**common, "event": "batch_started", "suite_id": suite_id, "model": model_id})
+    for index, (scenario_id, model) in enumerate(batch.work, start=1):
+        info = {**common, "scenario_id": scenario_id, "index": index}
+        await _emit_progress(progress_callback, {**info, "event": "scenario_started"})
+        result = await batch.run_one(scenario_id, model, openrouter_factory)
+        if result is None:
+            await _emit_progress(progress_callback, {**info, "event": "scenario_failed", "failure": batch.failures[-1]})
+        else:
+            await _emit_progress(progress_callback, {**info, "event": "scenario_completed", "result": result})
+    output = batch.finish()
+    await _emit_progress(progress_callback, {
+        **common, "event": "batch_completed", "completed": len(batch.results),
+        "failed": len(batch.failures), "leaderboard": output["leaderboard"],
+    })
+    return {**output, "results": batch.results, "failures": batch.failures}
 
 
 def get_run(run_id: str, *, runs_dir: Path | None = None) -> dict[str, Any]:
@@ -515,7 +444,7 @@ def get_batch(batch_id: str, *, runs_dir: Path | None = None) -> dict[str, Any]:
 
 
 def get_batch_leaderboard(batch_id: str, *, runs_dir: Path | None = None) -> dict[str, Any]:
-    return get_batch(batch_id, runs_dir=runs_dir)["leaderboard"]
+    return json.loads(((runs_dir or default_runs_dir()) / "micro_batches" / batch_id / "leaderboard.json").read_bytes())
 
 
 def export_batch(batch_id: str, *, fmt: str, out: Path, runs_dir: Path | None = None) -> Path:
@@ -585,65 +514,12 @@ def build_leaderboard(results: list[dict[str, Any]]) -> dict[str, Any]:
     return {"rows": rows, "category_breakdown": category_breakdown}
 
 
-def _write_batch_usage_artifacts(
-    out_dir: Path,
-    *,
-    batch_id: str,
-    results: list[dict[str, Any]],
-    failures: list[dict[str, Any]],
-) -> None:
-    entries: list[dict[str, Any]] = []
-    for index, result in enumerate(results):
-        run_id = str(result.get("run_id") or "")
-        entries.append(
-            {
-                "run_index": index,
-                "run_id": run_id,
-                "status": "completed",
-                "run_dir": str(out_dir.parent.parent / "micro" / run_id),
-                "scenario_id": result.get("scenario_id"),
-                "model_id": _model_id_from_result(result),
-                "result": result,
-            }
-        )
-    offset = len(entries)
-    for index, failure in enumerate(failures, start=offset):
-        entries.append(
-            {
-                "run_index": index,
-                "run_id": failure.get("run_id"),
-                "status": "failed",
-                "run_dir": failure.get("run_dir"),
-                "scenario_id": failure.get("scenario_id"),
-                "model_id": failure.get("model"),
-                "error": failure.get("error"),
-            }
-        )
-    aggregate = build_review_cost_aggregate(batch_id=batch_id, batch_type="micro_suite", entries=entries)
-    (out_dir / "review_cost_aggregate.json").write_text(
-        json.dumps(aggregate, indent=2, ensure_ascii=True),
-        encoding="utf-8",
-    )
-    (out_dir / "review_cost_calls.jsonl").write_text(
-        "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in usage_calls_jsonl(aggregate)),
-        encoding="utf-8",
-    )
-
-
-def _model_id_from_result(result: dict[str, Any]) -> str | None:
-    model = result.get("model")
-    if not isinstance(model, dict):
-        return None
-    value = model.get("openrouter_model_id")
-    return str(value) if isinstance(value, str) else None
-
-
 def generate_micro_run_id(*, scenario_id: str, model_id: str, prompt_condition: str = "live_game") -> str:
     safe = "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "-" for ch in f"{scenario_id}-{model_id}-{prompt_condition}")
     if len(safe) > 64:
         digest = hashlib.sha1(safe.encode("utf-8")).hexdigest()[:10]
         safe = f"{safe[:24]}-{digest}"
-    return f"micro-{safe}-{int(time.time() * 1000)}"
+    return f"micro-{safe}-{time.time_ns()}"
 
 
 async def _emit_progress(

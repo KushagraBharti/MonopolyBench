@@ -443,24 +443,41 @@ def test_research_metadata_does_not_change_prompt_bundle() -> None:
     assert "needle_prompt_regression" not in serialized_bundle
 
 
-def test_batch_runner_writes_leaderboard(tmp_path) -> None:
+def test_batch_runner_writes_leaderboard(tmp_path, monkeypatch) -> None:
+    from monopoly_microbench import catalog
+
+    # Both models must see the exact fixture that passed preflight, even if the
+    # file changes while the first model is running.
+    scenario_id = "buy-or-auction-vermont-light-blue-tempo-01"
+    original = catalog.scenarios_dir()
+
+    class EditingClient(ScriptedOpenRouter):
+        async def create_chat_completion(self, **kwargs):
+            monkeypatch.setattr(catalog, "scenarios_dir", lambda: tmp_path / "empty")
+            return await super().create_chat_completion(**kwargs)
+
     batch = asyncio.run(
         run_batch(
             suite_id="micro-v1",
-            model_ids=["test/model"],
+            model_ids=["test/model", "test/model-2"],
             reasoning={"effort": "low"},
-            scenario_ids=["buy-or-auction-vermont-light-blue-tempo-01"],
+            scenario_ids=[scenario_id],
             runs_dir=tmp_path / "runs",
-            openrouter_factory=ScriptedOpenRouter,
+            openrouter_factory=EditingClient,
         )
     )
-    assert batch["leaderboard"]["rows"]
+    assert len(batch["leaderboard"]["rows"]) == 2
+    assert not catalog.list_scenarios()
+    fixtures = [json.loads(path.read_text()) for path in (tmp_path / "runs" / "micro").glob("*/scenario.json")]
+    expected = json.loads((original / f"{scenario_id}.json").read_text())
+    assert len(fixtures) == 2
+    assert all(row["reference_policy"] == expected["reference_policy"] for row in fixtures)
     batch_dir = tmp_path / "runs" / "micro_batches" / batch["batch_id"]
     manifest = json.loads((batch_dir / "experiment_manifest.json").read_text(encoding="utf-8"))
     aggregate = json.loads((batch_dir / "review_cost_aggregate.json").read_text(encoding="utf-8"))
     assert manifest["reasoning_policy"]["request_payload"] == {"effort": "low"}
     assert manifest["max_token_policy"]["max_tokens_set"] is False
-    assert aggregate["call_count"] == 1
+    assert aggregate["call_count"] == 2
     assert aggregate["per_call"][0]["input_tokens"] is None
     assert (batch_dir / "review_cost_calls.jsonl").exists()
 
@@ -485,11 +502,18 @@ def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:
         )
     )
     assert batch["results"] == []
+    assert batch["leaderboard"]["failed_by_model"] == {"test/model": 2}
     assert len(batch["failures"]) == 2
     assert [event["event"] for event in events].count("scenario_failed") == 2
     assert events[-1]["event"] == "batch_completed"
     assert events[-1]["failed"] == 2
-    assert (tmp_path / "runs" / "micro_batches" / batch["batch_id"] / "failures.jsonl").exists()
+    batch_dir = tmp_path / "runs" / "micro_batches" / batch["batch_id"]
+    failures = [json.loads(row) for row in (batch_dir / "failures.jsonl").read_text().splitlines()]
+    assert failures == batch["failures"]
+    aggregate = json.loads((batch_dir / "review_cost_aggregate.json").read_text())
+    assert aggregate["call_count"] == 2
+    assert {call["batch_run_id"] for call in aggregate["per_call"]} == {failure["run_id"] for failure in failures}
+    assert all(call["batch_status"] == "failed" for call in aggregate["per_call"])
 
 
 def test_tui_filtering_and_selection_helpers() -> None:

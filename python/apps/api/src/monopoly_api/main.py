@@ -9,16 +9,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from monopoly_api.micro import (
+from monopoly_microbench import (
     MicroBatchRequest,
     MicroRunRequest,
-    get_micro_batch,
-    get_micro_batch_leaderboard,
-    get_micro_run,
-    get_micro_scenario_detail,
-    get_micro_suite,
-    list_micro_suites,
-    list_micro_scenario_summaries,
+    get_batch as get_micro_batch,
+    get_batch_leaderboard as get_micro_batch_leaderboard,
+    get_run as get_micro_run,
+    get_suite as get_micro_suite,
+    list_scenario_summaries as list_micro_scenario_summaries,
+    list_suites as list_micro_suites,
+    load_scenario as get_micro_scenario_detail,
+)
+from monopoly_api.micro import (
     run_micro_batch,
     run_micro_scenario,
     stream_micro_batch,
