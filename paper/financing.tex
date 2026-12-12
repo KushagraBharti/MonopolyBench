@@ -1,0 +1,69 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=.95in,headheight=16pt]{geometry}
+\usepackage{fontspec,microtype,booktabs,amsmath,xcolor,fancyhdr}
+\usepackage[colorlinks=true,urlcolor=teal]{hyperref}
+\setmainfont{TeX Gyre Pagella}
+\setsansfont{TeX Gyre Heros}
+\definecolor{ink}{HTML}{143049}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily MonopolyBench\quad Research addendum}
+\fancyhead[R]{\sffamily December 2026}
+\fancyfoot[L]{\sffamily\small AI-assisted working draft for author review}
+\fancyfoot[R]{\sffamily\thepage}
+\setlength\parindent{0pt}\setlength\parskip{6pt}
+\newcommand{\heading}[1]{\par\medskip{\color{ink}\sffamily\large\bfseries #1}\par}
+\begin{document}
+{\color{ink}\sffamily\LARGE\bfseries Four mortgages, one deed left out\par}
+{\sffamily\large Testing the limits of a financing task in MonopolyBench\par}
+A borrower can choose four mortgages by deciding which one of five deeds to keep. Even a perfect record of legal actions would leave the depth of that decision unclear. We show that a simple arithmetic rule covers every feasible case in a small protected-deed task. Increasing the number of candidates exposes failures in that rule, although another elementary extension solves the larger task too.
+
+\heading{What does payment tell us?}
+In the \href{https://github.com/KushagraBharti/MonopolyBench/tree/paper-2026-11-15}{November cohort report}, agents paid 128 of 131 payable debts across twenty games. The historical rules allowed continued financing until collection. An earlier argument shows why that suffices on these payable entries. We replayed all 50,918 events and checked all 60 declarations. Three had payment witnesses, 56 fell below the bill even at nominal value and one required a search. In Game 7 at decision 338, mortgage proceeds of \$100 and \$50 could raise cash from \$290 to only \$440 against \$750 owed. A hotel could not be sold. Nominal resources of \$1,310 overstated available cash.
+
+The controlled task adds a borrowing limit and a deed to keep. The borrower sees the bill, cash, principal values, house sale proceeds, prior pledge, past moves and legal actions. The menu allows breaking the instructions. Collection stops play as soon as cash covers the bill. A portfolio passes only if both protected deeds, tested separately, survive payment within the cap in both display orders. This follows the all-variant logic of \href{https://aclanthology.org/2020.findings-emnlp.117.pdf}{Gardner et al., 2020, \S2.2}. The historical games imposed no such cap.
+
+\heading{The arithmetic test}
+If there is a house, the cap forces its sale. Selling first frees the entire group without consuming borrowing capacity. Remove the prior pledge and protected deed. Let the remaining principals sum to $T$, the shortfall after sale be $L>0$ and the additional cap be $U$. A set of deeds $A$ works precisely when
+\[
+ L\leq \sum_{i\in A}p_i\leq U
+ \qquad\Longleftrightarrow\qquad
+ T-U\leq \sum_{i\notin A}p_i\leq T-L .
+\]
+Check singletons and pairs in the first interval, then zero, one or two omissions in the second. Sort once and move the lower pointer up when a pair falls short or the upper pointer down when it exceeds the interval. Each move discards only impossible pairs. This costs $O(n\log n)$ per search. Positive proceeds ensure that automatic early payment also succeeds.
+
+For $n\leq5$, every subset or its complement has size at most two. The rule is therefore exact on this domain. A failure here would contradict the implementation or assumptions. For six candidates, only triples can escape. For seven, triples and four-deed sets can escape. The question left to measurement is how often the generator produces these cases.
+
+\heading{Relation to previous work}
+\href{https://arxiv.org/pdf/2605.27896v1#page=15}{FinBoardBench, pp.\ 14--16}, already gives a fund-raising manager mortgage and building-sale actions. Its players can list several mortgages together. Our contribution is a coverage bound for sequential choices on a fixed portfolio. Whole-game win rates and plan optimality in \href{https://proceedings.neurips.cc/paper_files/paper/2023/file/7a92bcdede88c7afd108072faf5485c8-Paper-Datasets_and_Benchmarks.pdf#page=5}{PlanBench, \S5}, have different targets from the feasibility measure here.
+\newpage
+{\color{ink}\sffamily\LARGE\bfseries A stress test on 2,048 portfolios\par}
+We froze the \href{https://github.com/KushagraBharti/MonopolyBench/commit/06d9d97ed7ed112b5761223dd687b52330bf262a}{analysis plan} locally before scoring. Previous portfolios informed the rule. We excluded those holdings and sixteen pilot draws. Each arm uses 128 independently seeded batches of eight. Half have a house. Each batch is balanced across its two sizes. We sampled a narrow interval around two or three mortgages and kept only feasible pairs requiring the other target and a change in additional collateral. Small and expanded arms accepted 1,024 of 3,867 and 1,951 proposals respectively. Conditioning changes the mix of cases. The contrast describes these samplers.
+
+\begin{center}
+\small\sffamily
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Rule & 6--7 deeds & 8--9 deeds\\
+ & 4--5 candidates & 6--7 candidates\\
+\midrule
+First non-target action & 4 [1, 8] & 0 [0, 0]\\
+Greedy & 389 [360, 418] & 109 [92, 126]\\
+Take up to two or declare & 202 [176, 229] & 206 [181, 231]\\
+\textbf{Take or omit up to two} & \textbf{1,024 [1,024, 1,024]} & \textbf{263 [237, 289]}\\
+Same with greedy fallback & 1,024 [1,024, 1,024] & 531 [503, 560]\\
+Take up to two, then greedy & 697 [669, 725] & 447 [420, 474]\\
+Take up to three, then greedy & 1,000 [991, 1,008] & 935 [917, 952]\\
+Exact subset search & 1,024 [1,024, 1,024] & 1,024 [1,024, 1,024]\\
+\bottomrule
+\end{tabular}
+\end{center}
+{\small Each cell counts complete portfolios out of 1,024 with a 95\% percentile range from 10,000 whole-batch resamples. Greedy takes the smallest sufficient mortgage or the largest affordable one. Except for the first-action rule, policies sell first and re-evaluate after each step.}
+
+The primary rule lost \textbf{74.3 percentage points} [71.8, 76.9] across arms. Within the small arm, allowing omissions added 822 passes [795, 848] over checking only what to take. Five repeated ownership sets across batches leave 1,019 distinct small portfolios, all solved. In post hoc checks, removing individually unaffordable deeds raised expanded coverage to 271. Also taking deeds whose exclusion would leave too little raised it to 275. Ignoring the cap when rescoring the first-action traces gave 1,024 passes per arm. The cap does substantial work.
+
+\heading{A counterexample a reviewer can check}
+In pilot 81101-1 a \$100 prior pledge brought \$5 to \$105. The \$330 bill required another \$225 under a \$236 cap. Protecting Pennsylvania left principals \$100, \$50, \$150, \$110, \$90 and \$70. Only \$50 + \$110 + \$70 worked. Choosing three leaves three out. The rule declared bankruptcy. With Indiana protected instead, Pennsylvania and States raised \$160 + \$70. The rule paid with \$5 left. One failed target cost the portfolio.
+
+\heading{Limits}
+An independent mask calculation agreed with replay. The engine cross-check covered 477,612 transitions. Extending both sides to triples covers all seven candidates by counting alone. These cases diagnose particular arithmetic shortcuts. They cannot establish general planning, model rankings or strategic returns. No model attempted the new draws. A fresh model evaluation would need unseen cases, comparable compute and an explicit treatment of missing responses.
+\end{document}

@@ -15,6 +15,10 @@ Historical runs used earlier treatments and remain exploratory evidence.
 
 ## Research paper
 
+**December 2026 research update.** [Four mortgages, one deed left out](paper/financing.pdf) tests what a successful financing sequence can tell us about planning. A rule that checks at most two deeds to take or leave out solved 1,024 of 1,024 small portfolios and 263 of 1,024 larger ones. These are offline rule evaluations. The [interactive figure](paper/financing.html) and [review guide](docs/review/README.md) include the counterexample, exact controls and reproduction commands.
+
+### Historical preprint
+
 [Financial Assessment and Strategic Bargaining by LLM Agents in Twenty Complete Monopoly Games](docs/research_raw/paper_finalization_2026-11-14/integrated/manuscript.pdf), by Kushagra Bharti, November 2026.
 
 The preprint studies financial assessment and bargaining in twenty recorded games. It has seven main pages and a complete evidence supplement. The [paper index](paper/README.md) links the PDF, LaTeX source, evidence package, build instructions and review history. The released version is tagged `paper-2026-11-15`.
