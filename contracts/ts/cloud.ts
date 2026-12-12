@@ -3,6 +3,7 @@ import type { Event } from './events'
 
 export type JobStatus = 'queued' | 'running' | 'paused' | 'recovering' | 'finalizing' | 'completed' | 'failed' | 'cancelled'
 export interface ExecutionCost {
+  version?: 'execution_cost_v1'
   known_total: number; openrouter_charge: number; provider_charge: number
   missing_calls: number; unknown_calls: number; calls: number
 }
@@ -12,7 +13,7 @@ export interface CloudPlayer {
 }
 export interface CloudConfig {
   seed: number; run_id: string; players: CloudPlayer[]; max_turns: number | null; git_sha: string
-  /** Pause threshold on recorded spend in USD. Not a hard cap: in-flight calls may overshoot. */
+  /** Pause threshold on recorded spend in USD. Calls already underway can exceed it. */
   cost_budget?: number | null
   response_policy?: { version: string; fallback_models: Record<string, string>; stages: string[]; trigger: string; max_resolver_calls: number }
 }
@@ -28,11 +29,15 @@ export interface CloudJob {
   slow: boolean
   snapshot_kind?: 'initial_preview' | 'committed'
 }
-export interface CloudLive {
-  schema_version: 'v2'; type: 'HELLO' | 'SNAPSHOT' | 'EVENT'
-  job_id: string; run_id: string; commit_seq: number; recovery_generation: number
+interface LiveIdentity {
+  schema_version: 'v2'; job_id: string; run_id: string
+}
+export interface CloudCommit extends LiveIdentity {
+  type: 'SNAPSHOT' | 'EVENT'
+  commit_seq: number; recovery_generation: number; last_event_seq?: number | null
   snapshot: StateSnapshot | null; events: Event[]; reset: boolean
 }
+export type CloudLive = (LiveIdentity & { type: 'HELLO' }) | CloudCommit
 export interface CampaignReadiness { can_start: boolean; reasons: string[] }
 /** Planned game for one board seed and one cyclic seat rotation. */
 export interface CampaignPlannedCell {
@@ -51,8 +56,9 @@ export interface CampaignConfig {
   campaign_id?: string; study_label?: string; seeds?: number[]; concurrency?: number
   model_roster?: string; seat_permutation?: string; max_turns?: number | null
   budget_policy?: string; billing?: Record<string, string>
-  /** Optional per-game pause threshold on recorded spend in USD. */
+  /** Shared campaign spend limit in USD, across all games and reruns. */
   cost_budget?: number | null
+  /** Cards and preparation summaries omit content. Full views include the frozen record. */
   research_freeze?: Record<string, { path: string; sha256: string; content?: unknown }>
   [key: string]: unknown
 }
@@ -83,9 +89,9 @@ export interface CloudStatus {
 }
 /** GET /api/jobs?view=cards. Older servers return the same page without workspace. */
 export interface JobCards {
-  jobs: CloudJob[]
+  jobs: (CloudJob & { snapshot_kind: 'initial_preview' | 'committed' })[]
   next_cursor: number | null
-  workspace: { demo: boolean; account_stop: boolean }
+  workspace?: { demo: boolean; account_stop: boolean }
 }
 /** GET /api/campaigns/{id}?view=cards keeps the research references and omits their embedded files. */
 export type CampaignDetailCards = CloudCampaign

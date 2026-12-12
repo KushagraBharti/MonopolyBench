@@ -113,7 +113,8 @@ def test_cards_match_full_views_without_loading_games_or_ledgers(setup_client):
     assert client.post(path + "/run", json={}).is_success
     job = store.rows("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 1")[0]
     journal = Journal(store, job["job_id"], store.claim(job["job_id"]))
-    with journal.transition("advance", snapshot={"run_id": job["run_id"], "turn_index": 23}):
+    snapshot = client.get(f"/api/jobs/{job['job_id']}").json()["snapshot"]
+    with journal.transition("advance", snapshot={**snapshot, "turn_index": 23}):
         pass
     full = client.get("/api/dashboard").json()
     with traced(store) as statements:

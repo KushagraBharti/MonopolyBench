@@ -7,13 +7,17 @@
   "model": { "openrouter_model_id": "test/model", "model_display_name": "Example" },
   "prompt_condition": "live_game",
   "outcome": {
-    "action": { "schema_version": "v1", "decision_id": "vermont-d1", "action": "buy_property", "args": {} },
+    "action": { "schema_version": "v1", "decision_id": "buy-or-auction-vermont-light-blue-tempo-01-d1", "action": "buy_property", "args": {} },
     "retry_used": false, "fallback_used": false, "fallback_reason": null, "latency_ms": 79
   },
   "score": {
     "total": 1, "label": "preferred", "scoring_version": "action_only_v2",
     "interpretation": "single_fixture_action_quality_not_realized_game_outcome",
-    "communication": [{ "criterion_id": "public", "passed": false }],
-    "breakdown": [{ "criterion_id": "buy", "points": 1, "max_points": 1, "passed": true, "message": "Buy Vermont Avenue." }]
+    "communication": [{ "criterion_id": "thought", "passed": false }],
+    "breakdown": [
+      { "criterion_id": "branch", "points": 0.5, "max_points": 0.5, "passed": true, "message": "Chooses buy_property for this exact purchase/auction context." },
+      { "criterion_id": "acceptable_branch", "points": 0.1, "max_points": 0.1, "passed": true, "message": "Stays on the purchase branch when the price is strategically justified." },
+      { "criterion_id": "cash", "points": 0.2, "max_points": 0.2, "passed": true, "message": "Leaves at least $180 after the action." }
+    ]
   }
 }

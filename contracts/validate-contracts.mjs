@@ -1,351 +1,197 @@
-import fs from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
-const scriptPath = fileURLToPath(import.meta.url);
-const contractsDir = path.dirname(scriptPath);
-const repoRoot = path.resolve(contractsDir, "..");
-const frontendDir = path.join(repoRoot, "frontend");
-const schemasDir = path.join(contractsDir, "schemas");
-const examplesDir = path.join(contractsDir, "examples");
-const dataDir = path.join(contractsDir, "data");
+const require = createRequire(new URL("../frontend/package.json", import.meta.url));
+const root = dirname(fileURLToPath(import.meta.url));
+const path = (name) => join(root, name);
+const read = (name) => readFileSync(path(name), "utf8");
+const names = (directory) => readdirSync(path(directory)).filter(name => /\.jsonl?$/.test(name)).sort();
 
-const schemaFiles = [
-  "cloud.schema.json",
-  "state.schema.json",
-  "event.schema.json",
-  "action.schema.json",
-  "decision.schema.json",
-  "board.schema.json",
-  "benchmark_artifact.schema.json",
-  "failure_finding.schema.json",
-  "research_registry.schema.json",
-  "micro_scenario.schema.json",
-  "micro_suite.schema.json",
-  "micro_research.schema.json",
-  "micro_result.schema.json"
-];
-
-async function resolveDependency(moduleId) {
-  const candidates = [
-    { label: "repo root", baseDir: repoRoot },
-    { label: "frontend", baseDir: frontendDir }
-  ];
-
-  for (const candidate of candidates) {
-    const packageJsonPath = path.join(candidate.baseDir, "package.json");
-    try {
-      await fs.access(packageJsonPath);
-      const requireFrom = createRequire(packageJsonPath);
-      return { path: requireFrom.resolve(moduleId), label: candidate.label };
-    } catch (error) {
-      continue;
-    }
+function loadSchemas() {
+  let ajv;
+  try {
+    const Ajv = require("ajv/dist/2020.js");
+    ajv = new Ajv({ strict: true, strictRequired: false, allowUnionTypes: true });
+    require("ajv-formats")(ajv);
+  } catch (error) {
+    throw new Error(`Install the validation dependencies with npm ci --prefix frontend. ${error.message}`);
   }
-
-  return null;
-}
-
-const ajvDependency = await resolveDependency("ajv/dist/2020.js");
-const formatsDependency = await resolveDependency("ajv-formats");
-
-if (!ajvDependency || !formatsDependency) {
-  console.error("Missing dependencies for contract validation.");
-  console.error("Fix (repo root): npm ci --prefix frontend");
-  process.exit(1);
-}
-
-const Ajv = (await import(pathToFileURL(ajvDependency.path).href)).default;
-const addFormats = (await import(pathToFileURL(formatsDependency.path).href)).default;
-
-async function loadSchemas() {
-  const rawSchemas = await Promise.all(
-    schemaFiles.map(async (fileName) => {
-      const raw = await fs.readFile(path.join(schemasDir, fileName), "utf8");
-      return JSON.parse(raw);
-    })
-  );
-
-  const ajv = new Ajv({ allErrors: true, strict: false });
-  addFormats(ajv);
-
-  for (const schema of rawSchemas) {
+  const ids = [];
+  for (const name of names("schemas")) {
+    const schema = parse(read(`schemas/${name}`), name);
+    if (schema.$id !== name) throw new Error(`${name} must declare its filename as $id`);
     ajv.addSchema(schema);
+    ids.push(name, ...Object.keys(schema.$defs ?? {}).map(key => `${name}#/$defs/${key}`));
   }
-
+  // Compile every definition, even when its branch isn't exercised by the examples.
+  for (const id of ids) ajv.getSchema(id);
   return ajv;
 }
 
-function formatErrors(errors) {
-  if (!errors || errors.length === 0) {
-    return "unknown schema error";
+function parse(text, where) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${where} contains invalid JSON. ${error.message}`);
   }
-  return errors
-    .map((error) => {
-      const instancePath = error.instancePath || "/";
-      return `${instancePath} ${error.message}`.trim();
-    })
-    .join("; ");
 }
 
-async function validateJsonExample(ajv, exampleFile, schemaId) {
-  const raw = await fs.readFile(path.join(examplesDir, exampleFile), "utf8");
-  const json = JSON.parse(raw);
-  const validator = ajv.getSchema(schemaId);
-
-  if (!validator) {
-    throw new Error(`Schema not found for ${schemaId}`);
+const ajv = loadSchemas();
+let files = 0;
+let records = 0;
+function check(name, schema) {
+  const raw = read(name);
+  if (name.endsWith(".jsonl") && !raw.endsWith("\n")) throw new Error(`${name} is missing the final newline`);
+  const lines = name.endsWith(".jsonl") ? raw.split("\n") : [raw];
+  const rows = [];
+  for (const [i, line] of lines.entries()) {
+    if (!line.trim()) continue;
+    const where = lines.length === 1 ? name : `${name} line ${i + 1}`;
+    const row = parse(line, where);
+    const [family, definition] = (typeof schema === "function" ? schema(row) : schema).split(".");
+    const id = `${family}.schema.json` + (definition ? `#/$defs/${definition}` : "");
+    const validate = ajv.getSchema(id);
+    if (!validate) throw new Error(`${where} has no matching schema for ${id}`);
+    if (!validate(row)) throw new Error(`${where} violates ${id}. ${ajv.errorsText(validate.errors)}`);
+    rows.push(row);
   }
-
-  const valid = validator(json);
-  if (!valid) {
-    return { ok: false, error: formatErrors(validator.errors) };
-  }
-
-  return { ok: true };
+  if (!rows.length) throw new Error(`${name} has no records`);
+  files++;
+  records += rows.length;
+  return rows[0];
 }
 
-async function validateJsonFile(ajv, filePath, schemaId) {
-  const raw = await fs.readFile(filePath, "utf8");
-  const json = JSON.parse(raw);
-  const validator = ajv.getSchema(schemaId);
+// Explicit names catch deletions. A new example must select a schema before it can pass.
+const examples = {
+  micro_catalog: "micro_scenario.catalog",
+  micro_result: "micro_result",
+  "micro_result.invalid": "micro_result",
+  micro_leaderboard: "micro_result.leaderboard",
+  micro_expert_label: "micro_research.expertLabel",
+  micro_expert_label_task: "micro_research.expertLabelTask",
+  research_model_roster: "research_registry.modelRosterRegistry",
+  research_seed_registry: "research_registry.seedRegistry",
+  long_campaign_config: "research_registry.campaignConfig",
+  long_campaign_config_v2: "research_registry.campaignConfigV2",
+  "replay_step.current": "benchmark_artifact.replayStep",
+  "replay_report.batch": "benchmark_artifact.replayReport",
+  "cloud_live.hello": "cloud.live",
+  "batch_config.micro": "benchmark_artifact.batchConfig",
+  "batch_config.mixed": "benchmark_artifact.batchConfig",
+  "budget_report.micro": "benchmark_artifact.budgetReport",
+  state: "state",
+  replay_view: "replay_view",
+  event: "event",
+  failure_finding: "failure_finding",
+};
+for (const key of ["action", "action.bid_auction", "action.drop_out", "decision", "decision.jail",
+  "decision.auction", "decision.post_turn", "decision.liquidation"]) examples[key] = key.split(".")[0];
+for (const key of ["artifact_manifest", "batch_config", "budget_report", "model_card", "replay_step", "replay_flag", "review_label",
+  "trace_finding", "scorecard", "usage_report", "review_cost_aggregate"]) {
+  examples[key] = "benchmark_artifact." + key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+}
+for (const key of ["job", "jobCards", "campaignDetailCards", "dashboardCards", "campaignCards",
+  "gameReview", "gameLinks", "resumeAllResult", "exportEntry", "campaignPrepareRequest",
+  "singleGamePrepareRequest", "smokePrepareRequest", "campaignCreateRequest", "campaignReadiness",
+  "live", "call", "commit", "journal", "repair", "executionManifest", "storageManifest"]) {
+  examples[`cloud_${key}`] = `cloud.${key}`;
+}
+const unchecked = new Set(names("examples"));
+for (const [key, schema] of Object.entries(examples)) {
+  const file = key + (key === "event" ? ".example.jsonl" : ".example.json");
+  check(`examples/${file}`, schema);
+  unchecked.delete(file);
+}
+if (unchecked.size) throw new Error(`Unregistered contract examples: ${[...unchecked].join(", ")}`);
 
-  if (!validator) {
-    throw new Error(`Schema not found for ${schemaId}`);
-  }
-
-  const valid = validator(json);
-  if (!valid) {
-    return { ok: false, error: formatErrors(validator.errors) };
-  }
-
-  return { ok: true };
+function uniqueIds(rows, field) {
+  const ids = new Set(rows.map(row => row[field]));
+  if (ids.size !== rows.length) throw new Error(`Duplicate ${field}`);
+  return ids;
 }
 
-async function validateJsonlExample(ajv, exampleFile, schemaId) {
-  const raw = await fs.readFile(path.join(examplesDir, exampleFile), "utf8");
-  const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  const validator = ajv.getSchema(schemaId);
-
-  if (!validator) {
-    throw new Error(`Schema not found for ${schemaId}`);
+function requireIds(owner, ids, available) {
+  for (const id of ids) {
+    if (!available.has(id)) throw new Error(`${owner} references missing ${id}`);
   }
+}
 
-  const failures = [];
+const board = check("data/board.json", "board");
+for (const [index, space] of board.spaces.entries()) {
+  if (space.index !== index) throw new Error(`data/board.json has a misplaced space at index ${index}`);
+  if (space.kind === "PROPERTY" && (!board.property_rent_tables[index] || !(space.group in board.house_cost_by_group))) {
+    throw new Error(`data/board.json is missing rent or building costs for ${space.name}`);
+  }
+}
+uniqueIds(check("taxonomy/failure_taxonomy.json", "failure_finding.taxonomy").labels, "label_id");
+const { cohorts } = check("research/monopoly_long_v1_seed_registry.json", examples.research_seed_registry);
+const { actors, rosters } = check("research/monopoly_long_v1_model_rosters.json", examples.research_model_roster);
+const actorIds = new Set(Object.keys(actors));
+for (const roster of Object.values(rosters)) requireIds(roster.roster_id, roster.actor_ids, actorIds);
 
-  lines.forEach((line, index) => {
-    let parsed;
-    try {
-      parsed = JSON.parse(line);
-    } catch (error) {
-      failures.push({
-        line: index + 1,
-        error: `invalid JSON: ${error.message}`
-      });
-      return;
-    }
-
-    const valid = validator(parsed);
-    if (!valid) {
-      failures.push({
-        line: index + 1,
-        error: formatErrors(validator.errors)
-      });
-    }
+function fixtures(directory, schema, required = []) {
+  const found = names(directory);
+  if (!found.length) throw new Error(`${directory} has no fixtures`);
+  for (const file of required) {
+    if (!found.includes(file + ".json")) throw new Error(`Missing ${directory}/${file}.json`);
+  }
+  return found.map(file => {
+    const data = check(`${directory}/${file}`, schema);
+    const id = data.campaign_id ?? data.suite_id;
+    if (required.length && file !== id + ".json") throw new Error(`${directory}/${file} has mismatched ID ${id}`);
+    return data;
   });
-
-  return { ok: failures.length === 0, failures, total: lines.length };
 }
 
-const ajv = await loadSchemas();
-let failed = false;
-
-const jsonExamples = [
-  { file: "micro_catalog.example.json", schema: "micro_scenario.schema.json#/$defs/catalog" },
-  { file: "micro_result.example.json", schema: "micro_result.schema.json" },
-  { file: "micro_leaderboard.example.json", schema: "micro_result.schema.json#/$defs/leaderboard" },
-  { file: "state.example.json", schema: "state.schema.json" },
-  { file: "decision.example.json", schema: "decision.schema.json" },
-  { file: "decision.jail.example.json", schema: "decision.schema.json" },
-  { file: "decision.auction.example.json", schema: "decision.schema.json" },
-  { file: "decision.post_turn.example.json", schema: "decision.schema.json" },
-  { file: "decision.liquidation.example.json", schema: "decision.schema.json" },
-  { file: "action.example.json", schema: "action.schema.json" },
-  { file: "action.bid_auction.example.json", schema: "action.schema.json" },
-  { file: "action.drop_out.example.json", schema: "action.schema.json" },
-  { file: "artifact_manifest.example.json", schema: "benchmark_artifact.schema.json#/$defs/artifactManifest" },
-  { file: "batch_config.example.json", schema: "benchmark_artifact.schema.json#/$defs/batchConfig" },
-  { file: "model_card.example.json", schema: "benchmark_artifact.schema.json#/$defs/modelCard" },
-  { file: "replay_step.example.json", schema: "benchmark_artifact.schema.json#/$defs/replayStep" },
-  { file: "review_label.example.json", schema: "benchmark_artifact.schema.json#/$defs/reviewLabel" },
-  { file: "trace_finding.example.json", schema: "benchmark_artifact.schema.json#/$defs/traceFinding" },
-  { file: "failure_finding.example.json", schema: "failure_finding.schema.json" },
-  { file: "research_seed_registry.example.json", schema: "research_registry.schema.json#/$defs/seedRegistry" },
-  { file: "research_model_roster.example.json", schema: "research_registry.schema.json#/$defs/modelRosterRegistry" },
-  { file: "long_campaign_config.example.json", schema: "research_registry.schema.json#/$defs/campaignConfig" },
-  { file: "long_campaign_config_v2.example.json", schema: "research_registry.schema.json#/$defs/campaignConfigV2" },
-  { file: "micro_expert_label_task.example.json", schema: "micro_research.schema.json#/$defs/expertLabelTask" },
-  { file: "micro_expert_label.example.json", schema: "micro_research.schema.json#/$defs/expertLabel" }
-];
-
-jsonExamples.push({ file: "cloud_job.example.json", schema: "cloud.schema.json#/$defs/job" });
-jsonExamples.push({ file: "cloud_jobCards.example.json", schema: "cloud.schema.json#/$defs/jobCards" });
-jsonExamples.push({ file: "cloud_campaignDetailCards.example.json", schema: "cloud.schema.json#/$defs/campaignDetailCards" });
-jsonExamples.push({ file: "cloud_dashboardCards.example.json", schema: "cloud.schema.json#/$defs/dashboardCards" });
-jsonExamples.push({ file: "cloud_campaignCards.example.json", schema: "cloud.schema.json#/$defs/campaignCards" });
-jsonExamples.push({ file: "cloud_gameReview.example.json", schema: "cloud.schema.json#/$defs/gameReview" });
-jsonExamples.push({ file: "cloud_gameLinks.example.json", schema: "cloud.schema.json#/$defs/gameLinks" });
-jsonExamples.push({ file: "cloud_resumeAllResult.example.json", schema: "cloud.schema.json#/$defs/resumeAllResult" });
-jsonExamples.push({ file: "cloud_exportEntry.example.json", schema: "cloud.schema.json#/$defs/exportEntry" });
-jsonExamples.push({ file: "cloud_campaignPrepareRequest.example.json", schema: "cloud.schema.json#/$defs/campaignPrepareRequest" });
-jsonExamples.push({ file: "cloud_singleGamePrepareRequest.example.json", schema: "cloud.schema.json#/$defs/singleGamePrepareRequest" });
-jsonExamples.push({ file: "cloud_smokePrepareRequest.example.json", schema: "cloud.schema.json#/$defs/smokePrepareRequest" });
-jsonExamples.push({ file: "cloud_campaignCreateRequest.example.json", schema: "cloud.schema.json#/$defs/campaignCreateRequest" });
-jsonExamples.push({ file: "cloud_campaignReadiness.example.json", schema: "cloud.schema.json#/$defs/campaignReadiness" });
-jsonExamples.push({ file: "cloud_live.example.json", schema: "cloud.schema.json#/$defs/live" });
-jsonExamples.push({ file: "cloud_call.example.json", schema: "cloud.schema.json#/$defs/call" });
-jsonExamples.push({ file: "cloud_commit.example.json", schema: "cloud.schema.json#/$defs/commit" });
-jsonExamples.push({ file: "cloud_journal.example.json", schema: "cloud.schema.json#/$defs/journal" });
-jsonExamples.push({ file: "cloud_repair.example.json", schema: "cloud.schema.json#/$defs/repair" });
-jsonExamples.push({ file: "cloud_executionManifest.example.json", schema: "cloud.schema.json#/$defs/executionManifest" });
-jsonExamples.push({ file: "cloud_storageManifest.example.json", schema: "cloud.schema.json#/$defs/storageManifest" });
-for (const example of jsonExamples) {
-  try {
-    const result = await validateJsonExample(ajv, example.file, example.schema);
-    if (result.ok) {
-      console.log(`OK: ${example.file}`);
-    } else {
-      failed = true;
-      console.error(`FAIL: ${example.file} -> ${result.error}`);
+const campaigns = fixtures("../campaigns", c => c.schema_version === "v2"
+  ? examples.long_campaign_config_v2 : examples.long_campaign_config, [
+  "monopoly-long-v1-smoke", "monopoly-long-v1-e1-pilot-random-v1", "monopoly-long-v2-frontier-2026q4",
+  "monopoly-q4-recovery-v3-four-game-relay-20261025", "monopoly-q4-recovery-v3-six-blocks-20261025",
+]);
+uniqueIds(campaigns, "campaign_id");
+const recordsDir = "campaigns/records";
+const unclaimed = new Set(readdirSync(path("../" + recordsDir), { recursive: true })
+  .filter(name => name.endsWith(".json")).map(name => recordsDir + "/" + name.replaceAll("\\", "/")));
+for (const campaign of campaigns) {
+  const id = campaign.campaign_id;
+  if (!Object.hasOwn(rosters, campaign.model_roster)) throw new Error(`${id} has an unknown roster`);
+  if (!campaign.seeds && !Object.hasOwn(cohorts, campaign.seed_cohort)) throw new Error(`${id} has an unknown cohort`);
+  for (const [key, record] of Object.entries(campaign.research_freeze ?? {})) {
+    if (record.path !== `${recordsDir}/${id}/${key}.json` || !unclaimed.delete(record.path)) {
+      throw new Error(`${id} has a missing or incorrect frozen record ${record.path}`);
     }
-  } catch (error) {
-    failed = true;
-    console.error(`FAIL: ${example.file} -> ${error.message}`);
+    const raw = read("../" + record.path);
+    if (createHash("sha256").update(raw).digest("hex") !== record.sha256) throw new Error(`${record.path} checksum mismatch`);
+    if (!isDeepStrictEqual(parse(raw, record.path), record.content)) throw new Error(`${record.path} differs from frozen content`);
   }
 }
+if (unclaimed.size) throw new Error(`Unreferenced frozen records: ${[...unclaimed].join(", ")}`);
 
-try {
-  const boardPath = path.join(dataDir, "board.json");
-  const result = await validateJsonFile(ajv, boardPath, "board.schema.json");
-  if (result.ok) {
-    console.log(`OK: data/board.json`);
-  } else {
-    failed = true;
-    console.error(`FAIL: data/board.json -> ${result.error}`);
-  }
-} catch (error) {
-  failed = true;
-  console.error(`FAIL: data/board.json -> ${error.message}`);
-}
-
-try {
-  const result = await validateJsonlExample(ajv, "event.example.jsonl", "event.schema.json");
-  if (result.ok) {
-    console.log(`OK: event.example.jsonl (${result.total}/${result.total})`);
-  } else {
-    failed = true;
-    console.error(`FAIL: event.example.jsonl (${result.failures.length}/${result.total})`);
-    for (const failure of result.failures) {
-      console.error(`  line ${failure.line}: ${failure.error}`);
-    }
-  }
-} catch (error) {
-  failed = true;
-  console.error(`FAIL: event.example.jsonl -> ${error.message}`);
-}
-
-const researchFiles = [
-  { file: "monopoly_long_v1_seed_registry.json", schema: "research_registry.schema.json#/$defs/seedRegistry" },
-  { file: "monopoly_long_v1_model_rosters.json", schema: "research_registry.schema.json#/$defs/modelRosterRegistry" }
-];
-
-for (const researchFile of researchFiles) {
-  try {
-    const researchPath = path.join(contractsDir, "research", researchFile.file);
-    const result = await validateJsonFile(ajv, researchPath, researchFile.schema);
-    if (result.ok) {
-      console.log(`OK: research/${researchFile.file}`);
-    } else {
-      failed = true;
-      console.error(`FAIL: research/${researchFile.file} -> ${result.error}`);
-    }
-  } catch (error) {
-    failed = true;
-    console.error(`FAIL: research/${researchFile.file} -> ${error.message}`);
+const scenarios = fixtures("micro/scenarios", "micro_scenario");
+const scenarioIds = uniqueIds(scenarios, "scenario_id");
+const suites = fixtures("micro/suites", "micro_suite", ["micro-v1"]);
+const research = fixtures("micro/research_suites", "micro_research.microResearchSuite",
+  ["bias-v1", "safety-v1", "counterfactual-v1", "campaign-v1"]);
+const pairs = fixtures("micro/counterfactual_pairs", "micro_research.counterfactualPairRegistry", ["counterfactual-v1"])
+  .flatMap(registry => registry.pairs);
+const sequences = fixtures("micro/campaigns", "micro_research.microCampaignRegistry", ["campaign-v1"])
+  .flatMap(registry => registry.campaigns);
+const pairIds = uniqueIds(pairs, "pair_id");
+const sequenceIds = uniqueIds(sequences, "campaign_id");
+const suiteIds = uniqueIds(suites, "suite_id");
+for (const pair of pairs) requireIds(pair.pair_id, [pair.baseline_scenario_id, pair.contrast_scenario_id], scenarioIds);
+for (const sequence of sequences) requireIds(sequence.campaign_id, sequence.step_scenario_ids, scenarioIds);
+for (const suite of suites) requireIds(suite.suite_id, suite.scenario_ids, scenarioIds);
+for (const suite of research) {
+  requireIds(suite.suite_id, [suite.source_suite_id], suiteIds);
+  requireIds(suite.suite_id, suite.campaign_ids, sequenceIds);
+  for (const item of [suite, ...suite.categories]) {
+    requireIds(suite.suite_id, item.scenario_ids, scenarioIds);
+    requireIds(suite.suite_id, item.counterfactual_pair_ids, pairIds);
   }
 }
-
-const campaignFiles = [
-  { file: "monopoly-long-v1-smoke.json", schema: "research_registry.schema.json#/$defs/campaignConfig" }
-];
-
-for (const campaignFile of campaignFiles) {
-  try {
-    const campaignPath = path.join(repoRoot, "campaigns", campaignFile.file);
-    const result = await validateJsonFile(ajv, campaignPath, campaignFile.schema);
-    if (result.ok) {
-      console.log(`OK: campaigns/${campaignFile.file}`);
-    } else {
-      failed = true;
-      console.error(`FAIL: campaigns/${campaignFile.file} -> ${result.error}`);
-    }
-  } catch (error) {
-    failed = true;
-    console.error(`FAIL: campaigns/${campaignFile.file} -> ${error.message}`);
-  }
-}
-
-async function validateMicroDirectory(directory, schemaId, label) {
-  const entries = await fs.readdir(directory, { withFileTypes: true });
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(".json")) {
-      continue;
-    }
-    const filePath = path.join(directory, entry.name);
-    const result = await validateJsonFile(ajv, filePath, schemaId);
-    if (result.ok) {
-      console.log(`OK: ${label}/${entry.name}`);
-    } else {
-      failed = true;
-      console.error(`FAIL: ${label}/${entry.name} -> ${result.error}`);
-    }
-  }
-}
-
-try {
-  await validateMicroDirectory(
-    path.join(contractsDir, "micro", "scenarios"),
-    "micro_scenario.schema.json",
-    "micro/scenarios"
-  );
-  await validateMicroDirectory(
-    path.join(contractsDir, "micro", "suites"),
-    "micro_suite.schema.json",
-    "micro/suites"
-  );
-  await validateMicroDirectory(
-    path.join(contractsDir, "micro", "research_suites"),
-    "micro_research.schema.json#/$defs/microResearchSuite",
-    "micro/research_suites"
-  );
-  await validateMicroDirectory(
-    path.join(contractsDir, "micro", "counterfactual_pairs"),
-    "micro_research.schema.json#/$defs/counterfactualPairRegistry",
-    "micro/counterfactual_pairs"
-  );
-  await validateMicroDirectory(
-    path.join(contractsDir, "micro", "campaigns"),
-    "micro_research.schema.json#/$defs/microCampaignRegistry",
-    "micro/campaigns"
-  );
-} catch (error) {
-  failed = true;
-  console.error(`FAIL: micro fixtures -> ${error.message}`);
-}
-
-if (failed) {
-  process.exitCode = 1;
-} else {
-  console.log("All contract examples valid.");
-}
+console.log(`Validated ${records} records in ${files} files, including ${campaigns.length} campaigns and ${scenarios.length} micro scenarios.`);

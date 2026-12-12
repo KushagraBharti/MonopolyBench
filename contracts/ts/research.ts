@@ -96,9 +96,9 @@ export type LongHorizonCampaignConfigV2 = {
   repetitions_per_seed: 1
   seat_permutation: 'cyclic_4'
   max_turns: null
-  max_trade_exchanges: 20
-  max_auction_actions: 200
-  concurrency: number
+  max_trade_exchanges?: 20
+  max_auction_actions?: 200
+  concurrency?: number
   execution_order_seed: number
   execution_policy_version: 'execution_policy_v1' | 'execution_policy_v2' | 'execution_policy_v3'
   rerun_policy: { max_reruns_per_cell: 1; same_seed_and_seats: true }
@@ -110,6 +110,7 @@ export type LongHorizonCampaignConfigV2 = {
   study_label?: string
   research_freeze?: Record<string, CampaignFreezeRecord>
   budget_policy?: string
+  /** Shared campaign spend limit in USD, across all games and reruns. */
   cost_budget?: number
   minimum_available_credits?: number
   execution_preflight_path?: string
