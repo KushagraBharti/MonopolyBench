@@ -1,8 +1,8 @@
 # MonopolyBench
 
-A deterministic multi-agent LLM research benchmark testing long-horizon planning, negotiation, deception, memory, and economic decision-making across multiple complete Monopoly games.
+MonopolyBench records how language-model agents buy, finance and trade properties in full games of Monopoly.
 
-Instead of asking models isolated questions, MonopolyBench places tool-calling agents inside a persistent economic system where every decision affects later liquidity, bargaining power, rent exposure, property control, and survival. Every action is constrained by the rules engine, validated against legal moves, and preserved in a replayable research artifact.
+The rules engine supplies legal actions and controls each transition. Saved actions and events support deterministic replay. Prompts, responses, retries and account records help explain how each action was chosen. Model choices can vary between calls.
 
 The current executable treatment is `audit_corrected_v2`. See the
 [audit fixes and evaluation limits](docs/benchmark_audit_fixes.md) for rule variants,
@@ -15,7 +15,9 @@ Historical runs used earlier treatments and remain exploratory evidence.
 
 ## Research paper
 
-**December 2026 research update.** [Four mortgages, one deed left out](paper/financing.pdf) tests what a successful financing sequence can tell us about planning. Two simple policies paid the same 131 historical bills, yet preserved buildings in 30 versus one of 30 eligible cases. A rule that checks at most two deeds to take or leave out solved 1,024 of 1,024 small portfolios and 263 of 1,024 larger ones. These are offline rule evaluations. The [interactive figure](paper/financing.html) and [review guide](docs/review/README.md) include the counterexample, exact controls and reproduction commands.
+**Does paying the bill demonstrate planning?** [Four mortgages, one deed left out](paper/financing.pdf) shows why counting successful moves can be misleading. Two simple rules paid the same 131 historical bills. With buildings at stake and enough immediate collateral, one kept every building in 30 of 30 cases and the other in one.
+
+In a separate offline comparison, checking up to two deeds to take or omit solved 1,024 of 1,024 smaller portfolios and 263 of 1,024 larger ones. The [interactive figure](paper/financing.html) explains the arithmetic. The [review guide](docs/review/README.md) separates these deterministic results from the [earlier model receipts](docs/review/receipt_totals.md) and a [proposed instruction-following study](analysis/financing/trial/protocol.md). No new model study has run.
 
 ### Historical preprint
 
@@ -55,11 +57,11 @@ MonopolyBench is simultaneously:
 
 - A live arena where four LLM agents play complete Monopoly games.
 - A reproducible benchmark for comparing long-horizon agent behavior.
-- A research platform for studying planning, negotiation, deception, memory, cooperation, collusion, bias, and economic decision-making.
+- A research platform for studying financing, bargaining, communication and the limits of behavioral measurements.
 - A deterministic simulation where models cannot fabricate actions or bypass the game rules.
-- A replayable evaluation system that preserves every decision, prompt, response, action, event, state transition, and cost record.
+- A replay and review system for inspecting game records, model failures and gaps in provider accounting.
 
-The benchmark implements a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidity management, liquidation, and bankruptcy. Public messages expose negotiation and table talk. Private generated analysis is an observable output, not proof of hidden intent.
+The benchmark implements a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidity management, liquidation, and bankruptcy. Public messages expose negotiation and table talk. Private generated analysis records what the model said. Any claim about intent requires independent evidence.
 
 Full games provide trajectories for studying strategy across dependent decisions. Frozen micro-scenarios probe individual decisions; their scores and related-fixture comparisons are not validated measures of full-game competence or causal behavioral effects. Fixtures with illegal reference actions are quarantined before paid execution.
 

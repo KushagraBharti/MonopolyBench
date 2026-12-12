@@ -2,18 +2,23 @@
 
 **No.** A borrower needing four of five deeds can select just one to leave out. Counting moves cannot distinguish that calculation from a longer plan. The [paper addendum](../../paper/financing.pdf) gives the proof and the [interactive figure](../../paper/financing.html) compares eight policies. Download and open the HTML locally.
 
+**Review without running the study.** The [source census](original_records.md) follows a bill from the actual menu to the published denominator. The [receipt audit](receipt_totals.md) explains how the same responses gave 193 or 249 passes under two billing rules. The [paper index](../../paper/README.md) includes build and verification instructions.
+
 ## Prospective test of changing only the protected deed
 
 The [new protocol](../../analysis/financing/trial/protocol.md) holds opening finances and the legal menu fixed. Only the deed to keep changes within a display. One instruction requires four mortgages. The alternative requires three or five. Two controls allow either solution or neither. **No new cases have been drawn.** The portfolios below are development evidence.
 
 Always choosing the odd-sized bundle yields the maximum alternative advantage while ignoring the instruction. Before any draw we changed the primary measure to the difference between payments satisfying the assigned instruction and payments satisfying its sibling, grading the **same** actions both ways. The blind rule scores zero. The [structural predictions](../../analysis/financing/trial/support.md#what-simple-rules-can-do) show why even perfect performance would not establish planning depth. The [operator guide](../../analysis/financing/trial/README.md) covers authorizations, exact commands, accounting, replay and independent review.
 
-For an offline software check from the repository root, use the locked Python workspace. These commands create no study cases and contact no models.
+For an offline software check from the repository root, use the locked Python workspace. After dependency installation, the commands work offline. They draw no study cases and contact no models. The census needs the full saved-game tree. The receipt command checks only the public arithmetic.
 
 ```sh
-(cd python && uv sync --frozen --all-packages)
-python/.venv/bin/python -B -m analysis.financing.trial.prepare plan
-MB_TEST_MODE=1 python/.venv/bin/python -B -m unittest discover -s analysis/financing -v
+(cd python && uv sync --frozen --all-packages --python 3.14.7)
+P=python/.venv/bin/python
+"$P" -B -m analysis.financing.evidence
+MB_TEST_MODE=1 "$P" -B -m analysis.financing.receipts
+"$P" -B -m analysis.financing.trial.prepare plan
+MB_TEST_MODE=1 "$P" -B -m unittest discover -s analysis/financing -v
 ```
 
 For a future closed collection, [verify and export the review queue once](trace_profile.md). The software fixture compares every expanded file before and after compression. The [request accounting profile](usage_profile.md) separately measures time and peak memory for the largest planned metadata stream.
@@ -34,7 +39,18 @@ We tested the measurement itself. A protected-deed task asks for payment, keepin
 | Try up to three, then greedy | 1,000 | 935 |
 | Exact enumeration | 1,024 | 1,024 |
 
-The primary contrast is 74.3 percentage points [71.8, 76.9], a 95% percentile range from 10,000 whole-batch resamples. On the 1,024 expanded portfolios, 761 had at least one uncovered target and 301 had two. Scoring targets separately gives 986/2,048. Reversing the display changed no take-or-omit grade. Only the first-action policy flipped any target grades, 703 in the small arm and 327 in the expanded arm. Post hoc, dropping unaffordable deeds and then taking obviously forced ones raises coverage first to 271 and then 275. Counting each ownership set once leaves 1,019/1,019 and 263/1,024. No trajectories were discarded or retried. The 16 pilot portfolios scored 8/8 and 2/8 and are excluded.
+The primary contrast is 74.3 percentage points [71.8, 76.9], a 95% percentile range from 10,000 whole-batch resamples. On the larger portfolios, the take-or-omit rule passed both targets 263 times, one target 460 times and neither 301 times. Scoring targets separately gives (2 × 263 + 460) / 2,048 = 986 / 2,048. Reversing the display changed no take-or-omit grade. Only the first-action policy flipped any target grades, 703 in the small arm and 327 in the expanded arm. Post hoc, dropping unaffordable deeds and then taking obviously forced ones raises coverage first to 271 and then 275. Counting each ownership set once leaves 1,019/1,019 and 263/1,024. No trajectories were discarded or retried. The 16 pilot portfolios scored 8/8 and 2/8 and are excluded.
+
+The [counts by size](summary.json) give a second check on what changed. Comparing the two-deed rule with and without omissions gives the following paired gains. Each row has 512 portfolios. Subtract two from total holdings for the number of candidates after removing the prior pledge and the deed to protect.
+
+| Total deeds | Take only | Take or omit | Additional passes |
+|---|---:|---:|---:|
+| 6 | 103 | 512 | 409 |
+| 7 | 99 | 512 | 413 |
+| 8 | 93 | 143 | 50 |
+| 9 | 113 | 120 | 7 |
+
+The gains sum to 822 [795, 848] on smaller cases and 57 [43, 71] on larger ones using paired batch resamples. Within each size, accepting an omission certificate adds routes while leaving the same direct search intact. Across sizes, eligibility also changes. These numbers cannot isolate a causal size effect.
 
 ### Strongest objections
 
@@ -42,25 +58,29 @@ The primary contrast is 74.3 percentage points [71.8, 76.9], a 95% percentile ra
 2. **Conditional sampling.** We constructed narrow, feasible bands near sums of two or three principals. The generator rejects easy substitutions. It changes which holdings qualify as size increases. The effect compares two distributions, with no claim about a causal size penalty or typical gameplay. The two display orders change both holdings and menu and do not span all permutations.
 3. **Prior exposure.** Development used earlier printed and unprinted cases. A list of exclusion hashes prevents reusing the same deed sets, irrespective of order or mortgages. The origin of the unpublished subset requires the authors' archive to audit. All new draws and grades can be regenerated from the public checkout. The local protocol commit has no independent timestamp.
 
-## Reproduce from the repository root
+## Reproduce the completed deterministic comparison
 
-Use CPython 3.14.7 for the recorded hashes. The simulation uses only the standard library. The engine comparison needs the project's Python dependencies. Use a fresh output directory per command sequence.
+These optional commands **run the offline comparison again**. They are separate from the read-only checks above and from the new model study. Use CPython 3.14.7, a checkout with history and the workspace environment above. Extract only the recorded comparison code, inputs and engine into a fresh directory so a newer engine cannot silently change the verification target.
 
 ```sh
-D=$(mktemp -d)
-F=analysis/financing
-python3 -B "$F/run.py" --pilot "$D/pilot"
-python3 -B "$F/run.py" "$D/full"
+set -e
+mkdir -p output
+D=$(mktemp -d "$PWD/output/financing-reproduction.XXXXXX")
+rev=a4c76b8768070c71eb997794d92de1858c18a7a3
+git archive "$rev" analysis/financing contracts/data/board.json python/packages/engine/src | tar -x -C "$D"
+P="$PWD/python/.venv/bin/python"
+F="$D/analysis/financing"
+"$P" -B "$F/run.py" --pilot "$D/pilot"
+"$P" -B "$F/run.py" "$D/full"
 cmp "$D/full/summary.json" docs/review/summary.json
-python3 -B "$F/sensitivity.py" "$D/full/rows.jsonl"
-python3 -B "$F/benchmark.py" "$D/full/rows.jsonl" "$D/timing" > "$D/timings.jsonl"
-(cd python && uv sync --frozen --all-packages)
-python/.venv/bin/python -B "$F/check_engine.py" --cases "$D/full/rows.jsonl"
+"$P" -B "$F/sensitivity.py" "$D/full/rows.jsonl"
+"$P" -B "$F/benchmark.py" "$D/full/rows.jsonl" "$D/timing" > "$D/timings.jsonl"
+"$P" -B "$F/check_engine.py" --cases "$D/full/rows.jsonl"
 ```
 
 The final command takes several minutes. The comparison replays all reachable local moves for each portfolio, merging identical pledged sets and sale status. We checked 85,251 nonterminal states and 477,612 outgoing transitions against engine SHA-256 `122edf5f16db0c4b8e0bd475ded73bf70a2b08065304d0517b8f8e2c98d63e0d`. Legal action sets, debt debits, cash, houses, bankruptcy and mortgages are checked. Display order and the two instructions belong to the diagnostic. The simulator is a downstream evaluator and never drives a live game.
 
-One row in `rows.jsonl` contains the case, both targets, every feasible subset size with multiplicity, both displays, all policy action sequences and capped and uncapped grades. Within a display, tie-breaking for forward search is fewest mortgages, lowest total and then first in display order. The two-pointer scan breaks equal amounts by deed identifier. A policy sees only the current prompt. The sibling target is excluded because construction guarantees that it must be pledged. The visible list still contains that deed by name. Never give the result rows to a respondent.
+One row in `rows.jsonl` contains the case, both targets, every feasible subset size with multiplicity, both displays, all policy action sequences and capped and uncapped grades. Greedy and the depth-limited searches with greedy fallback try fewer mortgages first, then lower totals and display order. Exact search uses the same tie rule. The take-only and take-or-omit checks use a sorted two-pointer scan with deed identifiers breaking price ties. A policy sees only the current prompt. The sibling target is excluded because construction guarantees that it must be pledged. The visible list still contains that deed by name. Never give the result rows to a respondent.
 
 `portfolios.py`, `study.py` and `check_engine.py` adapt the project's earlier offline financing design. Prices come from [the board](../../contracts/data/board.json). Bills are the distinct debts from $200 to $1,000 inclusive in the [historical census](../research_raw/paper_finalization_2026-11-14/integrated/data/episodes_188.json). The draw rejects 237 prior ownership sets of relevant sizes out of 313 total. To verify these from the original trusted author archive (ZIP SHA-256 `5b7f93f81d204ab828a9d1e4686b2293740a950acf8c85ec24bbc6c9a7db8164`), run `python3 -B analysis/financing/exclusions.py /path/to/extracted/archive | cmp - analysis/financing/excluded.sha256`. The archive contains model records and is excluded from this PR.
 
@@ -70,11 +90,12 @@ Use `python3 -B -m analysis.financing.evidence` for a read-only source check. Th
 
 The original paper's [six checks](../research_raw/paper_finalization_2026-11-14/integrated/README.md) left all 79 data and section hashes unchanged at `8591a7eb7`. The commands write 34 of those paths, including inherited files. The other 45 remain in place. The release ZIP SHA-256 is `0ac5a332817bc5f9350282277c3c441571d8af3bed0c38a84831baec5ec77c37`. Independent joins from saved actions, decisions and events reproduced 188 debt episodes, 128 payments and 920 offers, 918 with acceptance legal. There were 101 retries among 338 liquidation decisions and zero liquidation fallbacks. These observations share twenty games across five seed blocks. We treat them as a census. The previously reported bargaining contrast was composition-sensitive. Its 30.5-point estimate fell to 16.7 [−3.8, 31.9] after excluding offers authored by Grok. The brackets give the central 95% range over all 3,125 ordered draws of the five intact seed blocks. The contrast is the rejection rate on opening swaps completing only the proposer’s color group minus the rate on swaps completing neither side.
 
-Recheck all 50,918 historical events, the 60 elimination certificates and the additional Game 7 opening search using the pinned historical engine. The original certificate starts one decision later. Of the 60 eliminations, 56 ended with an explicit declaration and four followed a final mortgage (G7 d338, G9 d194, G18 d344 and G19 d224 identify the episode starts). This split differs from the 56 upper-bound impossibilities, three positive witnesses and one hotel lock.
+The next block reruns historical replay and branching. Recheck all 50,918 historical events, the 60 elimination certificates and the additional Game 7 opening search using the pinned historical engine. The original certificate starts one decision later. Of the 60 eliminations, 56 ended with an explicit declaration and four followed a final mortgage (G7 d338, G9 d194, G18 d344 and G19 d224 identify the episode starts). This split differs from the 56 upper-bound impossibilities, three positive witnesses and one hotel lock.
 
 ```sh
 A=docs/research_raw/paper_adversarial_2026-10-29/executable_audit
-D=$(mktemp -d)
+mkdir -p output
+D=$(mktemp -d "$PWD/output/financing-history.XXXXXX")
 python/.venv/bin/python -B "$A/run_audit.py" --output "$D/reproduced.json"
 cmp "$A/results.json" "$D/reproduced.json"
 python/.venv/bin/python -B "$A/test_certificates.py"

@@ -4,7 +4,19 @@
 
 [Four mortgages, one deed left out](financing.pdf) · [LaTeX](financing.tex) · [Interactive figure](financing.html) · [Protocol and replication](../docs/review/README.md)
 
-The addendum separates the historical payment result from a new controlled test of simple arithmetic policies. Download the HTML file and open it locally to compare rules and inspect a failed portfolio. Rebuild the PDF in this directory with `latexmk -lualatex financing.tex`. This working draft preserves the November release unchanged.
+The three-page addendum covers the historical payment census, a completed comparison of deterministic rules and the limits of the [proposed study](../analysis/financing/trial/protocol.md). No model has been tested on the new design. The [receipt reconciliation](../docs/review/receipt_totals.md) explains the different counts on the earlier model panel. Download the HTML and open it locally to compare all eight rules and inspect both instructions in a pilot case.
+
+From the repository root, rebuild into a new directory. The timestamp is fixed to 12 December 2026 UTC. LuaTeX 1.24.0 with TeX Gyre Pagella and Heros produced the deposited PDF. Font and package versions can change the bytes.
+
+```sh
+mkdir -p output
+build=$(mktemp -d "$PWD/output/financing-paper.XXXXXX")
+(cd paper && SOURCE_DATE_EPOCH=1797033600 FORCE_SOURCE_DATE=1 TZ=UTC \
+  latexmk -lualatex -halt-on-error -outdir="$build" financing.tex)
+cmp "$build/financing.pdf" paper/financing.pdf
+```
+
+The [offline publication check](../analysis/financing/test_financing.py) reconciles the table and chart with the [saved numbers](../docs/review/summary.json). It requires no study run.
 
 ## November preprint
 
@@ -22,4 +34,4 @@ The release is preserved at tag [`paper-2026-11-15`](https://github.com/Kushagra
 
 The final manuscript, derived evidence and release archive remain together in `docs/research_raw/paper_finalization_2026-11-14/integrated/`. The surrounding finalization directory preserves all four complete drafts, reviews and integration decisions. Earlier revisions remain in their dated directories under `docs/research_raw/`; original gameplay artifacts remain under `saved_games/`.
 
-The existing `paper/figures/`, `paper/scripts/`, `paper/supplement/`, `claim_source_audit.md` and `final_build_manifest.json` are legacy materials from an earlier eight-game paper. They are retained for provenance. Use the links above for the current twenty-game paper.
+The existing `paper/figures/`, `paper/scripts/`, `paper/supplement/`, `claim_source_audit.md` and [build manifest](final_build_manifest.json) belong to an earlier eight-game paper. Use an isolated copy at [the historical revision](https://github.com/KushagraBharti/MonopolyBench/tree/8591a7eb77e47159ffc6ef1c3c0fc3ad478d5e23/paper) to reconstruct those materials. The figure generator writes to the figure directory. The packaging script reuses a staging folder and replaces its ZIP. Neither script builds the twenty-game paper or this addendum.
