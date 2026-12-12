@@ -27,6 +27,25 @@ For Opus, 29 of 216 replication receipts used BYOK and 187 used credits. The ame
 
 The two totals are 193 and 249 of the same 256 slots. The difference concerns eligibility. It supplies no evidence of a change in reasoning. Only eight portfolios per route support these counts, each observed under two instructions, two orders and two repetitions. The earlier sequential collection used eight different portfolios and one display per target. Both panels are exposed development evidence. The new protocol fixes the payer before collection, keeps a mismatch as missing and stops the entire phase.
 
+## How sensitive were the recorded outcomes?
+
+We joined the published eligibility and outcome labels to the scheduled positions and saved action strings. All 320 opening views agree within their own study and portfolio after removing the protected name and undoing the specified reversal of holdings and menu. The archived bodies preserve every other field. Every later request carries its own recorded action prefix. These checks reconcile the saved records. They do not rerun a borrower or determine whether a different payment was possible.
+
+A pair requires both protections in one display and repetition. A portfolio requires all four such pairs. The replication below uses the amended eligibility rule. Each of the last two columns counts 32 paired comparisons in **sequence / action multiset / grade** order.
+
+| Route | Passing pairs / 32 | Passing portfolios / 8 | Differences on repeat | Differences on reversal |
+|---|---:|---:|---:|---:|
+| Sol | 32 | 8 | 2 / 0 / 0 | 17 / 4 / 0 |
+| Opus | 32 | 8 | 5 / 1 / 0 | 16 / 5 / 0 |
+| Gemini | 26 | 6 | 4 / 1 / 0 | 17 / 10 / 2 |
+| Grok | 31 | 7 | 9 / 1 / 1 | 19 / 7 / 1 |
+
+Across the four routes, 69/128 sequences differed across displays. Of those, 43 used the same moves in a different order. The remaining 26 differed even after sorting the actions by ID. Comparing repeats within a display gives 20/128 differences, 17 from reordering alone. Just three grades changed across displays and one across repeats. The two comparisons reuse the same traces and the four routes share eight portfolios. These are descriptive counts. Neither the 128 comparisons nor the 256 episodes are independent draws.
+
+Under strict eligibility, 55 Opus stops preceded the first accepted action and one followed three actions. No Opus pair passed, no repeat comparison was fully observed, and only one reversal comparison was observed. Reporting zero observed grade changes for those repeats would hide the missing denominator.
+
+The archived first-loss annotations attribute the six Gemini failures to mortgages at step two (two episodes) or three (four). At that step neither the protected name nor the ceiling had been violated. All six later ended with declarations. Grok declared immediately once. In the earlier 64-episode study, the four losses were all Gemini mortgages at steps one or two, with 5/8 passing portfolios there. Each annotated step points to the action in the saved history. Those labels motivate checking when a compliant continuation disappears even while the action is legal.
+
 ## Body bytes and tokens
 
 | Stage | Sent bytes | Returned bytes | Prompt tokens | Completion tokens | Summed response seconds |
@@ -35,6 +54,15 @@ The two totals are 193 and 249 of the same 256 slots. The difference concerns el
 | Replication | 2,073,497 | 5,584,640 | 817,184 | 801,411 | 14,849.919 |
 
 The byte counts are lengths of the saved UTF-8 request and response bodies for those two stages. They exclude headers, TLS, price checks, the earlier 65 generations and storage copies. Summed durations can exceed wall time under concurrency. The original 187 requests are all distinct. The replication's 865 calls use 464 distinct bodies occupying 1,113,525 bytes. Storing each once saves 959,972 uncompressed payload bytes (46.3%). Every scheduled repetition still needs a separate call. No network or token reduction is implied.
+
+| Replication route | Median seconds | 95th percentile | Maximum | Completion tokens |
+|---|---:|---:|---:|---:|
+| Sol | 3.518 | 5.132 | 6.158 | 10,393 |
+| Opus | 3.542 | 4.959 | 6.580 | 41,843 |
+| Gemini | 4.838 | 8.133 | 53.762 | 5,217 |
+| Grok | 24.739 | 272.700 | 706.787 | 743,958 |
+
+The tail is the observation at rank ⌈0.95 × calls⌉, sorted shortest first. Elapsed time is per saved call. Differences include the model, provider, task mix and time spent waiting.
 
 The request limit was 2,048 output tokens. Grok reported more than this on 17 of 47 earlier and 96 of 214 replication calls, with a replication maximum of 35,611. Nineteen replication calls exceeded 180 seconds. We report the provider's [usage categories](https://openrouter.ai/docs/cookbook/administration/usage-accounting) separately. Reasoning and cache counts can overlap other fields. The historical data cannot establish equal compute.
 

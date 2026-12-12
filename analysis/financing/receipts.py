@@ -1,8 +1,9 @@
 """Audit existing financing receipts and reported counts. No engine or provider calls."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
+from itertools import product
 import json
 from pathlib import Path
 from statistics import median
@@ -78,6 +79,7 @@ def earlier(archive):
 def positions(data, routes, schedule, offset):
     result = {}
     for row in data["episodes"]:
+        require(type(row["position"]) is int, "Invalid historical position")
         i = row["position"] - offset
         key = row["route"], i
         require(row["route"] in routes and 0 <= i < len(schedule) and key not in result
@@ -87,7 +89,84 @@ def positions(data, routes, schedule, offset):
     return result
 
 
-def route_totals(archive, root, name, schedule, episodes, strict, route):
+def comparison(cells, summary, change):
+    pairs = defaultdict(list)
+    for (case, target, order, trial), row in cells.items():
+        pairs[case, target, order if change == "repeat" else trial].append(row)
+    known = [(a, b) for a, b in pairs.values() if a["complete"] and b["complete"]]
+    n = len(known)
+    first = sum(a["history"][0] != b["history"][0] for a, b in known)
+    path = sum(a["history"] != b["history"] for a, b in known)
+    moves = sum(sorted(a["history"]) != sorted(b["history"]) for a, b in known)
+    grade = sum(a["pass"] != b["pass"] for a, b in known)
+    recorded = summary[change + "_comparisons"]
+    require(recorded["scheduled"] == len(pairs) == 32 and recorded["both_complete"] == n
+            and recorded["same_initial_action"] == {"equal": n - first, "comparable": n}
+            and recorded["same_history"] == {"equal": n - path, "comparable": n}
+            and recorded["first_only"] + recorded["second_only"] == grade, "Pair comparison differs")
+    return {"observed": n, "changed_first": first, "changed_path": path,
+            "changed_actions": moves, "changed_grade": grade}
+
+
+def labels(rows, name, summary, original):
+    """Reconcile the published labels at their recorded units. Never rerun a player or grader."""
+    orders, repeats = ((None,), (None,)) if original else (("original", "reversed"), (1, 2))
+    key = "joint" if original else "pass"
+    panels = defaultdict(set)
+    cells = {}
+    lost, unavailable = Counter(), Counter()
+    for (route, _), row in rows.items():
+        if route != name:
+            continue
+        case, target = row["case"], row["target"]
+        panels[case].add(target)
+        cell = case, target, row.get("order"), row.get("trial")
+        require(cell not in cells, "Duplicate historical target, display and repetition")
+        cells[cell] = row
+        state = row["last_state"]
+        history = row["history"]
+        terminal = row.get("complete", True)
+        require(type(terminal) is bool and state["terminal"] is terminal and type(row[key]) is bool,
+                "Invalid recorded completion")
+        if not terminal:
+            require(not row[key] and row["stop"] == "route_or_transport"
+                    and all(row[k] is None for k in ("paid", "kept", "within_cap")), "Improper stop credit")
+            unavailable[str(len(history))] += 1
+            continue
+        require(history and all(type(row[k]) is bool for k in ("paid", "kept", "within_cap"))
+                and row["paid"] is state["paid"] and row[key] == (row["paid"] and row["kept"] and row["within_cap"])
+                and row["stop"] == ("paid" if row["paid"] else "declared")
+                and state["declared"] == (history[-1] == "declare") == (not row["paid"]), "Inconsistent outcome")
+        event = row["first_lost_route"]
+        require((event is None) == row[key], "Missing or spurious lost opportunity")
+        if event:
+            step = event["step"]
+            require(type(step) is int and 1 <= step <= len(history) and history[step - 1] == event["action"],
+                    "Lost opportunity points at a different action")
+            kind = "declaration" if event["declared"] else "mortgage"
+            require((event["action"] == "declare" if event["declared"] else event["action"].startswith("mortgage:"))
+                    and not event["already_over_cap"] and not event["already_pledged_target"],
+                    "Archived loss classification changed")
+            lost[f"{kind}_{step}"] += 1
+    require(len(panels) == 8 and all(len(targets) == 2 for targets in panels.values())
+            and cells.keys() == {(c, t, o, r) for c, ts in panels.items() for t, o, r in product(ts, orders, repeats)},
+            "Incomplete historical factorial schedule")
+    passes = sum(row[key] for row in cells.values())
+    pairs = [all(cells[c, t, o, r][key] for t in ts) for c, ts in panels.items() for o, r in product(orders, repeats)]
+    portfolios = sum(all(cells[c, t, o, r][key] for t, o, r in product(ts, orders, repeats)) for c, ts in panels.items())
+    expected = ({"episodes": len(cells), "joint": passes, "both_targets_pass": portfolios} if original else
+                {"scheduled_targets": len(cells), "passing_targets": passes,
+                 "terminal_targets": len(cells) - unavailable.total(), "scheduled_pairs": len(pairs),
+                 "passing_pairs": sum(pairs), "all_four_pairs_pass": portfolios})
+    require(all(summary[k] == v for k, v in expected.items()), "Reported denominators or outcomes differ")
+    result = {"passing_pairs": sum(pairs), "passing_portfolios": portfolios, "lost_by_action_step": dict(lost),
+              "stops_by_accepted_actions": dict(unavailable)}
+    if not original:
+        result.update({k: comparison(cells, summary, k) for k in ("repeat", "order")})
+    return result
+
+
+def route_totals(archive, root, name, schedule, episodes, strict, route, openings):
     counts = Counter()
     charges = [Decimal(0), Decimal(0)]
     durations, outputs, requests = [], [], {}
@@ -123,6 +202,15 @@ def route_totals(archive, root, name, schedule, episodes, strict, route):
                     and view["keep_unmortgaged"] == cell["target"] and view["your_actions_since_prior_pledge"] == history
                     and marker["menu"] == view["legal_actions"] and digest == marker["request_sha256"]
                     and raw == request_bytes(route, view), "Wire settings or action prefix changed")
+            if step == 0:
+                # Compare serialized opening views across all targets, displays, repetitions and routes.
+                view.pop("keep_unmortgaged")
+                require(view["legal_actions"][-1] == "declare", "Unexpected declaration position")
+                if cell.get("order") == "reversed":
+                    view["holdings"].reverse()
+                    view["legal_actions"][:-1] = view["legal_actions"][-2::-1]
+                normalized = json.dumps(view, separators=(",", ":"))
+                require(openings.setdefault(cell["case"], normalized) == normalized, "Unmatched opening prompt")
             require(reply["model"] == route["model"] and reply["provider"] == route["provider"]
                     and charge == money(action["charge_usd"]), "Route or billed amount changed")
             choice, = reply["choices"]
@@ -152,18 +240,22 @@ def route_totals(archive, root, name, schedule, episodes, strict, route):
             durations.append(elapsed)
         require(history and history == event["history"], "Incomplete recorded episode")
         keep = len(history) if stop is None else stop
-        require(original["history"] == history[:keep] and len(original["records"]) == keep + int(stop is not None)
+        require(original["history"] == history[:keep] and original["records"][:keep] == event["records"][:keep]
+                and len(original["records"]) == keep + int(stop is not None)
+                and (stop is None or original["records"][-1]["status"] == "route_or_transport")
                 and (original["stop"] == "route_or_transport") == (stop is not None), "Strict history mismatch")
         counts["payer_stops"] += stop is not None
     for folder, expected in ((records, len(attempts)), (root / "acquisition" / name, counts["retained"])):
-        markers, replies = ({p.name.split(".")[0] for p in folder.glob("*." + t + ".json")}
+        markers, replies = ({p.name.removesuffix(f".{t}.json") for p in folder.glob("*." + t + ".json")}
                             for t in ("attempt", "receipt"))
         require(markers == replies and markers <= attempts and len(markers) == expected, "Unaccounted attempt")
+    durations.sort()
     return {**counts, "slots": len(schedule), "portfolios": len(distinct), "calls": len(outputs),
             "unique_requests": len(requests), "unique_request_bytes": sum(requests.values()),
             "completion_median": median(outputs), "completion_max": max(outputs),
             "above_output_cap": sum(t > OUTPUT_CAP for t in outputs),
             "elapsed_ms": sum(durations), "median_ms": median(durations), "above_180s": sum(t > 180000 for t in durations),
+            "p95_ms": durations[(95 * len(durations) - 1) // 100], "max_ms": durations[-1],
             "credits_usd": str(charges[0]), "upstream_byok_usd": str(charges[1]), "after_strict_stop_usd": str(after_stop)}
 
 
@@ -185,11 +277,23 @@ def study(archive, sub):
 
     def load(name):
         data = archive.read(validation / name)
-        return positions(data, manifest["routes"], schedule, int(original))
+        require(data["manifest_sha256"] == archive.sources[f"{sub}/manifest.json"]
+                and data["closed_reason" if original else "closure_reason"] == "schedule_exhausted",
+                "Results do not match the closed study")
+        rows = positions(data, manifest["routes"], schedule, int(original))
+        return rows, {r: labels(rows, r, data["summary"][r], original) for r in manifest["routes"]}
 
-    episodes = load("independent_results.json")
-    strict = episodes if original else load("strict_independent_results.json")
-    return {r["name"]: route_totals(archive, root, r["name"], schedule, episodes, strict, r) for r in routes}
+    episodes, reported = load("independent_results.json")
+    strict, prior = (episodes, reported) if original else load("strict_independent_results.json")
+    results, openings = {}, {}
+    for route in routes:
+        name = route["name"]
+        result = route_totals(archive, root, name, schedule, episodes, strict, route, openings)
+        result["outcomes"] = reported[name]
+        if prior[name] != reported[name]:
+            result["strict_outcomes"] = prior[name]
+        results[name] = result
+    return results
 
 
 def audit(root):
@@ -217,8 +321,26 @@ def check(record):
                     and 0 <= r["strict_passing"] <= r["passing"] <= slots
                     and r["passing"] - r["strict_passing"] <= r["payer_stops"]
                     and r["prompt_tokens"] + r["completion_tokens"] == r["total_tokens"]
+                    and 0 <= r["median_ms"] <= r["p95_ms"] <= r["max_ms"] <= r["elapsed_ms"]
                     and r["unique_requests"] <= r["calls"] and r["unique_request_bytes"] <= r["request_bytes"],
                     "Inconsistent receipt totals")
+            for strict in (False, True):
+                view = r.get("strict_outcomes", r["outcomes"]) if strict else r["outcomes"]
+                passes = r["strict_passing" if strict else "passing"]
+                stops = sum(view["stops_by_accepted_actions"].values())
+                pairs = view["passing_pairs"]
+                portfolios = view["passing_portfolios"]
+                require(stops == (r["payer_stops"] if strict else 0)
+                        and slots == passes + stops + sum(view["lost_by_action_step"].values())
+                        and max(0, passes - slots // 2) <= pairs <= passes // 2
+                        and max(0, 8 - (slots // 2 - pairs)) <= portfolios <= pairs // (slots // 16),
+                        "Target, pair or portfolio denominator changed")
+                if slots == 64:
+                    for axis in ("order", "repeat"):
+                        a = view[axis]
+                        require(max(0, 32 - stops) <= a["observed"] <= (slots - stops) // 2
+                                and 0 <= a["changed_grade"] <= a["changed_actions"] <= a["changed_path"] <= a["observed"]
+                                and 0 <= a["changed_first"] <= a["changed_path"], "Invalid matched comparison")
     rows = [r for group in groups for r in group.values()]
     n = sum(r["calls"] for r in [*record["earlier"].values(), *rows])
     usd = sum(Decimal(r["usd"]) for r in record["earlier"].values()) + sum(totals(g) for g in groups)
