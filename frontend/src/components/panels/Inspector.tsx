@@ -1,5 +1,6 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useGameStore, type InspectorTab } from '@/state/store';
+import type { Event } from '@/net/contracts';
 import { NeoBadge } from '@/components/ui/NeoPrimitive';
 import { CopyButton } from '@/components/ui/CopyButton';
 import { cn } from '@/components/ui/cn';
@@ -22,7 +23,7 @@ const ToggleSwitch = ({ label, active, onClick }: { label: string; active: boole
     onClick={onClick}
     aria-pressed={active}
     className={cn(
-      "relative px-3 py-1 min-w-[70px] text-[10px] font-bold uppercase transition-all duration-100 border-[1.5px] rounded-[2px] select-none",
+      "relative px-2 py-1 min-h-9 text-[11px] font-bold uppercase transition-all duration-100 border-[1.5px] rounded-[2px] select-none",
       active
         ? "bg-black text-white border-black shadow-none translate-y-[1px]"
         : "bg-white text-gray-700 border-black/40 hover:border-black/70 shadow-[2px_2px_0_0_rgba(0,0,0,0.15)] hover:shadow-[2px_2px_0_0_rgba(0,0,0,0.25)]"
@@ -31,6 +32,28 @@ const ToggleSwitch = ({ label, active, onClick }: { label: string; active: boole
     {label}
   </button>
 );
+
+const StreamEvent = memo(function StreamEvent({ event, isFocused }: { event: Event; isFocused: boolean }) {
+  const [open, setOpen] = useState(false);
+  const isThought = event.type === 'LLM_PRIVATE_THOUGHT';
+  return (
+    <details onToggle={e => setOpen(e.currentTarget.open)} className={cn(
+      'border-b border-gray-200 px-2.5 font-mono text-[11px] hover:bg-blue-50/50',
+      isFocused ? 'bg-neo-yellow/30' : isThought && 'bg-gray-50'
+    )}>
+      <summary className="cursor-pointer py-2">
+        <span className="text-gray-600 tabular-nums">Turn {event.turn_index} · #{event.seq} </span>
+        <span className={cn('font-bold break-all', isThought ? 'text-gray-700 italic' : 'text-neo-blue')}>
+          {event.type}
+        </span>
+        <span className="block truncate text-gray-600">
+          {isThought ? event.payload.thought : JSON.stringify(event.payload).slice(0, 100)}
+        </span>
+      </summary>
+      {open && <pre className="mb-2 whitespace-pre-wrap break-all bg-neo-bg p-2">{JSON.stringify(event, null, 2)}</pre>}
+    </details>
+  );
+});
 
 export const Inspector = ({ jobId }: { jobId?: string }) => {
   const [showThoughts, setShowThoughts] = useState(false);
@@ -85,14 +108,14 @@ export const Inspector = ({ jobId }: { jobId?: string }) => {
 
   return (
     <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[3px] p-2 md:p-4">
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="inspector-title" tabIndex={-1} className="w-full max-w-[98vw] md:max-w-[92vw] h-[92vh] md:h-[94vh] flex flex-col bg-neo-bg border-2 border-black/90 shadow-[10px_10px_0px_0px_rgba(0,0,0,0.85)] rounded-[3px] relative overflow-hidden">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="inspector-title" tabIndex={-1} className="w-full max-w-[98vw] md:max-w-[92vw] h-[92dvh] md:h-[94dvh] flex flex-col bg-neo-bg border-2 border-black/90 shadow-[10px_10px_0px_0px_rgba(0,0,0,0.85)] rounded-[3px] relative overflow-hidden">
 
         {/* Header Bar */}
         <div className="h-11 bg-black text-white flex justify-between items-center px-4 select-none shrink-0">
           <div className="flex items-center gap-3">
             <h2 id="inspector-title" className="text-[14px] font-black uppercase tracking-normal">System Inspector</h2>
             <div className="hidden md:block h-5 w-px bg-white/20" />
-            <div className="hidden md:flex font-mono text-[9px] text-gray-500 gap-3">
+            <div className="hidden md:flex font-mono text-[10px] text-gray-300 gap-3">
               <span>RUN: {snapshot?.run_id?.slice(0, 8) ?? 'N/A'}</span>
               <span>TURN: {snapshot?.turn_index ?? 0}</span>
               <span>SCHEMA: {snapshot?.schema_version ?? '1.0'}</span>
@@ -173,30 +196,9 @@ export const Inspector = ({ jobId }: { jobId?: string }) => {
                   {streamEvents.length === 0 && (
                     <div className="p-8 text-center text-gray-400 font-mono text-[10px]">No events to display.</div>
                   )}
-                  {streamEvents.map(event => {
-                    const isThought = event.type === 'LLM_PRIVATE_THOUGHT';
-                    const isFocused = matchesFocus(event);
-                    return (
-                      <div
-                        key={event.event_id}
-                        className={cn(
-                          "flex items-baseline gap-2 px-2.5 py-1.5 border-b border-gray-100/80 font-mono text-[10px] hover:bg-blue-50/50 transition-colors",
-                          isThought && "text-gray-500 italic",
-                          isFocused ? "bg-neo-yellow/30" : isThought && "bg-gray-50/60"
-                        )}
-                      >
-                        <span className="w-8 shrink-0 text-gray-400 tabular-nums">#{event.turn_index}</span>
-                        <span className={cn("font-bold w-40 shrink-0 truncate", isThought ? "text-gray-400" : "text-neo-blue")}>
-                          {event.type}
-                        </span>
-                        <span className="truncate flex-1 text-gray-500">
-                          {isThought
-                            ? event.payload.thought
-                            : JSON.stringify(event.payload).slice(0, 100)}
-                        </span>
-                      </div>
-                    )
-                  })}
+                  {streamEvents.map(event => (
+                    <StreamEvent key={event.event_id} event={event} isFocused={!!matchesFocus(event)} />
+                  ))}
                 </div>
               </div>
             )}

@@ -7,9 +7,11 @@ import { LoadState } from '@/components/ui/LoadState'
 import { NeoBadge } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
 import { getPlayerColor } from '@/domain/monopoly/colors'
-import { getSpaceNameByKey } from '@/domain/monopoly/constants'
-import { describeDecision } from '@/domain/activity'
-import { checkpoint, filterSteps, locate, modes, neighbors, requestFor, reviewOrder, selectedDecision, type Mode, type Selection } from '@/domain/replay'
+import { getSpaceName, getSpaceNameByKey } from '@/domain/monopoly/constants'
+import { ReplayTransport } from './ReplayTransport'
+import './replay.css'
+import { describeDecision, formatMoney, formatTradeBundle, humanize } from '@/domain/activity'
+import { checkpoint, filterSteps, locate, modes, neighbors, requestFor, reviewOrder, selectedDecision, type Step, type Mode, type Selection } from '@/domain/replay'
 import { addReviewQueueItem, fetchDiff, fetchReplayView, fetchReviewLabels, fetchRunSnapshot, saveReviewLabel } from '@/net/artifacts'
 import { useResource } from '@/net/useResource'
 import { readOnlyCloud } from '@/net/ws'
@@ -51,6 +53,35 @@ export function ReplayReviewPage() {
   )
 }
 
+function eventDetail(step: Step) {
+  const p = step.payload ?? {}
+  if (typeof p.d1 === 'number' && typeof p.d2 === 'number') return p.d1 + ' + ' + p.d2
+  if (p.offer && p.request) return [p.offer, p.request].map(b => formatTradeBundle(b, getSpaceNameByKey)).join(' ⇄ ')
+  const space = p.space_index ?? p.to
+  const place = typeof space === 'number' ? getSpaceName(space)
+    : typeof p.property_space === 'string' ? getSpaceNameByKey(p.property_space) : null
+  const amount = p.winning_bid ?? p.bid_amount ?? p.amount ?? p.price
+  const money = typeof p.delta === 'number' ? formatMoney(p.delta, true) : typeof amount === 'number' ? formatMoney(amount) : null
+  const parties = p.from_player_id && p.to_player_id ? String(p.from_player_id) + ' → ' + String(p.to_player_id) : null
+  const reason = p.decision_type ?? p.reason
+  return [place, money, parties, typeof reason === 'string' && humanize(reason)].filter(Boolean).join(' · ')
+}
+
+function checkpointReader(id: string, recordedId: string) {
+  // Consecutive steps often revisit the same immutable checkpoint.
+  const recent = new Map<string, StateSnapshot>()
+  return async (key: string, signal: AbortSignal) => {
+    const saved = recent.get(key)
+    if (saved) return saved
+    const data = await fetchRunSnapshot(id, key, signal, recordedId)
+    if (!signal.aborted) {
+      if (recent.size === 24) recent.delete(recent.keys().next().value!)
+      recent.set(key, data)
+    }
+    return data
+  }
+}
+
 function Replay({ view }: { view: ReplayView }) {
   const { run_id: id, steps, snapshots, report } = view
   const [{ selection, tab, missingItem }, navigate] = useState<{ selection: Selection; tab: Tab; missingItem?: string }>(() => {
@@ -62,7 +93,10 @@ function Replay({ view }: { view: ReplayView }) {
       missingItem: key && !row ? key : undefined,
     }
   })
+  const [speed, setSpeed] = useState(2)
+  const [playing, setPlaying] = useState(false)
   const select = useCallback((selection: Selection, tab?: Tab) => {
+    setPlaying(false)
     navigate(current => ({ selection, tab: tab ?? current.tab }))
   }, [])
   const [mode, setMode] = useState<Mode>('All')
@@ -94,8 +128,7 @@ function Replay({ view }: { view: ReplayView }) {
   const player = typeof actor === 'string' ? actor : item?.player_id ?? finding?.player_id
   const name = selection.snapshot ?? step?.checkpoint ?? request?.checkpoint ?? checkpoint(snapshots, step)
   const recordedId = id === 'run' && typeof report.run_id === 'string' ? report.run_id : id
-  const read = useCallback((key: string, signal: AbortSignal) =>
-    fetchRunSnapshot(id, key, signal, recordedId), [id, recordedId])
+  const read = useMemo(() => checkpointReader(id, recordedId), [id, recordedId])
   const snapshot = useResource(name ?? null, read)
   const board = snapshot.data ?? snapshot.previous?.data
   const boardName = snapshot.previous?.key ?? name
@@ -106,6 +139,12 @@ function Replay({ view }: { view: ReplayView }) {
     : 'Saved checkpoint'
   const rows = useMemo(() => filterSteps(view, mode), [view, mode])
   const { prev, next, at } = neighbors(rows, step)
+  const advancing = playing && Boolean(next) && !snapshot.error
+  useEffect(() => {
+    if (!advancing || snapshot.loading || !next) return
+    const timer = window.setTimeout(() => navigate({ selection: { step: next }, tab: 'Timeline' }), 1000 / speed)
+    return () => clearTimeout(timer)
+  }, [advancing, next, snapshot.loading, speed])
   const status = String(report.status ?? 'unverified')
   const space = step?.payload?.space_index ?? step?.payload?.to
 
@@ -168,13 +207,24 @@ function Replay({ view }: { view: ReplayView }) {
     }
   }
 
+  const winner = step?.payload?.winner_player_id
+  const actorId = winner ?? step?.payload?.player_id ?? step?.actor?.player_id
+  const actorName = board?.players.find(p => p.player_id === actorId)?.name
+  const detail = step && eventDetail(step)
   const replayLabel = (
-    <div className="max-w-[90%] -rotate-6 text-center">
-      <div className="font-mono text-xs font-bold uppercase tracking-widest">Turn {board?.turn_index ?? '–'}</div>
-      <h1 className="my-1 text-[clamp(1.8rem,4.5vw,4.5rem)] leading-none font-black uppercase">Replay</h1>
-      <div role="status" className="inline-block border-2 border-black bg-neo-yellow px-3 py-1 text-[11px] font-black uppercase shadow-neo-sm">
-        {boardTiming}
+    <div className="replay-center">
+      <h1>Replay · Turn {step?.turn_index ?? '–'}</h1>
+      <div className="replay-event">
+        <p className="truncate" title={actorName}>{winner ? 'Winner · ' : ''}{actorName ?? (typeof actorId === 'string' ? actorId : 'Engine')}</p>
+        <strong>{step ? humanize(step.event_type) : 'No replay step'}</strong>
+        <div className="line-clamp-2" title={detail}>{detail}</div>
+        {step && <button onClick={() => {
+          select(selection, 'Decision')
+          panel.current?.focus({ preventScroll: true })
+          if (matchMedia('(max-width: 1023px)').matches) panel.current?.parentElement?.scrollIntoView()
+        }}>{decision ? 'Inspect decision' : 'View event'} ↗</button>}
       </div>
+      <div className="replay-timing">{boardTiming} · T{board?.turn_index}</div>
     </div>
   )
   return (
@@ -193,10 +243,11 @@ function Replay({ view }: { view: ReplayView }) {
         </div>
       </header>
 
-      <section aria-busy={snapshot.loading} className="flex min-w-0 items-center justify-center p-1 sm:p-3 lg:col-start-2 lg:row-span-2 lg:row-start-1">
+      <section aria-busy={snapshot.loading} onFocus={e => { if (e.target.closest('[data-square]')) setPlaying(false) }}
+        className="replay-stage flex min-w-0 flex-col items-center justify-center p-1 sm:p-3 lg:col-start-2 lg:row-span-2 lg:row-start-1">
         {board ? (
-          <Board
-            className={cn('aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] p-2 sm:p-3',
+          <Board inspectable
+            className={cn('replay-board aspect-square p-2 sm:p-3',
               snapshot.loading && 'pointer-events-none opacity-70')}
             label={'Saved board ' + boardName} centerContent={replayLabel}
             spaces={board.board} players={board.players}
@@ -205,25 +256,32 @@ function Replay({ view }: { view: ReplayView }) {
               && board.turn_index === step?.turn_index ? [space] : null }}
           />
         ) : (
-          <div className="grid aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] place-items-center">
-            {name ? <LoadState {...snapshot} label="checkpoint" /> : <p>No saved checkpoint for this event.</p>}
+          <div className="grid replay-board aspect-square place-items-center">
+            {name ? <LoadState {...snapshot} retry={() => { setPlaying(false); snapshot.retry() }} label="checkpoint" /> : <p>No saved checkpoint for this event.</p>}
           </div>
         )}
+        <ReplayTransport key={mode} rows={rows} index={rows[at] === step ? at : -1}
+          previous={prev} next={next} playing={advancing} speed={speed}
+          onPause={() => setPlaying(false)} onSpeed={setSpeed}
+          onPlay={() => {
+            if (snapshot.error && next && rows[at] === step) snapshot.retry()
+            navigate({ selection: { step: next && rows[at] === step ? step : next ?? rows[0] }, tab: 'Timeline' })
+            setPlaying(true)
+          }}
+          onSeek={step => select({ step })} />
       </section>
 
-      <section className="min-w-0 border-black bg-white max-lg:border-t-2 lg:col-start-1 lg:row-start-2 lg:overflow-y-auto lg:border-r-2 brutal-scroll">
+      <section onFocus={() => setPlaying(false)} onPointerDown={() => setPlaying(false)} className="min-w-0 border-black bg-white max-lg:border-t-2 lg:col-start-1 lg:row-start-2 lg:overflow-y-auto lg:border-r-2 brutal-scroll">
         <div className="flex flex-col gap-2 p-3 lg:p-4">
           <div className={cn('flex items-center justify-between', !expanded && 'max-lg:hidden')}>
             <h2 className={heading}>Step through</h2>
             <span className="font-mono text-[11px]">{rows.length.toLocaleString('en-US')} events</span>
           </div>
           <div className={cn('grid grid-cols-4 gap-1 lg:grid-cols-2', !expanded && 'max-lg:hidden')}>
-            {modes.map(m => <button key={m} className={toggle} aria-pressed={m === mode} onClick={() => setMode(m)}>{m}</button>)}
+            {modes.map(m => <button key={m} className={toggle} aria-pressed={m === mode} onClick={() => { setPlaying(false); setMode(m) }}>{m}</button>)}
           </div>
-          <div className="grid grid-cols-[1fr_1fr_auto] gap-2 pb-1 max-lg:order-first lg:grid-cols-2">
-            <button className={button} disabled={!prev} aria-keyshortcuts="ArrowLeft" onClick={() => select({ step: prev })}>Prev</button>
-            <button className={cn(button, 'brutal-btn-primary')} disabled={!next} aria-keyshortcuts="ArrowRight" onClick={() => select({ step: next })}>Next</button>
-            <button className={cn(toggle, 'px-3 lg:hidden')} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          <div className="order-first grid lg:hidden">
+            <button className={cn(toggle, 'px-3')} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
               {expanded ? 'Hide controls' : 'Filters & seats'}
             </button>
           </div>
@@ -262,9 +320,9 @@ function Replay({ view }: { view: ReplayView }) {
         </div>
       </section>
 
-      <section className="flex min-h-dvh min-w-0 flex-col border-t-2 border-black bg-white lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:min-h-0 lg:border-t-0 lg:border-l-2">
+      <section onWheel={() => setPlaying(false)} onPointerDown={() => setPlaying(false)} onFocus={() => setPlaying(false)} className="flex min-h-dvh min-w-0 flex-col border-t-2 border-black bg-white lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:min-h-0 lg:border-t-0 lg:border-l-2">
         <header className="border-b-2 border-black bg-neo-bg p-3">
-          <div className="mb-2 flex items-center justify-between gap-2" aria-live="polite">
+          <div className="mb-2 flex items-center justify-between gap-2" aria-live={advancing ? 'off' : 'polite'}>
             <b className="break-words">{step?.event_type.replaceAll('_', ' ') ?? 'No replay step'}</b>
             <span className="shrink-0 font-mono">Turn {step?.turn_index ?? '–'} · #{step?.step_index ?? '–'}</span>
           </div>
@@ -273,7 +331,7 @@ function Replay({ view }: { view: ReplayView }) {
           </div>
           {queueError && <p role="alert" className="mt-2">{queueError}</p>}
         </header>
-        <div ref={panel} id="replay-panel" tabIndex={-1} className="min-h-0 flex-1 p-3 [overflow-wrap:anywhere] lg:overflow-y-auto brutal-scroll">
+        <div ref={panel} id="replay-panel" data-tab={tab} tabIndex={-1} className="min-h-0 flex-1 p-3 [overflow-wrap:anywhere] lg:overflow-y-auto brutal-scroll">
           {tab === 'Timeline' && (
             <Page key={mode} rows={rows} selection={selection} anchor={Math.min(at, rows.length - 1)} empty="No events match this filter.">
               {s => <button className={row} aria-pressed={s === step} onClick={() => select({ step: s })}>
@@ -358,14 +416,14 @@ function Seats({ snapshot }: { snapshot?: StateSnapshot }) {
   return (
     <div className="grid grid-cols-2 gap-2 px-3 pb-3 lg:grid-cols-1 lg:px-4">
       {snapshot?.players.map(p => (
-        <section key={p.player_id} className="min-w-0 rounded-[2px] border border-black/20 p-2.5">
+        <section key={p.player_id} aria-current={snapshot.phase !== 'GAME_OVER' && snapshot.active_player_id === p.player_id} className="replay-seat min-w-0 rounded-[2px] border border-black/20 p-2.5">
           <div className="flex items-center gap-2">
             <span className="size-3 shrink-0 rounded-[2px] border border-black" style={{ background: getPlayerColor(p.player_id) }} />
-            <b className="truncate uppercase" title={p.name}>{p.name}</b>
+            <b className="truncate uppercase" title={p.name}>{p.player_id} · {p.name}</b>
           </div>
           <div className="mt-1 flex flex-wrap justify-between gap-1 font-mono text-[11px]">
             <b>${p.cash.toLocaleString('en-US')}</b><span>Pos {p.position}</span>
-            <span>{p.bankrupt ? 'Out' : p.in_jail ? 'In jail' : 'Active'}</span>
+            <span>{p.bankrupt ? 'Out' : p.in_jail ? 'In jail' : snapshot.phase !== 'GAME_OVER' && p.player_id === snapshot.active_player_id ? 'On turn' : 'Active'}</span>
           </div>
         </section>
       ))}

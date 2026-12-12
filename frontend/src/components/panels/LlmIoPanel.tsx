@@ -212,9 +212,11 @@ function DecisionList({ page, selected, onSelect }: {
   const playerName = (id: string) => names.get(id) ?? id
   const groups = new Map<number | null, DecisionSummary[]>()
   const query = search.trim().toLowerCase()
+  let matched = 0
   for (const row of page.decisions) {
     const label = [row.decision_id, row.decision_type, playerName(row.player_id ?? ''), row.turn_index]
     if (query && !label.join(' ').toLowerCase().includes(query)) continue
+    matched++
     const turn = row.turn_index ?? null
     if (!groups.has(turn)) groups.set(turn, [])
     groups.get(turn)!.push(row)
@@ -222,9 +224,9 @@ function DecisionList({ page, selected, onSelect }: {
 
   return <>
     <label className="block p-2 border-b border-black/10 bg-neo-bg/60 text-[10px] font-black uppercase tracking-wide">
-      Decisions
-      <input value={search} aria-label="Search decisions" onChange={event => setSearch(event.target.value)}
-        placeholder="Search this page" className="mt-1 w-full border border-black/20 rounded-[2px] px-2 py-1 text-[11px] font-mono font-normal bg-white" />
+      Decisions <span role="status" className="float-right font-mono">{matched} of {page.decisions.length} on page</span>
+      <input type="search" value={search} aria-label="Search decisions" onChange={event => setSearch(event.target.value)}
+        placeholder="Search this page" className="mt-1 min-h-9 w-full border border-black/40 rounded-[2px] px-2 py-1 text-[11px] font-mono font-normal bg-white" />
     </label>
     <div className="flex-1 overflow-y-auto p-2 space-y-2 brutal-scroll">
       {groups.size === 0 && <p className="text-xs text-gray-600">{query ? 'No matching decisions.' : 'No decisions here yet.'}</p>}
@@ -240,7 +242,7 @@ function DecisionList({ page, selected, onSelect }: {
                 current ? 'bg-neo-yellow/20 border-yellow-600' : 'bg-white border-black/15')}>
               <span className="flex items-center gap-2">
                 <span className="size-2.5 shrink-0 rounded-sm border border-black" style={{ backgroundColor: getPlayerColor(player) }} />
-                <span className="text-[10px] font-bold uppercase truncate">{playerName(player)}</span>
+                <span className="text-[10px] font-bold uppercase [overflow-wrap:anywhere]">{playerName(player)}</span>
                 <span className="text-[10px] font-mono text-gray-600">#{entry.decision_id.slice(-6)}</span>
               </span>
               <span className="block text-[10px] uppercase font-black mt-1 break-all">{entry.decision_type ?? 'Unknown'}</span>

@@ -44,9 +44,9 @@ export const PropertyChip = ({ space, isSelected, onSelect }: PropertyChipProps)
       aria-label={`${title}. Highlight on board`}
       title={title}
       className={cn(
-        'flex max-w-full min-h-6 items-center gap-1 px-1.5 py-0.5 rounded-[2px] border-[1.5px] text-[9px] font-bold uppercase tracking-wide transition-colors',
-        'bg-white text-gray-800 hover:border-black hover:-translate-y-px cursor-pointer select-none',
-        space.mortgaged && 'opacity-50',
+        'flex max-w-full min-h-7 pointer-coarse:min-h-9 items-center gap-1 px-1.5 py-0.5 rounded-[2px] border-[1.5px] text-[10px] font-bold uppercase tracking-wide transition-colors',
+        'bg-white text-gray-800 hover:border-black cursor-pointer select-none',
+        space.mortgaged && 'bg-gray-100',
         isSelected ? 'ring-[1.5px] ring-neo-pink border-neo-pink' : 'border-black/60'
       )}
     >
@@ -55,7 +55,7 @@ export const PropertyChip = ({ space, isSelected, onSelect }: PropertyChipProps)
         style={{ backgroundColor: getDeedColor(space) }}
       />
       <span className="truncate max-w-[80px]">{label}</span>
-      {space.mortgaged && <span className="text-[7px] font-black text-neo-red">M</span>}
+      {space.mortgaged && <span className="text-[10px] font-black text-red-800">M</span>}
     </button>
   );
 };

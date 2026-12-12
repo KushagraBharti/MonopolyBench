@@ -131,21 +131,24 @@ export function GamePage() {
         </span> : null}
       </div>
       <div className="mbg-bar-actions">
-        {job?.export_status === 'ready' ? <a className="cb-btn cb-btn-secondary" href={`${CLOUD_API}/jobs/${job.job_id}/export`}>Download game</a> : null}
+        {job?.export_status === 'ready' ? <a className="cb-btn cb-btn-secondary" href={`${CLOUD_API}/jobs/${job.job_id}/export`} aria-label="Download game">Download<span className="max-sm:sr-only"> game</span></a> : null}
         {job ? <GameActions job={job} onChanged={replace} onError={setActionError} /> : null}
-        <button ref={drawerTrigger} type="button" className="cb-btn cb-btn-secondary" aria-haspopup="dialog" aria-expanded={drawerOpen} disabled={!job} onClick={() => openDrawer(drawerTab)}>Details and research</button>
+        <button ref={drawerTrigger} type="button" className="cb-btn cb-btn-secondary" aria-haspopup="dialog" aria-expanded={drawerOpen} disabled={!job} onClick={() => openDrawer(drawerTab)} aria-label="Details and research"><span className="max-sm:sr-only">Details and </span>Research</button>
       </div>
+      <nav className="mbg-jumps" aria-label="Game sections">
+        <a href="#mbg-board">Board</a><a href="#mbg-players">Players</a><a href="#mbg-activity">Activity</a>
+      </nav>
     </header>
     {notices.length ? <div className="mbg-notices" inert={backdropInert}>{notices.map((n, i) => <p key={i} data-tone={n.tone} role={n.tone === 'bad' ? 'alert' : undefined}>{n.text}</p>)}</div> : <div />}
 
     <main className="mbg-main" inert={backdropInert} data-stopped={job?.status === 'cancelled' || job?.status === 'failed' || undefined}>
-      <section className="mbg-players" aria-labelledby="mbg-players-title">
+      <section id="mbg-players" className="mbg-players" aria-labelledby="mbg-players-title">
         <h2 id="mbg-players-title" className="mbg-h">Players</h2>
         <PlayerLineup seats={seats} turnPlayerId={turnHolder} turnLabel={job?.status === 'running' ? 'Turn' : 'Turn holder'} winnerId={winnerId} />
       </section>
 
       <section className="mbg-board-area" id="mbg-board" aria-label="Board">
-        {job && snapshot ? <Board
+        {job && snapshot ? <Board inspectable
           className="mbg-board p-0"
           label={`Monopoly board at turn ${snapshot.turn_index}`}
           spaces={snapshot.board}
@@ -159,7 +162,7 @@ export function GamePage() {
         /> : <div className="mbg-placeholder">{job ? waitingText(job.status, job.snapshot_kind) : error ? 'Couldn’t load this game.' : 'Loading…'}</div>}
       </section>
 
-      <section className="mbg-feeds" aria-labelledby="mba-title">
+      <section id="mbg-activity" className="mbg-feeds" aria-labelledby="mba-title">
         {historyLimited ? <p className="mbg-history-note">Latest {MAX_PANEL_EVENTS} events shown. Earlier messages are in <button type="button" onClick={openDecisions}>Decisions</button> and <button type="button" onClick={() => openDrawer('Artifacts')}>artifacts</button>.</p> : null}
         {job ? <ActivityTimeline
           events={events}

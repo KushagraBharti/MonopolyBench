@@ -96,10 +96,12 @@ export function ResearchDrawer({ job, snapshot, seats, open, tab, onTab, onClose
     const shown = tab === 'Replay' ? all.filter(r => r.path.includes('replay')) : tab === 'Analysis' ? all.filter(r => ANALYSIS.test(r.path)) : all
     body = <>
       {tab === 'Replay' ? <p>Replay verdict: <strong>{job.replay_status || 'pending'}</strong></p> : null}
+      {tab === 'Replay' && job.run_id && all.some(r => r.path === 'replay_steps.jsonl') &&
+        <a className="cb-btn cb-btn-secondary" href={'/runs/' + encodeURIComponent(job.run_id) + '/replay'}>Watch recorded replay</a>}
       {tab === 'Analysis' ? download : null}
       {error ? <p className="cb-error" role="alert">{error}</p> : null}
-      {rows === null && !error ? <p className="mbg-muted" role="status">Loading files…</p> : <ArtifactList id={id} rows={shown} empty={tab === 'Replay' ? 'No replay files yet.' : tab === 'Analysis' ? 'No analysis files yet. They are written when the game finishes.' : 'No files yet.'} />}
-      <button type="button" className="cb-btn cb-btn-ghost" onClick={() => setNonce(n => n + 1)}>Refresh files</button>
+      {rows === null ? !error && <p className="mbg-muted" role="status">Loading files…</p> : <ArtifactList id={id} rows={shown} empty={tab === 'Replay' ? 'No replay files yet.' : tab === 'Analysis' ? 'No analysis files yet. They are written when the game finishes.' : 'No files yet.'} />}
+      <button type="button" className="cb-btn cb-btn-ghost" disabled={!rows && !error} onClick={() => { setError(''); setRows(null); setNonce(n => n + 1) }}>Refresh files</button>
     </>
   }
 
@@ -112,7 +114,7 @@ export function ResearchDrawer({ job, snapshot, seats, open, tab, onTab, onClose
       <nav className="mbd-tabs" aria-label="Research sections">
         {DRAWER_TABS.map(name => <button key={name} type="button" aria-pressed={tab === name} onClick={() => onTab(name)}>{name}</button>)}
       </nav>
-      <div className="mbd-body" data-tab={tab}>{body}</div>
+      <div key={tab} className="mbd-body" data-tab={tab}>{body}</div>
     </aside>
   </div>
 }

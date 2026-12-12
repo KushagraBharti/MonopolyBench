@@ -45,9 +45,8 @@ export function PlayerLineup({ seats, turnPlayerId, turnLabel = 'Turn', winnerId
   const deedHighlight = useGameStore(state => state.ui.deedHighlight)
   const setDeedHighlight = useGameStore(state => state.setDeedHighlight)
   if (seats.length === 0) return <p className="mbg-muted">Waiting for players…</p>
-  const rows = seats.map(seat => seat.player?.bankrupt && !seat.portfolio.deeds ? 'auto' : 'minmax(0, max-content)').join(' ')
   return <div className="mbg-roster">
-    <ol className="mbg-lineup" aria-label="Players in seat order" style={{ '--seat-rows': rows } as CSSProperties}>
+    <ol className="mbg-lineup" aria-label="Players in seat order">
       {seats.map(seat => {
         const player = seat.player
         const metrics = seat.portfolio

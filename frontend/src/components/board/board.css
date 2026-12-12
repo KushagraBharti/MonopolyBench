@@ -186,11 +186,9 @@
 /* Tokens: a white disc with the lab logo, ringed in the seat color. */
 .mb-tokens { container-type: size; contain: layout; }
 @media (prefers-reduced-motion: no-preference) {
-  .mb-tokens > [role=listitem] {
-    transition-property: top, left, transform;
-    transition-duration: .42s;
-    transition-timing-function: cubic-bezier(.25,.86,.34,1.02);
-  }
+  /* Show the recorded arrival without inventing a route through intermediate squares. */
+  .mb-tokens > [role=listitem] { animation: mb-arrive .24s ease-out; transition: transform .18s ease-out; }
+  @keyframes mb-arrive { from { transform: translateY(-.8cqw) scale(.86); opacity: .55; } }
 }
 .mb-token {
   position: relative;
@@ -221,4 +219,18 @@
 
 @media (prefers-reduced-motion: reduce) {
   .mb-token { transition: none; }
+}
+
+.mb-square { position: absolute; z-index: 5; inset: 0; cursor: pointer; }
+[data-board-root] .mb-square:is(:hover, :focus-visible, [aria-expanded=true]) { box-shadow: inset 0 0 0 2px #f5007a; outline-offset: -4px; }
+.mb-square-detail {
+  width: 84%; max-height: 90%; overflow: auto;
+  background: white; border: 2px solid; box-shadow: 3px 3px black;
+  font-size: clamp(12px, 2.45cqw, 20px); text-align: center; padding: .6em; overflow-wrap: anywhere;
+}
+.mb-square-detail strong { font-size: 1.18em; text-transform: uppercase; }
+.mb-square-detail button { font-weight: bold; text-decoration: underline; padding: .6em; }
+@container (max-width: 480px) {
+  .mb-tile-mortgage b { display: none; }
+  .mb-tile-mortgage span { font-size: 9px; }
 }

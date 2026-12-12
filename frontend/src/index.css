@@ -140,3 +140,10 @@ body,
     background-color: rgba(10, 10, 10, 0.55);
   }
 }
+
+@layer base {
+  :where(button, a, select, textarea, input, summary, [tabindex="0"]):focus-visible {
+    outline: 3px solid #3a0fff;
+    outline-offset: 2px;
+  }
+}

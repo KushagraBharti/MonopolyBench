@@ -1,5 +1,6 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useGameStore } from '@/state/store';
 import { CardModal } from './CardModal';
 import { PropertyToast } from './PropertyToast';
@@ -18,11 +19,10 @@ type Cash = { id: string; amount: number; reason: string; origin: Point };
 
 const DURATION = { CARD: 2300, PROPERTY: 950, JAIL: 1800 };
 
-function boardPoint(spaceIndex?: number): Point {
+function boardPoint(): Point {
     const rect = document.querySelector('[data-board-root] > div')?.getBoundingClientRect();
     if (!rect) return { x: window.innerWidth / 2, y: window.innerHeight / 2 };
-    const { x, y } = spaceIndex === undefined ? { x: 50, y: 50 } : getCSSPosition(spaceIndex);
-    return { x: rect.left + x * rect.width / 100, y: rect.top + y * rect.height / 100 };
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
 }
 
 function playerAnchor(id: string, start: Point): Point {
@@ -38,7 +38,7 @@ function CashToast({ item, dismiss }: { item: Cash; dismiss: (id: string) => voi
         return () => window.clearTimeout(timer);
     }, [item.id, dismiss]);
     return (
-        <div className="mb-cash fixed z-[60] flex flex-col items-center" style={{ left: item.origin.x, top: item.origin.y }}>
+        <div className="mb-cash absolute z-[60] pointer-events-none flex flex-col items-center" style={{ left: `clamp(38px, ${item.origin.x}%, 100% - 38px)`, top: `max(55px, ${item.origin.y}%)` }}>
             <span className={`font-black text-[13px] ${item.amount > 0 ? 'text-neo-green' : 'text-neo-red'}`}>
                 {item.amount > 0 ? '+' : ''}{item.amount}
             </span>
@@ -82,7 +82,7 @@ export function BoardEffectsLayer() {
             const payment = (player: string, amount: number, reason: string) => {
                 const owner = snapshot.players.find(entry => entry.player_id === player);
                 if (!owner) return;
-                cash.push({ id: `${id}-${player}`, amount, reason, origin: boardPoint(owner.position) });
+                cash.push({ id: `${id}-${player}`, amount, reason, origin: getCSSPosition(owner.position) });
                 lastCash.current.set(player, time);
             };
 
@@ -141,7 +141,8 @@ export function BoardEffectsLayer() {
     }, [active, dismiss]);
 
     return (
-        <div className="fixed inset-0 pointer-events-none z-50">
+        <>
+          {active && createPortal(<div className="fixed inset-0 pointer-events-none z-50">
             {active?.type === 'CARD' && (
                 <CardModal
                     key={active.id}
@@ -160,7 +161,8 @@ export function BoardEffectsLayer() {
                     <div className="text-center font-mono text-[10px] mt-1.5 text-white/70">{active.reason || 'Jail'}</div>
                 </div>
             )}
-            {cashToasts.map(item => <CashToast key={item.id} item={item} dismiss={dismissCash} />)}
-        </div>
+          </div>, document.body)}
+          {cashToasts.map(item => <CashToast key={item.id} item={item} dismiss={dismissCash} />)}
+        </>
     );
 }

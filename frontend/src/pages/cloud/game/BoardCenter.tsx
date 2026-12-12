@@ -19,7 +19,9 @@ type Props = {
 function Who({ seat, fallback }: { seat: Seat | undefined; fallback?: string }) {
   if (!seat) return <span className="mbc-who">{fallback ?? 'Unknown player'}</span>
   return <span className="mbc-who" style={{ '--seat': seat.color } as CSSProperties}>
-    <span className="mbc-chip"><LabLogo model={seat.model} decorative /></span>{seat.label}
+    <span className="mbc-chip"><LabLogo model={seat.model} decorative /></span>{seat.label.length > 26
+      ? <span title={seat.label} aria-label={seat.label}>Seat {seat.seat}</span>
+      : seat.label}
   </span>
 }
 
@@ -56,6 +58,8 @@ export function BoardCenter({ job, snapshot, seats, events, eventsSynchronized =
   const gameOver = snapshot.phase === 'GAME_OVER'
   const active = seat(snapshot.active_player_id)
   const winner = job.outcome?.winner_player_id ? seat(job.outcome.winner_player_id) : undefined
+  const result = job.outcome?.winner_player_id === null ? 'No winner'
+    : job.outcome?.winner_player_id ? job.outcome.winner_player_id + ' wins' : 'Result unavailable'
   const pending = live && !gameOver && eventsSynchronized ? pendingDecision(events) : null
   const dice = eventsSynchronized ? lastDice(events, snapshot.turn_index) : null
   const unavailable = boardUnavailable(job)
@@ -71,7 +75,7 @@ export function BoardCenter({ job, snapshot, seats, events, eventsSynchronized =
     </Card>
   } else if (status === 'completed' || (status === 'finalizing' && job.outcome)) {
     main = <Card title={status === 'finalizing' ? 'Game over, saving results' : 'Game over'} tone="end">
-      {winner ? <p className="mbc-big"><Who seat={winner} /> wins</p> : <p className="mbc-big">No winner</p>}
+      {winner ? <p className="mbc-big"><Who seat={winner} /> wins</p> : <p className="mbc-big">{result}</p>}
       {job.outcome?.reason ? <p className="mbc-sub">Ended by {reasonLabel(job.outcome.reason)} after turn {snapshot.turn_index}.</p> : <p className="mbc-sub">Ended after turn {snapshot.turn_index}.</p>}
     </Card>
   } else if (status === 'cancelled' || status === 'failed') {
@@ -94,7 +98,7 @@ export function BoardCenter({ job, snapshot, seats, events, eventsSynchronized =
   }
 
   return <div className="mbc" tabIndex={0} role="region" aria-label="Game status, auction and trade">
-    <p className="mbc-turn">Turn {snapshot.turn_index}</p>
+    {!live || gameOver || unavailable ? <p className="mbc-turn">Turn {snapshot.turn_index}</p> : null}
     {main}
     {auction ? (() => {
       const space = spaceFromKey(auction.property_space_key)

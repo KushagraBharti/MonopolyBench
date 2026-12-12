@@ -57,7 +57,7 @@ export const GameControls = () => {
 
   return (
     <div className="flex flex-col gap-1.5">
-      <label className="flex items-center justify-between gap-2 text-[9px] font-black uppercase tracking-[0.16em] text-gray-500">
+      <label className="flex items-center justify-between gap-2 text-[10px] font-black uppercase tracking-widest text-gray-600">
         <span>Max Turns</span>
         <input
           type="number"
@@ -67,7 +67,7 @@ export const GameControls = () => {
           disabled={isLoading || isRunning}
           aria-invalid={!validTurns}
           onChange={(event) => setMaxTurns(event.target.value)}
-          className="h-8 w-24 rounded-[2px] border-[1.5px] border-black bg-white px-2 text-right text-xs font-black text-black shadow-neo-sm disabled:bg-gray-100 disabled:text-gray-600"
+          className="h-9 w-24 rounded-[2px] border-[1.5px] border-black bg-white px-2 text-right text-xs font-black text-black shadow-neo-sm disabled:bg-gray-100 disabled:text-gray-600"
         />
       </label>
       {!validTurns && <p role="alert" className="text-xs text-red-800">Enter a whole number of turns greater than zero.</p>}
@@ -76,30 +76,30 @@ export const GameControls = () => {
           onClick={() => void control('start')}
           disabled={isLoading || isRunning || !validTurns}
           className={cn(
-            "brutal-btn flex-1 text-[10px] px-2 py-1.5 rounded-[2px]",
+            "brutal-btn min-h-9 flex-1 text-[10px] px-2 py-1.5 rounded-[2px]",
             isRunning
-              ? "bg-gray-100 text-gray-400 border-gray-300 shadow-none cursor-default"
+              ? "bg-gray-100 text-gray-600 border-gray-300 shadow-none cursor-default"
               : "bg-neo-black text-white hover:bg-neutral-800"
           )}
         >
-          {pending === 'start' ? 'STARTING…' : isRunning ? 'LIVE' : 'START'}
+          {pending === 'start' ? 'STARTING…' : isRunning ? isPaused ? 'PAUSED' : 'LIVE' : 'START'}
         </button>
 
         <button
           onClick={() => void control(isPaused ? 'resume' : 'pause')}
           disabled={isLoading || !isRunning}
           className={cn(
-            'brutal-btn flex-1 text-[10px] px-2 py-1.5 rounded-[2px] disabled:opacity-40 disabled:cursor-not-allowed',
+            'brutal-btn min-h-9 flex-1 text-[10px] px-2 py-1.5 rounded-[2px] disabled:opacity-40 disabled:cursor-not-allowed',
             isPaused ? 'bg-neo-green text-black hover:bg-green-300' : 'bg-neo-yellow text-black hover:bg-yellow-300'
           )}
         >
-          {isPaused ? 'RESUME' : 'PAUSE'}
+          {pending === 'pause' ? 'PAUSING…' : pending === 'resume' ? 'RESUMING…' : isPaused ? 'RESUME' : 'PAUSE'}
         </button>
 
         <button
           onClick={() => void control('stop')}
           disabled={isLoading || !isRunning}
-          className="brutal-btn text-[10px] px-2 py-1.5 rounded-[2px] bg-white hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed text-neo-red border-neo-red/60 hover:border-neo-red"
+          className="brutal-btn min-h-9 text-[10px] px-2 py-1.5 rounded-[2px] bg-white hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed text-red-800 border-neo-red/60 hover:border-neo-red"
         >
           {pending === 'stop' ? 'STOPPING…' : 'STOP'}
         </button>
