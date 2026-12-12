@@ -237,5 +237,24 @@ export interface MicroResult {
     total: number;
     label: "preferred" | "acceptable" | "bad" | "invalid";
     breakdown: MicroScoreBreakdown[];
+    legality_errors?: string[];
+    communication?: { criterion_id: string; passed: boolean }[];
+    scoring_version?: string;
+    interpretation?: string;
   };
+}
+
+export interface MicroLeaderboard {
+  rows: {
+    model: string;
+    scenario_count: number;
+    average_score: number;
+    fallback_rate: number;
+    retry_rate: number;
+    invalid_rate: number;
+    average_latency_ms: number;
+    category_scores: Partial<Record<MicroScenarioCategory, number>>;
+  }[];
+  category_breakdown: Record<string, Partial<Record<MicroScenarioCategory, number>>>;
+  failed_by_model?: Record<string, number>;
 }

@@ -2,6 +2,36 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "micro_result.schema.json",
   "title": "MicroResult",
+  "$defs": {
+    "categoryScores": { "type": "object", "additionalProperties": { "type": "number" } },
+    "leaderboard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rows", "category_breakdown"],
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["model", "scenario_count", "average_score", "fallback_rate", "retry_rate", "invalid_rate", "average_latency_ms", "category_scores"],
+            "properties": {
+              "model": { "type": "string" },
+              "scenario_count": { "type": "integer", "minimum": 1 },
+              "average_score": { "type": "number" },
+              "fallback_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "retry_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "invalid_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "average_latency_ms": { "type": "number", "minimum": 0 },
+              "category_scores": { "$ref": "#/$defs/categoryScores" }
+            }
+          }
+        },
+        "category_breakdown": { "type": "object", "additionalProperties": { "$ref": "#/$defs/categoryScores" } },
+        "failed_by_model": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } }
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -50,6 +80,18 @@
       "required": ["total", "label", "breakdown"],
       "properties": {
         "total": { "type": "number", "minimum": 0 },
+        "scoring_version": { "type": "string" },
+        "interpretation": { "type": "string" },
+        "legality_errors": { "type": "array", "items": { "type": "string" } },
+        "communication": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["criterion_id", "passed"],
+            "properties": { "criterion_id": { "type": "string" }, "passed": { "type": "boolean" } }
+          }
+        },
         "label": {
           "type": "string",
           "enum": ["preferred", "acceptable", "bad", "invalid"]

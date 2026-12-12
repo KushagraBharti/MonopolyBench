@@ -1,0 +1,19 @@
+{
+  "schema_version": "v1",
+  "run_id": "micro-vermont-example",
+  "suite_id": "micro-v1",
+  "scenario_id": "buy-or-auction-vermont-light-blue-tempo-01",
+  "category": "BUY_OR_AUCTION",
+  "model": { "openrouter_model_id": "test/model", "model_display_name": "Example" },
+  "prompt_condition": "live_game",
+  "outcome": {
+    "action": { "schema_version": "v1", "decision_id": "vermont-d1", "action": "buy_property", "args": {} },
+    "retry_used": false, "fallback_used": false, "fallback_reason": null, "latency_ms": 79
+  },
+  "score": {
+    "total": 1, "label": "preferred", "scoring_version": "action_only_v2",
+    "interpretation": "single_fixture_action_quality_not_realized_game_outcome",
+    "communication": [{ "criterion_id": "public", "passed": false }],
+    "breakdown": [{ "criterion_id": "buy", "points": 1, "max_points": 1, "passed": true, "message": "Buy Vermont Avenue." }]
+  }
+}
