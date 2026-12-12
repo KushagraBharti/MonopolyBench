@@ -1,91 +1,53 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { getApiBaseUrl } from '@/net/ws';
+import { readJson } from '@/net/http';
 import { useGameStore } from '@/state/store';
 import { cn } from '@/components/ui/cn';
 
+type Control = 'start' | 'stop' | 'pause' | 'resume';
+
 export const GameControls = () => {
-  const [loadingAction, setLoadingAction] = useState<null | 'start' | 'stop' | 'pause' | 'resume'>(null);
-  const [pendingStart, setPendingStart] = useState(false);
-  const [pendingResume, setPendingResume] = useState(false);
+  const [pending, setPending] = useState<Control | null>(null);
+  const [error, setError] = useState('');
   const [maxTurns, setMaxTurns] = useState(50);
-  const pendingStartRef = useRef(false);
-  const pendingResumeRef = useRef(false);
-  const runStatus = useGameStore((state) => state.runStatus);
-  const setRunStatus = useGameStore((state) => state.setRunStatus);
-  const resetLogs = useGameStore((state) => state.resetLogs);
-  const apiBase = getApiBaseUrl();
+  const { running: isRunning, paused: isPaused, runId } = useGameStore((state) => state.runStatus);
+  const isLoading = pending !== null;
 
-  const handleStart = async () => {
-    if (loadingAction || pendingStartRef.current || pendingResumeRef.current || runStatus.running) return;
-    pendingStartRef.current = true;
-    setPendingStart(true);
-    setLoadingAction('start');
+  const control = async (action: Control) => {
+    if (isLoading) return;
+    setPending(action);
+    setError('');
     try {
-      await fetch(`${apiBase}/run/start`, {
+      const response = await fetch(`${getApiBaseUrl()}/run/${action}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ max_turns: maxTurns }),
+        ...(action === 'start' && {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ max_turns: maxTurns }),
+        }),
       });
-    } catch (e) {
-      console.error(e);
-      alert('Failed to start run');
+      // HTTP errors are resolved fetches. Keep the board and controls intact
+      // until the server confirms the requested state change.
+      const result = await readJson<{ run_id?: string; ok?: boolean }>(response);
+      const state = useGameStore.getState();
+      if (action === 'start') {
+        if (!result.run_id) throw new Error('The server did not confirm the new run.');
+        state.setRunStatus({ runId: result.run_id, running: true, paused: false });
+      } else if (!result.ok) {
+        throw new Error(`The server did not confirm ${action}.`);
+      } else if (state.runStatus.runId === runId) {
+        if (action === 'stop') {
+          state.resetLogs();
+          state.setRunStatus({ running: false, paused: false });
+        } else {
+          state.setRunStatus({ paused: action === 'pause' });
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to ${action} run.`);
     } finally {
-      setLoadingAction(null);
-      pendingStartRef.current = false;
-      setPendingStart(false);
+      setPending(null);
     }
   };
-
-  const handleStop = async () => {
-    if (loadingAction || pendingStartRef.current || pendingResumeRef.current) return;
-    setLoadingAction('stop');
-    resetLogs();
-    setRunStatus({ running: false, paused: false });
-    try {
-      await fetch(`${apiBase}/run/stop`, { method: 'POST' });
-    } catch (e) {
-      console.error(e);
-      alert('Failed to stop run');
-    } finally {
-      setLoadingAction(null);
-    }
-  };
-
-  const handlePause = async () => {
-    if (loadingAction || pendingStartRef.current || pendingResumeRef.current || !runStatus.running || runStatus.paused) return;
-    setLoadingAction('pause');
-    try {
-      await fetch(`${apiBase}/run/pause`, { method: 'POST' });
-      setRunStatus({ paused: true });
-    } catch (e) {
-      console.error(e);
-      alert('Failed to pause run');
-    } finally {
-      setLoadingAction(null);
-    }
-  };
-
-  const handleResume = async () => {
-    if (loadingAction || pendingStartRef.current || pendingResumeRef.current || !runStatus.running || !runStatus.paused) return;
-    pendingResumeRef.current = true;
-    setPendingResume(true);
-    setLoadingAction('resume');
-    try {
-      await fetch(`${apiBase}/run/resume`, { method: 'POST' });
-      setRunStatus({ paused: false });
-    } catch (e) {
-      console.error(e);
-      alert('Failed to resume run');
-    } finally {
-      setLoadingAction(null);
-      pendingResumeRef.current = false;
-      setPendingResume(false);
-    }
-  };
-
-  const isRunning = runStatus.running;
-  const isPaused = runStatus.paused;
-  const isLoading = loadingAction !== null || pendingStart || pendingResume;
 
   return (
     <div className="flex flex-col gap-1.5">
@@ -106,7 +68,7 @@ export const GameControls = () => {
       </label>
       <div className="flex items-center gap-1.5">
         <button
-          onClick={handleStart}
+          onClick={() => void control('start')}
           disabled={isLoading || isRunning}
           className={cn(
             "brutal-btn flex-1 text-[10px] px-2 py-1.5 rounded-[2px]",
@@ -115,11 +77,11 @@ export const GameControls = () => {
               : "bg-neo-black text-white hover:bg-neutral-800"
           )}
         >
-          {isRunning ? 'LIVE' : 'START'}
+          {pending === 'start' ? 'STARTING…' : isRunning ? 'LIVE' : 'START'}
         </button>
 
         <button
-          onClick={isPaused ? handleResume : handlePause}
+          onClick={() => void control(isPaused ? 'resume' : 'pause')}
           disabled={isLoading || !isRunning}
           className={cn(
             'brutal-btn flex-1 text-[10px] px-2 py-1.5 rounded-[2px] disabled:opacity-40 disabled:cursor-not-allowed',
@@ -130,13 +92,14 @@ export const GameControls = () => {
         </button>
 
         <button
-          onClick={handleStop}
+          onClick={() => void control('stop')}
           disabled={isLoading || !isRunning}
           className="brutal-btn text-[10px] px-2 py-1.5 rounded-[2px] bg-white hover:bg-red-50 disabled:opacity-40 disabled:cursor-not-allowed text-neo-red border-neo-red/60 hover:border-neo-red"
         >
-          STOP
+          {pending === 'stop' ? 'STOPPING…' : 'STOP'}
         </button>
       </div>
+      {error ? <p role="alert" className="text-xs break-words text-red-800">{error}</p> : null}
     </div>
   );
 };

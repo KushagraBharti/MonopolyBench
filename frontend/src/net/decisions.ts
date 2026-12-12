@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from '@/net/ws';
+import { readJson } from './http';
 import { cloudRequest } from '@/net/jobs';
 import { hasFinalAction } from '@/domain/decisionOutcome';
 
@@ -57,10 +58,7 @@ export const fetchDecisionList = async (
   const base = getApiBaseUrl();
   const params = typeof limit === 'number' ? `?limit=${limit}` : '';
   const res = await fetch(`${base}/runs/${encodeURIComponent(runId)}/decisions${params}`);
-  if (!res.ok) {
-    throw new Error(`Failed to load decisions (${res.status})`);
-  }
-  const data = (await res.json()) as { decisions: DecisionSummary[] };
+  const data = await readJson<{ decisions: DecisionSummary[] }>(res);
   return data.decisions ?? [];
 };
 
@@ -88,8 +86,7 @@ export const fetchDecisionBundle = async (
   const res = await fetch(
     `${base}/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(decisionId)}`
   );
-  if (!res.ok) {
-    throw new Error(`Failed to load decision bundle (${res.status})`);
-  }
-  return (await res.json()) as DecisionBundle;
+  const bundle = await readJson<DecisionBundle>(res);
+  if (bundle.decision_id !== decisionId) throw new Error('The server returned a different decision.');
+  return bundle;
 };

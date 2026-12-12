@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from '@/net/ws';
+import { readJson } from './http';
 import type {
   BatchArtifact,
   BatchArtifactIndex,
@@ -57,13 +58,8 @@ export const normalizeReplayStep = (step: LegacyReplayStep): ReplayStep => ({
   payload: step.payload ?? step.event?.payload ?? {},
 });
 
-const apiGet = async <T>(path: string): Promise<T> => {
-  const res = await fetch(`${getApiBaseUrl()}${path}`);
-  if (!res.ok) {
-    throw new Error(`Request failed (${res.status})`);
-  }
-  return (await res.json()) as T;
-};
+const apiGet = async <T>(path: string): Promise<T> =>
+  readJson<T>(await fetch(`${getApiBaseUrl()}${path}`));
 
 const apiPost = async <T>(path: string, body: unknown): Promise<T> => {
   const res = await fetch(`${getApiBaseUrl()}${path}`, {
@@ -71,10 +67,7 @@ const apiPost = async <T>(path: string, body: unknown): Promise<T> => {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  if (!res.ok) {
-    throw new Error(`Request failed (${res.status})`);
-  }
-  return (await res.json()) as T;
+  return readJson<T>(res);
 };
 
 export const fetchRuns = (): Promise<RunList> => apiGet('/runs');
