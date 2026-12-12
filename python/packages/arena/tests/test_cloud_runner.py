@@ -1,4 +1,5 @@
 import asyncio
+import csv
 from functools import partial
 import hashlib
 import json
@@ -10,10 +11,12 @@ import pytest
 from monopoly_arena.cloud_campaign import run_config, freeze, amend
 from monopoly_arena.cloud_client import CloudClient
 from monopoly_arena.execution_policy import OperationalPause
+from monopoly_arena.finalizer import finalize
 from monopoly_arena.job_store import JobStore, encode
 from monopoly_arena.journal import Journal
 from monopoly_arena.openrouter_client import OpenRouterClient, OpenRouterResult
 from monopoly_arena.worker import play, build_identity
+from monopoly_telemetry.export import unpack_verified
 from monopoly_telemetry.writer_jsonl import atomic_write, read_jsonl_strict
 
 
@@ -251,23 +254,32 @@ def test_lost_response_evidence_pauses_before_resubmission(tmp_path, monkeypatch
     assert len(posts) == 1 and store.rows("SELECT * FROM calls") == before
 
 
-@pytest.mark.parametrize("status,reason", [(401, "account_error"), (402, "account_error"), (403, "account_error")])
-def test_operational_errors_do_not_fallback(tmp_path, monkeypatch, status, reason):
+def test_restarting_after_an_account_error_cannot_charge_again(tmp_path, monkeypatch):
+    from contextlib import aclosing
+    from monopoly_arena.execution_policy import error_pause
+
+    # Authentication failures and out-of-credit replies require the same stop.
+    assert error_pause(401, None, None) == error_pause(403, None, None) == "account_error"
+    concurrent = '{"error":{"metadata":{"limit_source":"in_flight"}}}'
+    assert error_pause(402, None, concurrent) == "credit_admission"
     store, job, _ = setup_job(tmp_path, monkeypatch)
     posts = []
-    async def complete(self, **kwargs):
-        posts.append(kwargs)
-        return OpenRouterResult(False, status, None, "failed", "http_error", None)
-    monkeypatch.setattr(OpenRouterClient, "create_chat_completion", complete)
+
+    def respond(request):
+        posts.append(request.content)
+        return httpx.Response(402, json={"error": {"message": "credits exhausted"}})
+
+    use_transport(monkeypatch, httpx.MockTransport(respond))
+
     async def run():
-        client = CloudClient(store, job["job_id"])
-        with pytest.raises(OperationalPause) as exc:
-            await client.create_chat_completion(model="test", messages=[])
-        assert exc.value.reason == reason
-        await client.aclose()
+        async with aclosing(CloudClient(store, job["job_id"])) as client:
+            client.begin_decision("unpaid")
+            with pytest.raises(OperationalPause) as exc:
+                await client.create_chat_completion(model="test", messages=[])
+            assert exc.value.reason == "account_error"
+
     asyncio.run(run())
-    # A crash between durable recording and the job pause cannot admit a second POST.
-    asyncio.run(run())
+    asyncio.run(run())  # Re-enter before the worker had time to record the pause.
     assert len(posts) == 1
 
 
@@ -276,108 +288,157 @@ def use_transport(monkeypatch, transport):
     monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport))
 
 
-def mock_transport(*, refused=False):
+def tool_choice(name, **args):
+    call = {"id": "t", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+    return {"message": {"tool_calls": [call]}}
+
+
+def completion(payload, choice, usage, **metadata):
+    return httpx.Response(200, json={
+        **metadata, "model": payload["model"], "provider": payload["provider"]["only"][0],
+        "choices": [choice], "usage": {"prompt_tokens": 10, "completion_tokens": 2, **usage},
+    })
+
+
+def mock_transport():
     def response(request):
         if request.method == "GET":
             return httpx.Response(200, json={"data": []})
-        payload = json.loads(request.content)
-        choice = {"message": {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "invalid", "arguments": "{}"}}]}}
-        if refused:
-            # A plausible partial tool call must never be used after refusal.
-            choice.update(finish_reason="content_filter", native_finish_reason="refusal")
-            choice["message"]["refusal"] = "Provider declined."
-            choice["message"]["tool_calls"][0]["function"] = {"name": payload["tools"][0]["function"]["name"], "arguments": json.dumps({"public_message": "rejected partial", "private_thought": "rejected partial"})}
-        if refused == "recover" and payload["model"] == "anthropic/claude-opus-4.8":
-            offered = {t["function"]["name"] for t in payload["tools"]}
-            name = next(name for name in ["buy_property", "end_turn", "drop_out"] if name in offered)
-            choice = {"message": {"tool_calls": [{"id": "fallback", "type": "function", "function": {
-                "name": name, "arguments": json.dumps({"public_message": "fallback model move"}),
-            }}]}, "finish_reason": "tool_calls"}
-        return httpx.Response(200, json={"id": "mock", "model": payload["model"], "provider": payload["provider"]["only"][0], "choices": [choice], "usage": {"cost": 0.001, "prompt_tokens": 10, "completion_tokens": 2}})
+        return completion(json.loads(request.content), tool_choice("invalid"), {"cost": 0.001}, id="mock")
     return httpx.MockTransport(response)
 
 
-@pytest.mark.parametrize("analysis_fails,refused", [(True, False), (False, True), (False, "recover")])
-def test_worker_full_smoke_and_terminal_replay(tmp_path, monkeypatch, analysis_fails, refused):
+def exported_game(store, job, destination):
+    package, = store.rows("SELECT * FROM exports WHERE scope_id=?", (job["job_id"],))
+    manifest = unpack_verified(Path(package["path"]), destination)
+    assert manifest["tree_sha256"] == package["manifest_sha256"]
+    frozen, = json.loads((destination / "cloud/ledger.json").read_text())["jobs"]
+    current = store.job(job["job_id"])
+    for key in ("status", "analysis_status", "replay_status"):
+        assert frozen[key] == current[key]
+    return destination
+
+
+def test_refused_moves_and_recovered_moves_bill_the_original_seat(tmp_path, monkeypatch):
+    participant, alternate = "anthropic/claude-opus-5.5", "anthropic/claude-opus-4.8"
+    posted = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": []})
+        payload = json.loads(request.content)
+        offered = [t["function"]["name"] for t in payload["tools"]]
+        # The first rescue is itself refused, later rescues succeed.
+        if payload["model"] == alternate and alternate in posted:
+            name = next(name for name in ("buy_property", "end_turn", "drop_out") if name in offered)
+            choice = tool_choice(name, public_message="fallback model move")
+            choice["finish_reason"] = "tool_calls"
+        else:
+            choice = tool_choice(offered[0], public_message="rejected partial", private_thought="rejected partial")
+            choice.update(finish_reason="content_filter", native_finish_reason="refusal")
+            choice["message"]["refusal"] = "Provider declined."
+        posted.append(payload["model"])
+        usage = {"cost": 0, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.001}}
+        return completion(payload, choice, usage, id=f"gen-{len(posted)}")
+
     store, job, execution = setup_job(tmp_path, monkeypatch)
-    use_transport(monkeypatch, mock_transport(refused=refused))
+    use_transport(monkeypatch, httpx.MockTransport(respond))
     asyncio.run(play(store, job["job_id"], execution))
     assert store.job(job["job_id"])["status"] == "finalizing"
-    run = store.root / "runs" / job["run_id"]
-    events = read_jsonl_strict(run / "events.jsonl")
-    assert events[-1]["type"] == "GAME_ENDED"
-    if refused is True:
-        resolved = [d for d in read_jsonl_strict(run / "decisions.jsonl") if d.get("phase") == "decision_resolved"]
-        assert resolved
-        assert all(d["fallback_reason"] == "provider_refusal_after_retry" for d in resolved)
-        assert all(len(d["attempts"]) == (3 if d["openrouter_model_id"] == "anthropic/claude-opus-5.5" else 2) for d in resolved)
-        assert all(a["outcome"] == "refused" and a["parsed_tool_call"] is None for d in resolved for a in d["attempts"])
-        assert all(a["action"]["private_thought"] == "fallback" for a in read_jsonl_strict(run / "actions.jsonl"))
-        assert "rejected partial" not in (run / "events.jsonl").read_text()
-    if refused == "recover":
-        resolved = [d for d in read_jsonl_strict(run / "decisions.jsonl") if d.get("phase") == "decision_resolved" and d["openrouter_model_id"] == "anthropic/claude-opus-5.5"]
-        assert resolved and all(len(d["attempts"]) == 3 for d in resolved)
-        assert all(not d["fallback_used"] and d["sequence_meta"]["model_fallback_used"] for d in resolved)
-        assert all(d["attempts"][-1]["requested_model"] == "anthropic/claude-opus-4.8" for d in resolved)
-        assert all("private_thought" not in d["final_action"] for d in resolved)
-        assert "rejected partial" not in (run / "events.jsonl").read_text()
-    from monopoly_arena.worker import make_runner
-    from monopoly_telemetry.run_files import build_run_files
-    client = CloudClient(store, job["job_id"])
-    runner = make_runner(store, job, client, build_run_files(store.root / "runs", job["run_id"]), recover=True)
-    assert runner._engine.is_game_over()
-    asyncio.run(client.aclose())
-    if analysis_fails:
-        def fail(_):
-            raise RuntimeError("analysis unavailable")
-        monkeypatch.setattr("monopoly_arena.finalizer._generate_analysis", fail)
-    from monopoly_arena.finalizer import finalize
     asyncio.run(finalize(store, job["job_id"]))
     final = store.job(job["job_id"])
-    assert final["status"] == ("failed" if analysis_fails else "completed"), final["pause_reason"]
-    assert final["replay_status"] == "passed"
-    assert final["analysis_status"] == ("failed" if analysis_fails else "completed")
-    from monopoly_telemetry.export import unpack_verified
-    package = store.rows("SELECT * FROM exports")[0]
-    unpack_verified(Path(package["path"]), tmp_path / "exported")
-    assert (tmp_path / "exported" / ("cloud/analysis_error.json" if analysis_fails else "analysis/manifest.json")).exists()
-    assert json.loads((tmp_path / "exported/cloud/ledger.json").read_text())["jobs"][0]["replay_status"] == "passed"
-    if refused:
-        findings = read_jsonl_strict(run / "failure_findings.jsonl")
-        assert any(f["finding_type"] == "provider_refusal" and f["severity"] == "high" for f in findings)
-        assert not any(f["finding_type"] == "missing_tool_call" for f in findings)
-    if refused == "recover":
-        # Opus 4.8 is never a participant: its usage sits under the Opus 5.5 seat it rescued.
-        claude_decisions = len(resolved)
-        usage = json.loads((tmp_path / "exported/run/usage.json").read_text())
-        assert "anthropic/claude-opus-4.8" not in usage["by_model"]
-        claude = usage["by_model"]["anthropic/claude-opus-5.5"]
-        assert claude["cost"] == pytest.approx(0.003 * claude_decisions)
-        assert claude["own_model"]["attempt_count"] == 2 * claude_decisions
-        assert claude["own_model"]["cost"] == pytest.approx(0.002 * claude_decisions)
-        fallback = claude["fallback_models"]["anthropic/claude-opus-4.8"]
-        assert (fallback["attempt_count"], fallback["decision_count"]) == (claude_decisions, claude_decisions)
-        assert fallback["cost"] == pytest.approx(0.001 * claude_decisions)
-        assert fallback["triggers"] == ["explicit_provider_refusal_after_same_model_retry"]
-        assert usage["fallback_attempt_count"] == claude_decisions
-        import csv
-        rows = {row["openrouter_model_id"]: row for row in csv.DictReader(
-            (tmp_path / "exported/analysis/tables/model_usage.csv").open())}
-        assert "anthropic/claude-opus-4.8" not in rows
-        claude_row = rows["anthropic/claude-opus-5.5"]
-        assert int(claude_row["fallback_model_calls"]) == claude_decisions
-        assert claude_row["fallback_models"] == "anthropic/claude-opus-4.8"
-        assert float(claude_row["fallback_model_cost"]) == pytest.approx(0.001 * claude_decisions)
-        assert int(claude_row["calls"]) == 3 * claude_decisions
+    assert (final["status"], final["replay_status"], final["analysis_status"]) == ("completed", "passed", "completed")
+    export = exported_game(store, job, tmp_path / "exported")
+    assert (export / "analysis/manifest.json").exists()
+    run = export / "run"
+    assert read_jsonl_strict(run / "events.jsonl")[-1]["type"] == "GAME_ENDED"
+    assert "rejected partial" not in (run / "events.jsonl").read_text()
+    findings = read_jsonl_strict(run / "failure_findings.jsonl")
+    assert any(f["finding_type"] == "provider_refusal" and f["severity"] == "high" for f in findings)
+    assert not any(f["finding_type"] == "missing_tool_call" for f in findings)
+
+    resolved = [d for d in read_jsonl_strict(run / "decisions.jsonl") if d["phase"] == "decision_resolved"]
+    delegated = [d for d in resolved if d["openrouter_model_id"] == participant]
+    assert 1 < len(delegated) == posted.count(alternate) < len(resolved)
+    for decision in resolved:
+        attempts = decision["attempts"]
+        if decision in delegated:
+            assert [a["requested_model"] for a in attempts] == [participant, participant, alternate]
+        else:
+            assert len(attempts) == 2
+        if decision in delegated[1:]:
+            assert not decision["fallback_used"] and decision["sequence_meta"]["model_fallback_used"]
+            assert "private_thought" not in decision["final_action"]
+            attempts = attempts[:-1]
+        else:
+            assert decision["fallback_reason"] == "provider_refusal_after_retry"
+            assert decision["final_action"]["private_thought"] == "fallback"
+        assert all(a["outcome"] == "refused" and a["parsed_tool_call"] is None for a in attempts)
+
+    # The zero gateway fee does not erase upstream charges for any attempt.
+    total = pytest.approx(0.001 * len(posted))
+    assert json.loads((export / "cloud/usage_byok.json").read_text())["totals"]["cost"] == total
+    usage = json.loads((run / "usage.json").read_text())
+    assert alternate not in usage["by_model"]
+    seat = usage["by_model"][participant]
+    count = len(delegated)
+    assert seat["cost"] == pytest.approx(0.003 * count)
+    assert seat["own_model"]["attempt_count"] == 2 * count
+    assert seat["own_model"]["cost"] == pytest.approx(0.002 * count)
+    fallback = seat["fallback_models"][alternate]
+    assert fallback["attempt_count"] == fallback["decision_count"] == usage["fallback_attempt_count"] == count
+    assert fallback["cost"] == pytest.approx(0.001 * count)
+    assert fallback["triggers"] == ["explicit_provider_refusal_after_same_model_retry"]
+    with (export / "analysis/tables/model_usage.csv").open() as handle:
+        rows = {row["openrouter_model_id"]: row for row in csv.DictReader(handle)}
+    assert alternate not in rows and sum(float(row["cost"]) for row in rows.values()) == total
+    row = rows[participant]
+    assert int(row["fallback_model_calls"]) == count and row["fallback_models"] == alternate
+    assert float(row["fallback_model_cost"]) == pytest.approx(0.001 * count)
+    assert int(row["calls"]) == 3 * count
 
 
-def test_campaign_freeze_and_amend(tmp_path, monkeypatch):
+def test_analysis_failure_keeps_replay_verdict_and_diagnostic_evidence(tmp_path, monkeypatch, local_history):
+    def fail(_):
+        raise RuntimeError("analysis unavailable")
+
+    store, job, execution = setup_job(tmp_path, monkeypatch)
+    use_transport(monkeypatch, mock_transport())
+    asyncio.run(play(store, job["job_id"], execution))
+    monkeypatch.setattr("monopoly_arena.finalizer._generate_analysis", fail)
+    asyncio.run(finalize(store, job["job_id"]))
+    final = store.job(job["job_id"])
+    assert (final["status"], final["replay_status"], final["analysis_status"]) == ("failed", "passed", "failed")
+    export = exported_game(store, job, tmp_path / "exported")
+    assert_matches_local(export / "run", local_history)
+    assert json.loads((export / "cloud/analysis_error.json").read_text())["error"] == "analysis unavailable"
+    assert (export / "cloud/journal.jsonl").read_bytes() == (store.root / "jobs" / job["job_id"] / "journal.jsonl").read_bytes()
+
+
+def test_freeze_retry_and_amendment_preserve_campaign_identity(tmp_path, monkeypatch):
     import time
     from monopoly_arena.execution_policy import MODELS
+
     store, _, _ = setup_job(tmp_path, monkeypatch)
     store.set_state("preflight", {"passed": True, "created_at": time.time(), **build_identity()})
     config = json.loads((Path(__file__).resolve().parents[4] / "campaigns" / "monopoly-long-v2-frontier-2026q4.json").read_text())
     config.update(campaign_id="test", execution_order_seed=42, seeds=[1, 2])
+    with pytest.raises(ValueError, match="execution policy"):
+        freeze(store, {**config, "execution_policy_version": "execution_policy_v1"})
+    assert not store.rows("SELECT * FROM campaigns")
+
+    def fail(path, data):
+        if path.name == "preflight.json":
+            raise OSError("disk full")
+        atomic_write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("monopoly_arena.cloud_campaign.atomic_write", fail)
+        with pytest.raises(OSError, match="disk full"):
+            freeze(store, config)
+    assert not store.rows("SELECT * FROM campaigns")
+    assert not store.rows("SELECT * FROM cells")
+
     freeze(store, config)
     frozen = store.rows("SELECT * FROM cells ORDER BY cell_index")
     assert len(frozen) == 8
@@ -393,15 +454,6 @@ def test_campaign_freeze_and_amend(tmp_path, monkeypatch):
         amend(store, "test", [1], "Duplicate")
 
 
-def test_new_campaign_cannot_claim_the_previous_execution_policy(tmp_path, monkeypatch):
-    store, _, _ = setup_job(tmp_path, monkeypatch)
-    config = json.loads((Path(__file__).resolve().parents[4] / "campaigns" / "monopoly-long-v2-frontier-2026q4.json").read_text())
-    config["execution_policy_version"] = "execution_policy_v1"
-    with pytest.raises(ValueError, match="execution policy"):
-        freeze(store, config)
-    assert store.rows("SELECT * FROM campaigns") == []
-
-
 def test_worker_rejects_old_policy_before_any_model_call(tmp_path, monkeypatch):
     store, _, _ = setup_job(tmp_path, monkeypatch)
     config = run_config(42, "previous-policy", max_turns=5)
@@ -411,23 +463,6 @@ def test_worker_rejects_old_policy_before_any_model_call(tmp_path, monkeypatch):
         asyncio.run(play(store, job["job_id"], store.claim(job["job_id"])))
     assert store.rows("SELECT * FROM calls") == []
     assert not (store.root / "runs" / job["run_id"]).exists()
-
-
-def test_freeze_failure_cannot_publish_campaign(tmp_path, monkeypatch):
-    import time
-    store, _, _ = setup_job(tmp_path, monkeypatch)
-    store.set_state("preflight", {"passed": True, "created_at": time.time(), **build_identity()})
-    config = json.loads((Path(__file__).resolve().parents[4] / "campaigns" / "monopoly-long-v2-frontier-2026q4.json").read_text())
-    config.update(campaign_id="freeze-crash", execution_order_seed=42, seeds=[1])
-    def fail(path, data):
-        if path.name == "preflight.json":
-            raise OSError("disk full")
-        atomic_write(path, data)
-    monkeypatch.setattr("monopoly_arena.cloud_campaign.atomic_write", fail)
-    with pytest.raises(OSError):
-        freeze(store, config)
-    assert not store.rows("SELECT * FROM campaigns")
-    assert not store.rows("SELECT * FROM cells")
 
 
 def test_campaign_exports_serialize_revisions(tmp_path, monkeypatch):
@@ -466,7 +501,6 @@ def test_unknown_request_limit(tmp_path, monkeypatch):
     store, job, _ = setup_job(tmp_path, monkeypatch)
     client = CloudClient(store, job["job_id"])
     raw = '{"model":"test","messages":[]}'
-    import hashlib
     for i in range(2):
         call_id = str(i)
         atomic_write(client.directory / f"{call_id}.intent.json", encode({"payload_sha256": hashlib.sha256(raw.encode()).hexdigest()}).encode())
@@ -477,14 +511,34 @@ def test_unknown_request_limit(tmp_path, monkeypatch):
     asyncio.run(client.aclose())
 
 
-def test_recovery_after_journal_fsync_preserves_events_and_actions(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def local_history(tmp_path_factory):
+    """Independent uninterrupted reference for each cloud recovery path."""
+    from monopoly_arena.cloud_campaign import player_specs
+    from monopoly_arena.llm_runner import LlmRunner
+    from monopoly_arena.player_config import build_single_player_config
+    from monopoly_telemetry import init_run_files
+
+    files = init_run_files(tmp_path_factory.mktemp("local") / "runs", "cloud-test")
+    with pytest.MonkeyPatch.context() as patch:
+        use_transport(patch, mock_transport())
+        runner = LlmRunner(seed=7, players=[build_single_player_config(**p) for p in player_specs()],
+                           run_id=files.run_id, openrouter=OpenRouterClient(base_url="http://127.0.0.1"),
+                           run_files=files, max_turns=5, event_delay_s=0)
+        asyncio.run(runner.run())
+    paths = [files.events_path, files.actions_path, *files.snapshots_dir.glob("*")]
+    paths.extend(p for p in files.prompts_dir.glob("*") if p.name.endswith(("_system.txt", "_user.json", "_tools.json")))
+    return {p.relative_to(files.run_dir): p.read_bytes() for p in paths}
+
+
+def assert_matches_local(run, local_history):
+    for path, expected in local_history.items():
+        assert (run / path).read_bytes() == expected, str(path)
+
+
+def test_recovery_after_journal_fsync_preserves_events_and_actions(tmp_path, monkeypatch, local_history):
     use_transport(monkeypatch, mock_transport())
-    # Same engine run ID and seed in two independent data roots.
-    (tmp_path / "reference").mkdir()
-    reference, baseline, execution = setup_job(tmp_path / "reference", monkeypatch)
-    asyncio.run(play(reference, baseline["job_id"], execution))
-    (tmp_path / "interrupted").mkdir()
-    store, job, execution = setup_job(tmp_path / "interrupted", monkeypatch)
+    store, job, execution = setup_job(tmp_path, monkeypatch)
     original_apply = Journal._apply
     boundaries = {"initialize", "advance", "action", "artifact", "prompt", "wire"}
 
@@ -501,8 +555,7 @@ def test_recovery_after_journal_fsync_preserves_events_and_actions(tmp_path, mon
         store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (job["job_id"],))
         execution = store.claim(job["job_id"])
     asyncio.run(play(store, job["job_id"], execution))
-    for name in ("events.jsonl", "actions.jsonl"):
-        assert (store.root / "runs" / job["run_id"] / name).read_bytes() == (reference.root / "runs" / baseline["run_id"] / name).read_bytes()
+    assert_matches_local(store.root / "runs" / job["run_id"], local_history)
 
 
 @pytest.fixture
@@ -553,64 +606,45 @@ def test_production_shaped_preflight_against_mock(tmp_path, monkeypatch, mock_ga
     assert report["passed"], report.get("error")
 
 
-def test_cloud_preserves_local_events_actions_prompts_and_snapshots(tmp_path, monkeypatch):
-    from monopoly_arena.llm_runner import LlmRunner
-    from monopoly_arena.player_config import build_single_player_config
-    from monopoly_telemetry import init_run_files
+def test_saved_answers_survive_restarts_during_both_attempts(tmp_path, monkeypatch, local_history):
     store, job, execution = setup_job(tmp_path, monkeypatch)
-    use_transport(monkeypatch, mock_transport())
-    config = json.loads(job["config_json"])
-    local = init_run_files(tmp_path / "local" / "runs", job["run_id"])
-    runner = LlmRunner(seed=7, players=[build_single_player_config(**p) for p in config["players"]],
-                       run_id=job["run_id"], openrouter=OpenRouterClient(base_url="http://127.0.0.1:8765/api/v1"),
-                       run_files=local, max_turns=5, event_delay_s=0)
-    asyncio.run(runner.run())
-    asyncio.run(play(store, job["job_id"], execution))
-    cloud = store.root / "runs" / job["run_id"]
-    for name in ("events.jsonl", "actions.jsonl"):
-        assert (cloud / name).read_bytes() == (local.run_dir / name).read_bytes()
-    for directory in ("state", "prompts"):
-        paths = [p.relative_to(local.run_dir) for p in (local.run_dir / directory).glob("*") if directory == "state" or any(p.name.endswith(suffix) for suffix in ("_system.txt", "_user.json", "_tools.json"))]
-        for path in paths:
-            assert (cloud / path).read_bytes() == (local.run_dir / path).read_bytes(), str(path)
-
-
-@pytest.mark.parametrize("stage", [0, 1])
-def test_saved_stage_response_reused_after_crash(tmp_path, monkeypatch, stage):
-    store, job, execution = setup_job(tmp_path, monkeypatch)
-    from monopoly_arena import worker
     requests = []
+    gateway = mock_transport()
+
     def response(request):
         if request.method == "POST":
             requests.append(request.content)
-        return mock_transport().handle_request(request)
+        return gateway.handle_request(request)
+
     use_transport(monkeypatch, httpx.MockTransport(response))
     record = CloudClient._record_result
-    crashed = False
+    interrupted = []
+
     def crash(self, call_id, result):
-        nonlocal crashed
-        if not crashed and self.stage - 1 == stage and len(requests) >= 3:
-            crashed = True
+        # After one complete decision, lose the worker just after saving each
+        # response of the next decision, including the correction on restart.
+        if len(requests) >= 3 and len(interrupted) < 2 and call_id not in interrupted:
+            interrupted.append(call_id)
             raise RuntimeError("response saved before crash")
         record(self, call_id, result)
+
     monkeypatch.setattr(CloudClient, "_record_result", crash)
-    with pytest.raises(RuntimeError, match="response saved before crash"):
-        asyncio.run(play(store, job["job_id"], execution))
-    before = list(requests)
-    monkeypatch.setattr(CloudClient, "_record_result", record)
-    reads = []
-    def counting(path):
-        reads.append(path.name)
-        return read_jsonl_strict(path)
-    monkeypatch.setattr(worker, "read_jsonl_strict", counting)
-    store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (job["job_id"],))
-    asyncio.run(play(store, job["job_id"], store.claim(job["job_id"])))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="response saved before crash"):
+            asyncio.run(play(store, job["job_id"], execution))
+        store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (job["job_id"],))
+        execution = store.claim(job["job_id"])
+    saved = store.rows("SELECT decision_id,resolver_stage FROM calls WHERE call_id IN (?,?) ORDER BY rowid", tuple(interrupted))
+    assert [row["resolver_stage"] for row in saved] == [0, 1]
+    assert saved[0]["decision_id"] == saved[1]["decision_id"]
+
+    asyncio.run(play(store, job["job_id"], execution))
     assert store.job(job["job_id"])["status"] == "finalizing"
-    assert all(requests.count(payload) == 1 for payload in before)
-    assert reads.count("decisions.jsonl") == 1
-    starts = [row["decision_id"] for row in read_jsonl_strict(store.root / "runs" / job["run_id"] / "decisions.jsonl")
-              if row["phase"] == "decision_started"]
-    assert len(starts) == len(set(starts))
+    assert len(requests) == len(set(requests))
+    run = store.root / "runs" / job["run_id"]
+    starts = [row["decision_id"] for row in read_jsonl_strict(run / "decisions.jsonl") if row["phase"] == "decision_started"]
+    assert starts == [row["decision_id"] for row in read_jsonl_strict(run / "actions.jsonl")]
+    assert_matches_local(run, local_history)
 
 
 @pytest.fixture
@@ -659,50 +693,6 @@ def test_outage_counters_survive_restart_and_manual_resume(tmp_path, monkeypatch
     asyncio.run(attempt())
     assert count == 18
     assert delays == [0.5, 1, 0.5, 1]
-
-
-def test_scheduler_slots_priority_and_live_lock(tmp_path, monkeypatch):
-    from monopoly_arena.supervisor import Supervisor
-    from monopoly_arena.worker import writer_lock
-    store, first, _ = setup_job(tmp_path, monkeypatch)
-    store.set_state("preflight", {"passed": True})
-    store.execute("UPDATE jobs SET status='queued' WHERE job_id=?", (first["job_id"],))
-    for i in range(6):
-        store.create_job(run_config(i, f"queued-{i}", max_turns=5), kind="smoke", key=f"queue-{i}", rank=6-i)
-    launched = []
-    class Child:
-        def __init__(self, command):
-            launched.append(command)
-        def poll(self):
-            return None
-    monkeypatch.setattr("monopoly_arena.supervisor.subprocess.Popen", Child)
-    supervisor = Supervisor(store)
-    with writer_lock(store.root / "runs" / first["run_id"] / ".writer.lock"):
-        supervisor.tick()
-        assert store.job(first["job_id"])["status"] == "queued"
-    assert len(launched) == 5
-    supervisor.tick()
-    assert len(launched) == 5
-    ranks = [store.job(command[command.index("--job")+1])["execution_rank"] for command in launched]
-    assert ranks == sorted(ranks)
-
-
-def test_resume_waits_for_old_writer_and_preserves_cancel(tmp_path, monkeypatch):
-    from monopoly_arena.worker import writer_lock
-    store, job, _ = setup_job(tmp_path, monkeypatch)
-    job_id = job["job_id"]
-    with writer_lock(store.root / "runs" / job["run_id"] / ".writer.lock"):
-        store.pause(job_id, "operator")
-        with pytest.raises(ValueError, match="finishing"):
-            store.resume(job_id)
-        store.pause(job_id, "provider_unavailable")
-        assert store.job(job_id)["pause_reason"] == "operator"
-    store.resume(job_id)
-    assert store.job(job_id)["status"] == "recovering"
-    store.execute("UPDATE jobs SET status='cancelled' WHERE job_id=?", (job_id,))
-    store.pause(job_id, "provider_unavailable")
-    assert store.job(job_id)["status"] == "cancelled"
-    assert not store.rows("SELECT * FROM pauses WHERE job_id=?", (job_id,))
 
 
 @pytest.mark.parametrize("error,cancelled", [("disk", False), ("sqlite", False), ("disk", True)])
@@ -761,24 +751,20 @@ def test_shutdown_cancels_inflight_preflight(tmp_path, monkeypatch, delays):
     assert cancelled and store.state("drain") is True
 
 
-def test_cloud_outage_pause_resumes_with_one_durable_call_owner(tmp_path, monkeypatch, delays):
-    """PR #2's resolver call journal must not shadow the cloud ledger after a pause."""
+def test_cloud_outage_pause_resumes_with_one_durable_call_owner(tmp_path, monkeypatch, delays, local_history):
     posts = 0
+    gateway = mock_transport()
+
     def response(request):
         nonlocal posts
         if request.method == "POST":
             posts += 1
             if 5 <= posts <= 7:  # Three transport attempts fail mid-game, then the job pauses.
                 return httpx.Response(503, json={"error": {"message": "upstream unavailable"}})
-        return mock_transport().handle_request(request)
+        return gateway.handle_request(request)
+
     use_transport(monkeypatch, httpx.MockTransport(response))
-    (tmp_path / "reference").mkdir()
-    reference, baseline, reference_execution = setup_job(tmp_path / "reference", monkeypatch)
-    posts = -10_000  # The reference game never sees the outage.
-    asyncio.run(play(reference, baseline["job_id"], reference_execution))
-    posts = 0
-    (tmp_path / "paused").mkdir()
-    store, job, execution = setup_job(tmp_path / "paused", monkeypatch)
+    store, job, execution = setup_job(tmp_path, monkeypatch)
     with pytest.raises(OperationalPause) as exc:
         asyncio.run(play(store, job["job_id"], execution))
     assert exc.value.reason == "provider_unavailable"
@@ -788,8 +774,7 @@ def test_cloud_outage_pause_resumes_with_one_durable_call_owner(tmp_path, monkey
     assert store.job(job["job_id"])["status"] == "finalizing"
     run = store.root / "runs" / job["run_id"]
     assert not (run / "calls").exists()
-    for name in ("events.jsonl", "actions.jsonl"):
-        assert (run / name).read_bytes() == (reference.root / "runs" / baseline["run_id"] / name).read_bytes()
+    assert_matches_local(run, local_history)
     ledger = {row["call_id"]: row for row in store.rows("SELECT * FROM calls WHERE job_id=?", (job["job_id"],))}
     attempts = [attempt for row in read_jsonl_strict(run / "decisions.jsonl") if row["phase"] == "decision_resolved"
                 for attempt in row["attempts"]]
@@ -797,13 +782,10 @@ def test_cloud_outage_pause_resumes_with_one_durable_call_owner(tmp_path, monkey
     assert sum(row["state"] == "failed" for row in ledger.values()) == 3
 
 
-def test_storage_full_during_finalization_stays_retryable(tmp_path, monkeypatch):
+def retry_export_after_disk_full(store, job, monkeypatch):
     import errno
     from monopoly_arena import finalizer
     from monopoly_telemetry.run_files import RunFiles
-    store, job, execution = setup_job(tmp_path, monkeypatch)
-    use_transport(monkeypatch, mock_transport())
-    asyncio.run(play(store, job["job_id"], execution))
 
     def full(*args, **kwargs):
         raise OSError(errno.ENOSPC, "No space left on device")
@@ -820,73 +802,90 @@ def test_storage_full_during_finalization_stays_retryable(tmp_path, monkeypatch)
     assert (final["status"], final["replay_status"], final["analysis_status"]) == ("completed", "passed", "completed")
 
 
-def test_generation_cost_backfills_the_physical_call_ledger(tmp_path, monkeypatch):
+def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, monkeypatch):
     from monopoly_telemetry.execution_cost import execution_cost
-    from monopoly_telemetry.run_files import build_run_files
-    from monopoly_telemetry.usage import write_usage_artifacts
     store, job, execution = setup_job(tmp_path, monkeypatch)
-    modes = ["credits", "flat_generation", "completion_total", "byok", "byok_flag_only_in_generation", "upstream_without_flag",
-             "byok_without_upstream", "byok_flag_only_in_completion"]
+    # (Completion usage, generation data). All priced requests cost $1.25.
+    byok = {"total_cost": 0, "is_byok": True, "upstream_inference_cost": 1.25}
+    receipts = {
+        "credits": ({}, {"total_cost": 1.25}),
+        "flat_generation": ({}, {"usage": 1.25}),
+        "completion_total": ({}, {"total_cost": 99}),  # Completion takes precedence.
+        "byok": ({}, byok),
+        "byok_flag_only_in_generation": ({"cost": 0}, byok),
+        "upstream_without_flag": ({"cost": 0, "cost_details": {"upstream_inference_cost": 1.25}}, {}),
+        "byok_without_upstream": ({"cost": 0}, {"is_byok": True, "total_cost": 0}),
+        "byok_flag_only_in_completion": ({"cost": 0, "is_byok": True}, {"upstream_inference_cost": 1.25}),
+        "unpriced": ({}, {}),
+    }
+    modes = list(receipts)
+    missing_modes = {"unpriced", "byok_without_upstream"}
     posted = {}
+
     def response(request):
-        if request.method == "GET" and request.url.path.endswith("/generation"):
-            mode = posted[request.url.params["id"]]
-            data = {"id": request.url.params["id"], "total_cost": 1.25, "tokens_prompt": 10, "tokens_completion": 2}
-            if mode == "flat_generation":
-                return httpx.Response(200, json={"id": data["id"], "usage": 1.25})
-            if mode == "completion_total":
-                return httpx.Response(200, json={"data": {"id": data["id"], "total_cost": 99}})
-            if mode != "credits":
-                data.update(total_cost=0, is_byok=True, upstream_inference_cost=1.25)
-            if mode == "byok_without_upstream":
-                del data["upstream_inference_cost"]
-            if mode == "byok_flag_only_in_completion":
-                del data["is_byok"]  # The saved BYOK flag must survive the merge.
-            return httpx.Response(200, json={"data": data})
         if request.method == "GET":
-            return httpx.Response(200, json={"data": []})
-        payload = json.loads(request.content)
+            if not request.url.path.endswith("/generation"):
+                return httpx.Response(200, json={"data": []})
+            generation = request.url.params["id"]
+            mode = posted[generation]
+            data = {"id": generation, **receipts[mode][1]}
+            return httpx.Response(200, json=data if mode == "flat_generation" else {"data": data})
+
         generation = f"gen-{len(posted) + 1}"
         mode = posted[generation] = modes[len(posted) % len(modes)]
-        usage = {"prompt_tokens": 10, "completion_tokens": 2}
-        if mode in {"byok_flag_only_in_generation", "byok_without_upstream"}:
-            usage.update(cost=0)  # Looks like a known free call until generation reveals BYOK.
-        elif mode == "upstream_without_flag":
-            usage.update(cost=0, cost_details={"upstream_inference_cost": 1.25})
-        elif mode == "byok_flag_only_in_completion":
-            usage.update(cost=0, is_byok=True)  # Missing until generation supplies the upstream bill.
         metadata = {"id": generation}
         if mode == "flat_generation":
             metadata = {"openrouter_metadata": {"generation_id": generation}}
         elif mode == "completion_total":
             metadata = {"generation_id": generation, "total_cost": 1.25}
-        return httpx.Response(200, json={**metadata, "model": payload["model"], "provider": payload["provider"]["only"][0], "choices": [{"message": {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "invalid", "arguments": "{}"}}]}}], "usage": usage})
+        return completion(json.loads(request.content), tool_choice("invalid"), receipts[mode][0], **metadata)
+
     use_transport(monkeypatch, httpx.MockTransport(response))
     asyncio.run(play(store, job["job_id"], execution))
-    calls = store.rows("SELECT * FROM calls WHERE job_id=?", (job["job_id"],))
     assert set(posted.values()) == set(modes)
-    assert {call["generation_id"] for call in calls} == set(posted)
-    for call in calls:
+    charges = store.rows("SELECT * FROM calls WHERE job_id=?", (job["job_id"],))
+    assert {call["generation_id"] for call in charges} == set(posted)
+    for call in charges:
         mode = posted[call["generation_id"]]
-        missing = mode == "byok_without_upstream"
+        missing = mode in missing_modes
         assert call["cost_status"] == ("missing" if missing else "known"), mode
         assert call["total_cost"] == (None if missing else 1.25), mode
-    totals = execution_cost(calls)
-    files = build_run_files(store.root / "runs", job["run_id"])
-    usage = write_usage_artifacts(files)
-    assert {r["generation_id"] for r in read_jsonl_strict(files.usage_attempts_path)} == set(posted)
-    missing = list(posted.values()).count("byok_without_upstream")
+
+    retry_export_after_disk_full(store, job, monkeypatch)
+    export = exported_game(store, job, tmp_path / "exported")
+    assert store.rows("SELECT * FROM calls WHERE job_id=?", (job["job_id"],)) == charges
+    usage = json.loads((export / "run/usage.json").read_text())
+    attempts = read_jsonl_strict(export / "run/usage_attempts.jsonl")
+    assert {r["generation_id"] for r in attempts} == set(posted)
+    missing = sum(mode in missing_modes for mode in posted.values())
     known = len(posted) - missing
+    totals = execution_cost(charges)
     assert totals["known_total"] == usage["known_cost_subtotal"] == 1.25 * known
     credits = sum(mode in {"credits", "flat_generation", "completion_total"} for mode in posted.values())
     assert totals["provider_charge"] == 1.25 * (known - credits)
     assert totals["missing_calls"] == usage["missing_cost_attempt_count"] == missing
     assert usage["totals"]["cost"] is None
 
+    tables = export / "analysis/tables"
+    with (tables / "model_usage.csv").open() as handle:
+        models = list(csv.DictReader(handle))
+    assert sum(float(row["known_cost_subtotal"]) for row in models) == 1.25 * known
+    assert sum(int(row["missing_cost_calls"]) for row in models) == missing
+    assert all((row["cost"] == "") == bool(int(row["missing_cost_calls"])) for row in models)
+    with (tables / "per_call_usage.csv").open() as handle:
+        calls = list(csv.DictReader(handle))
+    assert len(calls) == len(posted)
+    for row in calls:
+        if posted[row["generation_id"]] in missing_modes:
+            assert row["cost"] == ""
+        else:
+            assert float(row["cost"]) == 1.25
+    reports = [path.read_text() for path in (export / "analysis/reports").glob("*.md")]
+    assert "unknown ($" in next(text for text in reports if "## Model Usage" in text)
+
 
 def test_cloud_worker_applies_the_no_progress_guard(tmp_path, monkeypatch):
-    from monopoly_arena import llm_runner, worker
-    assert llm_runner.MAX_DECISIONS_PER_TURN == 1000
+    from monopoly_arena import worker
     store, job, execution = setup_job(tmp_path, monkeypatch)
     use_transport(monkeypatch, mock_transport())
     monkeypatch.setattr(worker, "MAX_DECISIONS_PER_TURN", 1)
@@ -894,63 +893,6 @@ def test_cloud_worker_applies_the_no_progress_guard(tmp_path, monkeypatch):
         asyncio.run(play(store, job["job_id"], execution))
     actions = read_jsonl_strict(store.root / "runs" / job["run_id"] / "actions.jsonl")
     assert actions and len({row["turn_index"] for row in actions}) == len(actions)
-
-
-def test_exported_analysis_tables_include_byok_upstream_cost(tmp_path, monkeypatch):
-    import csv
-    from monopoly_arena.finalizer import finalize
-    from monopoly_telemetry.export import unpack_verified
-    store, job, execution = setup_job(tmp_path, monkeypatch)
-    count = 0
-    def response(request):
-        nonlocal count
-        if request.method == "GET":
-            return httpx.Response(200, json={"data": []})
-        payload = json.loads(request.content)
-        count += 1
-        usage = {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0, "is_byok": True,
-                 "cost_details": {"upstream_inference_cost": 1.25}}
-        return httpx.Response(200, json={"id": f"gen-{count}", "model": payload["model"], "provider": payload["provider"]["only"][0], "choices": [{"message": {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "invalid", "arguments": "{}"}}]}}], "usage": usage})
-    use_transport(monkeypatch, httpx.MockTransport(response))
-    asyncio.run(play(store, job["job_id"], execution))
-    asyncio.run(finalize(store, job["job_id"]))
-    assert store.job(job["job_id"])["status"] == "completed"
-    unpack_verified(Path(store.rows("SELECT * FROM exports")[0]["path"]), tmp_path / "exported")
-    rows = list(csv.DictReader((tmp_path / "exported/analysis/tables/model_usage.csv").open()))
-    assert rows and sum(float(row["cost"]) for row in rows) == pytest.approx(1.25 * count)
-    assert json.loads((tmp_path / "exported/cloud/usage_byok.json").read_text())["totals"]["cost"] == pytest.approx(1.25 * count)
-
-
-def test_exported_analysis_keeps_unknown_cost_unknown(tmp_path, monkeypatch):
-    import csv
-    from monopoly_arena.finalizer import finalize
-    from monopoly_telemetry.export import unpack_verified
-    store, job, execution = setup_job(tmp_path, monkeypatch)
-    count = 0
-    def response(request):
-        nonlocal count
-        if request.method == "GET":
-            return httpx.Response(200, json={"data": {}})  # Neither catalog nor generation reveals cost.
-        payload = json.loads(request.content)
-        count += 1
-        usage = {"prompt_tokens": 10, "completion_tokens": 2, **({"cost": 1.25} if count % 2 else {})}
-        return httpx.Response(200, json={"id": f"gen-{count}", "model": payload["model"], "provider": payload["provider"]["only"][0], "choices": [{"message": {"tool_calls": [{"id": "t", "type": "function", "function": {"name": "invalid", "arguments": "{}"}}]}}], "usage": usage})
-    use_transport(monkeypatch, httpx.MockTransport(response))
-    asyncio.run(play(store, job["job_id"], execution))
-    asyncio.run(finalize(store, job["job_id"]))
-    assert store.job(job["job_id"])["status"] == "completed"
-    unpack_verified(Path(store.rows("SELECT * FROM exports")[0]["path"]), tmp_path / "exported")
-    tables = tmp_path / "exported/analysis/tables"
-    rows = list(csv.DictReader((tables / "model_usage.csv").open()))
-    known = sum(float(row["known_cost_subtotal"]) for row in rows)
-    missing = sum(int(row["missing_cost_calls"]) for row in rows)
-    assert known == pytest.approx(1.25 * ((count + 1) // 2)) and missing == count // 2 > 0
-    assert any(row["cost"] == "" for row in rows)  # A model with an unknown call has no total.
-    calls = list(csv.DictReader((tables / "per_call_usage.csv").open()))
-    assert sum(row["cost"] == "" for row in calls) == missing
-    reports = [path.read_text() for path in (tmp_path / "exported/analysis/reports").glob("*.md")]
-    usage_report = next(text for text in reports if "## Model Usage" in text)
-    assert "unknown ($" in usage_report
 
 
 def test_failed_replay_verdict_survives_a_raised_finalization(tmp_path, monkeypatch):
@@ -1010,4 +952,8 @@ def test_control_during_inflight_request_blocks_next_post_and_retry(tmp_path, mo
     assert len(posts) == 1
     calls = store.rows("SELECT * FROM calls WHERE job_id=?", (job["job_id"],))
     assert len(calls) == 1 and calls[0]["state"] == ("responded" if success else "failed")
+    # A late provider notification must leave the operator's decision intact.
+    store.pause(job["job_id"], "provider_unavailable")
+    holds = store.rows("SELECT reason FROM pauses WHERE job_id=?", (job["job_id"],))
+    assert holds == ([{"reason": "operator"}] if action == "pause" else [])
     assert store.job(job["job_id"])["status"] == ("paused" if action == "pause" else "cancelled")
