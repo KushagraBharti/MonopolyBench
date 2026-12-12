@@ -176,29 +176,45 @@ class JobStore:
             retry_at = time.time() + OUTAGE_INTERVAL if reason in {"provider_unavailable", "credit_admission"} and retries < OUTAGE_RETRIES else None
             db.execute("INSERT OR REPLACE INTO pauses VALUES(?,?,?,?,?,?)", (job_id, reason, retries, retry_at, time.time(), encode({"detail": detail})))
             db.execute("UPDATE jobs SET status='paused',pause_reason=? WHERE job_id=? AND status NOT IN ('cancelled','failed','completed')", (reason, job_id))
-        if reason == "account_error":
-            self.set_state("account_stop", {"reason": reason, "detail": detail})
+            if reason == "operator":
+                db.execute("UPDATE account_state SET value_json='false', updated_at=? WHERE key=?",
+                           (time.time(), "individual_start:" + job_id))
+            elif reason == "account_error":
+                db.execute("INSERT OR REPLACE INTO account_state VALUES('account_stop',?,?)",
+                           (encode({"reason": reason, "detail": detail}), time.time()))
 
-    def resume(self, job_id: str) -> None:
-        # A paused status is a boundary request, not proof that the writer has
-        # exited. Keep its lock until the old execution records its final state.
+    @staticmethod
+    def allow_individual_start(db: sqlite3.Connection, job_id: str) -> None:
+        changed = db.execute("""INSERT OR REPLACE INTO account_state
+            SELECT 'individual_start:' || job_id, 'true', ? FROM jobs JOIN campaigns USING(campaign_id)
+            WHERE job_id=? AND jobs.status IN ('queued','recovering','running')
+            AND campaigns.status IN ('frozen','running','paused')""", (time.time(), job_id)).rowcount
+        if not changed:
+            raise ValueError("This game has finished or changed state. Refresh before retrying.")
+
+    def resume(self, job_id: str, *, individual: bool = False, expected_reason: str | None = None) -> None:
         from .worker import writer_lock
         job = self.job(job_id)
         try:
-            with writer_lock(self.root / "runs" / job["run_id"] / ".writer.lock"):
-                self._resume_unlocked(job_id)
+            with writer_lock(self.root / "runs" / job["run_id"] / ".writer.lock"), self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status,pause_reason FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if not row or row["status"] != "paused":
+                    raise ValueError("Only paused jobs can be resumed")
+                if expected_reason is not None and row["pause_reason"] != expected_reason:
+                    raise ValueError("The pause reason changed. Refresh before retrying.")
+                self.resume_locked(db, job_id)
+                if individual:
+                    self.allow_individual_start(db, job_id)
         except BlockingIOError as exc:
             raise ValueError("Worker is finishing its current request; retry resume after it stops") from exc
 
-    def _resume_unlocked(self, job_id: str) -> None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-            if not row or row[0] != "paused":
-                raise ValueError("Only paused jobs can be resumed")
-            key = "resume_epoch:" + job_id
-            row = db.execute("SELECT value_json FROM account_state WHERE key=?", (key,)).fetchone()
-            epoch = json.loads(row[0]) + 1 if row else 1
-            db.execute("INSERT OR REPLACE INTO account_state VALUES(?,?,?)", (key, encode(epoch), time.time()))
-            db.execute("DELETE FROM pauses WHERE job_id=?", (job_id,))
-            db.execute("UPDATE jobs SET status='recovering',pause_reason=NULL WHERE job_id=? AND status='paused'", (job_id,))
+    @staticmethod
+    def resume_locked(db: sqlite3.Connection, job_id: str) -> None:
+        """Caller holds both the writer lock and the transaction admitting this paused job."""
+        key = "resume_epoch:" + job_id
+        row = db.execute("SELECT value_json FROM account_state WHERE key=?", (key,)).fetchone()
+        epoch = json.loads(row[0]) + 1 if row else 1
+        db.execute("INSERT OR REPLACE INTO account_state VALUES(?,?,?)", (key, encode(epoch), time.time()))
+        db.execute("DELETE FROM pauses WHERE job_id=?", (job_id,))
+        db.execute("UPDATE jobs SET status='recovering',pause_reason=NULL WHERE job_id=?", (job_id,))

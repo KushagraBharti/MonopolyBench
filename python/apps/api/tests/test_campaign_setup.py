@@ -182,7 +182,8 @@ def test_campaign_and_individual_pause_resume_and_cancel(setup_client):
     saved = save(client, prepare(client)).json()
     path = f"/api/campaigns/{saved['campaign_id']}"
     cell_index = saved["cells"][0]["cell_index"]
-    one = client.post(f"{path}/cells/{cell_index}/start", json={}).json()
+    one = client.post(f"{path}/cells/{cell_index}/start?view=cards", json={}).json()
+    assert "config_json" not in one and all("seat_order_json" not in cell for cell in one["cells"])
     assert len(store.rows("SELECT * FROM jobs")) == 1
     assert one["status"] == "frozen"  # starting one does not authorize the other three
     job_id = next(c["job_id"] for c in one["cells"] if c["job_id"])
@@ -190,7 +191,10 @@ def test_campaign_and_individual_pause_resume_and_cancel(setup_client):
     assert client.post(path + "/pause", json={}).status_code == 200
     assert store.job(job_id)["pause_reason"] == "campaign_operator"
     assert not store.state("individual_start:" + job_id)
-    assert client.post(path + "/run", json={}).status_code == 200
+    running = client.post(path + "/run?view=cards", json={}).raise_for_status().json()
+    assert "config_json" not in running
+    assert running == client.get(path + "?view=cards").json()
+    assert len(running["cells"]) == 4 and all(c["game"] for c in running["cells"])
     assert len(store.rows("SELECT * FROM jobs")) == 4
     assert store.job(job_id)["status"] == "recovering"
     assert client.post(f"/api/jobs/{job_id}/pause", json={}).status_code == 200

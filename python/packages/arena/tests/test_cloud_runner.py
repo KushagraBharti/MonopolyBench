@@ -537,7 +537,9 @@ def test_cloud_preserves_local_events_actions_prompts_and_snapshots(tmp_path, mo
     use_transport(monkeypatch, mock_transport())
     config = json.loads(job["config_json"])
     local = init_run_files(tmp_path / "local" / "runs", job["run_id"])
-    runner = LlmRunner(seed=7, players=[build_single_player_config(**p) for p in config["players"]], run_id=job["run_id"], openrouter=OpenRouterClient(), run_files=local, max_turns=5, event_delay_s=0)
+    runner = LlmRunner(seed=7, players=[build_single_player_config(**p) for p in config["players"]],
+                       run_id=job["run_id"], openrouter=OpenRouterClient(base_url="http://127.0.0.1:8765/api/v1"),
+                       run_files=local, max_turns=5, event_delay_s=0)
     asyncio.run(runner.run())
     asyncio.run(play(store, job["job_id"], execution))
     cloud = store.root / "runs" / job["run_id"]

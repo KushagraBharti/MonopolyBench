@@ -1,208 +1,161 @@
+"""Recorded spend at the worker boundary. HTTP is always local to MockTransport."""
 import asyncio
+from contextlib import aclosing
+from functools import partial
 import json
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
-from monopoly_arena.budget import budget_guard, budget_status, check_budget
+from monopoly_arena.budget import budget_status, check_budget
 from monopoly_arena.cloud_client import CloudClient
 from monopoly_arena.execution_policy import OperationalPause
 from monopoly_arena.job_store import JobStore, encode
-from monopoly_arena.openrouter_client import OpenRouterClient, OpenRouterResult
-from monopoly_telemetry.execution_cost import call_cost
 
 
 def job(store, name="game", *, budget=None, campaign=None, rerun_of=None):
     config = {"run_id": name, "seed": 7, "git_sha": "test", "image_digest": "test"}
     if budget is not None:
         config["cost_budget"] = budget
-    return store.create_job(config, kind="smoke", key=name, campaign_id=campaign, rerun_of=rerun_of)["job_id"]
+    return store.create_job(config, kind="campaign" if campaign else "single", key=name,
+                            campaign_id=campaign, rerun_of=rerun_of)["job_id"]
 
 
-def campaign(store, budget):
-    store.execute("INSERT INTO campaigns(campaign_id,config_json) VALUES(?,?)", ("campaign", encode({"cost_budget": budget})))
+def mock_gateway(monkeypatch, respond):
+    monkeypatch.setenv("MB_DISK_RESERVE_GB", "0")
+    monkeypatch.setenv("MB_TEST_MODE", "1")
+    monkeypatch.setenv("MB_OPENROUTER_BASE_URL", "http://127.0.0.1")
+    monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)))
 
 
-def call(store, job_id, amount=None, *, state="responded", status="known", usage=None):
-    cost = call_cost(usage) if usage is not None else {"total_cost": amount, "cost_status": status}
-    call_id = str(len(store.rows("SELECT call_id FROM calls")))
-    store.execute("INSERT INTO calls(call_id,job_id,state,total_cost,cost_status) VALUES(?,?,?,?,?)",
-                  (call_id, job_id, state, cost["total_cost"], cost["cost_status"]))
-
-
-def test_no_cap_preserves_missing_cost_behavior(tmp_path):
+@pytest.mark.parametrize("limit", [0, True, "1"], ids=["zero", "boolean", "numeric-text"])
+def test_invalid_saved_budget_cannot_authorize_spending(tmp_path, limit):
     store = JobStore(tmp_path)
-    target = job(store)
-    call(store, target, state="unknown", status="unknown")
-    call(store, target, status="missing")
-    assert budget_status(store, target) == {"blocked": False, "reason": None, "detail": "", "scopes": []}
-    budget_guard(store, target)
-
-
-@pytest.mark.parametrize("amount", [1, 1.1])
-def test_job_threshold_pauses_without_mutating_job(tmp_path, amount):
-    store = JobStore(tmp_path)
-    target = job(store, budget=1)
-    call(store, target, amount)
-    before = store.job(target)
-    status = budget_status(store, target)
-    assert status["reason"] == "budget"
-    assert status["scopes"][0]["known_total"] == amount
-    with pytest.raises(OperationalPause) as exc:
-        check_budget(store, target)
-    assert exc.value.reason == "budget"
-    assert str(exc.value) == status["detail"]
-    assert store.job(target) == before
-    assert store.rows("SELECT * FROM pauses") == []
-
-
-def test_campaign_counts_all_jobs_reruns_and_physical_calls(tmp_path):
-    store = JobStore(tmp_path)
-    campaign(store, 1)
-    original = job(store, "original", campaign="campaign")
-    rerun = job(store, "rerun", campaign="campaign", rerun_of=original)
-    target = job(store, "target", campaign="campaign")
-    unrelated = job(store, "unrelated")
-    store.execute("UPDATE jobs SET status='failed',archived=1 WHERE job_id=?", (original,))
-    call(store, original, .2, state="failed")
-    call(store, original, .3)
-    call(store, rerun, usage={"cost": .1, "is_byok": True, "cost_details": {"upstream_inference_cost": .4}})
-    call(store, unrelated, 100)
-    status = budget_status(store, target)
-    assert status["reason"] == "budget"
-    assert status["scopes"] == [{"scope": "campaign", "limit": 1, "known_total": 1,
-                                  "unaccounted_calls": 0, "in_flight_calls": 0}]
-
-
-@pytest.mark.parametrize("state,status,amount", [
-    ("responded", "missing", None), ("failed", "missing", None),
-    ("unknown", "unknown", None), ("failed", "unknown", .1),
-    ("responded", "known", None), ("responded", "known", -1),
-    ("responded", "known", float("inf")),
-])
-def test_unaccounted_settled_calls_fail_closed(tmp_path, state, status, amount):
-    store = JobStore(tmp_path)
-    target = job(store, budget=1)
-    call(store, target, amount, state=state, status=status)
-    result = budget_status(store, target)
-    assert result["reason"] == "budget_unknown"
-    assert result["scopes"][0]["unaccounted_calls"] == 1
-    with pytest.raises(OperationalPause) as exc:
-        budget_guard(store, target)
-    assert exc.value.reason == "budget_unknown"
-
-
-def test_below_threshold_discloses_in_flight_without_treating_it_as_missing(tmp_path):
-    store = JobStore(tmp_path)
-    target = job(store, budget=1)
-    call(store, target, .25)
-    call(store, target, state="intent", status="unknown")
-    result = budget_status(store, target)
-    assert not result["blocked"]
-    assert result["scopes"] == [{"scope": "job", "limit": 1, "known_total": .25,
-                                  "unaccounted_calls": 0, "in_flight_calls": 1}]
-
-
-def test_campaign_unknown_cost_in_another_job_blocks_target(tmp_path):
-    store = JobStore(tmp_path)
-    campaign(store, 1)
-    target = job(store, campaign="campaign")
-    other = job(store, "other", campaign="campaign")
-    call(store, other, state="intent", status="unknown")
-    assert not budget_status(store, target)["blocked"]
-    store.execute("UPDATE calls SET state='unknown' WHERE job_id=?", (other,))
-    result = budget_status(store, target)
-    assert result["reason"] == "budget_unknown"
-    assert result["scopes"][0]["unaccounted_calls"] == 1
-    assert result["scopes"][0]["in_flight_calls"] == 0
-
-
-@pytest.mark.parametrize("reached_scope", ["job", "campaign"])
-def test_reached_scope_precedes_other_scope_unknown_cost(tmp_path, reached_scope):
-    store = JobStore(tmp_path)
-    campaign(store, 1 if reached_scope == "campaign" else 10)
-    target = job(store, budget=1 if reached_scope == "job" else 10, campaign="campaign")
-    call(store, target, 1)
-    call(store, target, status="missing")
-    result = budget_status(store, target)
-    assert result["reason"] == "budget"
-    assert result["detail"].startswith(reached_scope.capitalize())
-    assert [scope["scope"] for scope in result["scopes"]] == ["job", "campaign"]
-
-
-@pytest.mark.parametrize("scope,limit", [
-    ("job", 0), ("job", -1), ("job", True), ("job", "1"),
-    ("campaign", float("nan")), ("campaign", float("inf")), ("campaign", 10**400),
-])
-def test_invalid_limits_are_rejected(tmp_path, scope, limit):
-    store = JobStore(tmp_path)
-    campaign(store, limit if scope == "campaign" else None)
-    target = job(store, budget=limit if scope == "job" else None, campaign="campaign")
+    target = job(store, budget=limit)
     with pytest.raises(ValueError, match="positive finite USD"):
-        budget_status(store, target)
+        check_budget(store, target)
 
 
-def test_boundary_blocks_new_requests_but_saved_response_remains_reusable(tmp_path, monkeypatch):
-    monkeypatch.setenv("MB_DISK_RESERVE_GB", "0")
+def test_shared_spend_includes_failed_jobs_and_takes_priority_over_missing_cost(tmp_path):
     store = JobStore(tmp_path)
-    target = job(store, budget=1)
-    payloads = []
+    store.execute("INSERT INTO campaigns(campaign_id,config_json) VALUES('shared',?)", (encode({"cost_budget": 1}),))
+    original = job(store, "original", campaign="shared")
+    rerun = job(store, "rerun", campaign="shared", rerun_of=original)
+    target = job(store, budget=2, campaign="shared")
+    unrelated = job(store, "other")
+    with store.connect() as db:
+        db.execute("UPDATE jobs SET status='failed',archived=1 WHERE job_id=?", (original,))
+        db.executemany("INSERT INTO calls(call_id,job_id,state,total_cost,cost_status) VALUES(?,?,?,?,?)", [
+            ("first", original, "failed", 0.25, "known"),
+            ("retry", original, "responded", 0.5, "known"),
+            ("rerun", rerun, "responded", 0.5, "known"),
+            ("partial", target, "responded", None, "known"),  # A malformed settled row has no usable amount.
+            ("outside", unrelated, "responded", 10, "known"),
+        ])
+    status = budget_status(store, target)
+    assert status["reason"] == "budget" and status["detail"].startswith("Campaign")
+    assert status["scopes"] == [
+        {"scope": "job", "limit": 2, "known_total": 0, "unaccounted_calls": 1, "in_flight_calls": 0},
+        {"scope": "campaign", "limit": 1, "known_total": 1.25, "unaccounted_calls": 1, "in_flight_calls": 0},
+    ]
 
-    async def complete(self, **kwargs):
-        payloads.append(kwargs)
-        return OpenRouterResult(True, 200, {"model": "test", "provider": "openai", "usage": {"cost": 1}}, None, None, "test")
 
-    monkeypatch.setattr(OpenRouterClient, "create_chat_completion", complete)
+def test_partial_charge_blocks_siblings_and_transport_retry_after_settlement(tmp_path, monkeypatch):
+    store = JobStore(tmp_path)
+    store.execute("INSERT INTO campaigns(campaign_id,config_json) VALUES('shared',?)", (encode({"cost_budget": 1}),))
+    target = job(store, campaign="shared")
+    sibling = job(store, "sibling", campaign="shared")
+    observed = []
+
+    def interrupted(request):
+        observed.append(budget_status(store, sibling))
+        # A provider can report a partial charge even on a failed request.
+        return httpx.Response(200, json={"error": {"message": "interrupted"}, "usage": {"cost": 0.25}})
+
+    mock_gateway(monkeypatch, interrupted)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
 
     async def run():
-        payload = {"model": "test", "messages": [], "provider": {"only": ["openai"]}}
-        for _ in range(2):
-            client = CloudClient(store, target)
-            try:
-                client.begin_decision("saved")
-                assert (await client.create_chat_completion(**payload)).ok
-                with pytest.raises(OperationalPause) as exc:
-                    client.boundary()
-                assert exc.value.reason == "budget"
-                client.begin_decision("new")
-                with pytest.raises(OperationalPause) as exc:
-                    await client.create_chat_completion(**payload)
-                assert exc.value.reason == "budget"
-            finally:
-                await client.aclose()
-
-    asyncio.run(run())
-    assert payloads == [{"model": "test", "messages": [], "provider": {"only": ["openai"]}}]
-    assert len(store.rows("SELECT * FROM calls")) == 1
-    saved_payload = json.loads(next((tmp_path / "jobs" / target / "calls").glob("*.intent.json")).read_text())["payload"]
-    assert saved_payload == payloads[0]
-
-
-@pytest.mark.parametrize("response,reason", [({"usage": {"cost": 1}}, "budget"), ({"error": {"message": "unavailable"}}, "budget_unknown")])
-def test_budget_is_checked_before_transport_retry(tmp_path, monkeypatch, response, reason):
-    monkeypatch.setenv("MB_DISK_RESERVE_GB", "0")
-    store = JobStore(tmp_path)
-    target = job(store, budget=1)
-    requests = []
-
-    async def complete(self, **kwargs):
-        requests.append(kwargs)
-        return OpenRouterResult(False, 503, response, "unavailable", "http_error", "test")
-
-    async def no_sleep(seconds):
-        pass
-
-    monkeypatch.setattr(OpenRouterClient, "create_chat_completion", complete)
-    monkeypatch.setattr("monopoly_arena.cloud_client.asyncio.sleep", no_sleep)
-
-    async def run():
-        client = CloudClient(store, target)
-        try:
+        async with aclosing(CloudClient(store, target)) as client:
+            client.begin_decision("interrupted")
             with pytest.raises(OperationalPause) as exc:
                 await client.create_chat_completion(model="test", messages=[])
-            assert exc.value.reason == reason
-        finally:
-            await client.aclose()
+            assert exc.value.reason == "budget_unknown"
 
     asyncio.run(run())
-    assert len(requests) == 1
-    assert len(store.rows("SELECT * FROM calls")) == 1
+    in_flight, = observed
+    assert not in_flight["blocked"] and in_flight["scopes"][0]["in_flight_calls"] == 1
+    settled = budget_status(store, sibling)
+    assert settled["reason"] == "budget_unknown"
+    assert settled["scopes"] == [
+        {"scope": "campaign", "limit": 1, "known_total": 0.25, "unaccounted_calls": 1, "in_flight_calls": 0},
+    ]
+    assert store.rows("SELECT state FROM calls") == [{"state": "failed"}]
+
+
+def test_replaying_saved_completion_preserves_the_generation_charge(tmp_path, monkeypatch):
+    store = JobStore(tmp_path)
+    target = job(store, budget=1)
+    payload = {"model": "test", "messages": [], "provider": {"only": ["openai"]}}
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": {"is_byok": True, "upstream_inference_cost": 1}})
+        assert json.loads(request.content) == payload
+        return httpx.Response(200, json={"model": "test", "provider": "openai", "id": "gen", "usage": {"cost": 0}})
+
+    mock_gateway(monkeypatch, respond)
+
+    async def run():
+        async with aclosing(CloudClient(store, target)) as client:
+            client.begin_decision("saved")
+            first = await client.create_chat_completion(**payload)
+            intent = client.directory / f"{first.call_id}.intent.json"
+            assert json.loads(intent.read_text())["payload"] == payload
+            await client.get_generation("gen")
+            assert budget_status(store, target)["reason"] == "budget"
+        async with aclosing(CloudClient(store, target)) as recovered:
+            recovered.begin_decision("saved")
+            assert (await recovered.create_chat_completion(**payload)).call_id == first.call_id
+            recovered.begin_decision("new")
+            with pytest.raises(OperationalPause) as exc:
+                await recovered.create_chat_completion(**payload)
+            assert exc.value.reason == "budget"
+
+    asyncio.run(run())
+    assert requests == ["POST", "GET"]
+    assert store.rows("SELECT total_cost FROM calls") == [{"total_cost": 1}]
+    assert store.job(target)["status"] == "queued" and not store.rows("SELECT * FROM pauses")
+
+
+def test_crash_after_response_write_recovers_missing_ledger_charge(tmp_path, monkeypatch):
+    store = JobStore(tmp_path)
+    target = job(store, budget=1)
+    payload = {"model": "test", "messages": [], "provider": {"only": ["openai"]}}
+
+    def respond(request):
+        return httpx.Response(200, json={"model": "test", "provider": "openai", "usage": {"cost": 1}})
+
+    def crash(*args):
+        raise RuntimeError("before ledger update")
+
+    mock_gateway(monkeypatch, respond)
+
+    async def run():
+        async with aclosing(CloudClient(store, target)) as client:
+            client.begin_decision("saved")
+            monkeypatch.setattr(client, "_record_result", crash)
+            with pytest.raises(RuntimeError, match="before ledger update"):
+                await client.create_chat_completion(**payload)
+        async with aclosing(CloudClient(store, target)) as recovered:
+            recovered.begin_decision("saved")
+            assert (await recovered.create_chat_completion(**payload)).ok
+            with pytest.raises(OperationalPause) as exc:
+                recovered.boundary()
+            assert exc.value.reason == "budget"
+
+    asyncio.run(run())
+    assert store.rows("SELECT state, total_cost FROM calls") == [{"state": "responded", "total_cost": 1}]

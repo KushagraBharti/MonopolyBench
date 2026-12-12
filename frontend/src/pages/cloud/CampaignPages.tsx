@@ -71,7 +71,7 @@ function CampaignDetailPage({ id }: { id: string }) {
     lock.current = true; setBusy(action)
     if (action === 'export') { setExportError(''); setExportId('') } else setActionError('')
     try {
-      const result = await cloudRequest<CloudCampaign & { export_id?: string }>(`${path}/${action}`, {})
+      const result = await cloudRequest<CloudCampaign & { export_id?: string }>(`${path}/${action}?view=cards`, {})
       if (action === 'export') {
         if (result?.export_id) setExportId(result.export_id)
         else setExportError('The server didn’t return a snapshot to download. Try again.')
@@ -274,7 +274,7 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
     lock.current = true; setBusy(action); setError('')
     try {
       if (action === 'start') {
-        const campaign = await cloudRequest<CloudCampaign>(`${campaignPath}/cells/${cell.cell_index}/start`, {})
+        const campaign = await cloudRequest<CampaignDetailCards>(`${campaignPath}/cells/${cell.cell_index}/start?view=cards`, {})
         if (Array.isArray(campaign?.cells)) {
           onCampaign(campaign)
           return

@@ -169,14 +169,11 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             raise HTTPException(409, "Action is not allowed in this state")
         if action == "pause":
             store.pause(job_id, "operator", expected_status=job["status"])
-            store.set_state("individual_start:" + job_id, False)
         elif action == "resume":
             reasons = resume_reasons(job)
             if reasons:
                 raise HTTPException(409, " ".join(reasons))
-            store.resume(job_id)
-            if job["campaign_id"]:
-                store.set_state("individual_start:" + job_id, True)
+            store.resume(job_id, individual=bool(job["campaign_id"]), expected_reason=job["pause_reason"])
         elif action == "cancel":
             with store.connect() as db:
                 changed = db.execute("UPDATE jobs SET status='cancelled',ended_at=? WHERE job_id=? AND status=?", (time.time(), job_id, job["status"])).rowcount
@@ -209,7 +206,7 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
                 skipped.append({"job_id": job_id, "reasons": reasons})
                 continue
             try:
-                store.resume(job_id)
+                store.resume(job_id, expected_reason=job["pause_reason"])
             except ValueError:
                 waiting.append(job_id)
         store.audit("resume_all", {"waiting_for_worker": waiting, "skipped": [entry["job_id"] for entry in skipped]}, "dashboard")
@@ -334,15 +331,21 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
                 cell["game"] = job_card(cell["game"])
         return view_response(request, result)
 
-    def campaign(campaign_id: str):
+    def campaign_record(campaign_id: str):
         rows = store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))
-        if not rows:
-            path = campaign_file(campaign_id)
-            if not path.exists():
-                raise KeyError(campaign_id)
-            result = {"campaign_id": campaign_id, "status": "draft", "config": json.loads(path.read_text()), "cells": []}
-        else:
-            result = {**rows[0], "config": json.loads(rows[0]["config_json"]), "cells": store.rows("SELECT cells.*,jobs.status AS job_status FROM cells LEFT JOIN jobs ON cells.job_id=jobs.job_id WHERE cells.campaign_id=? ORDER BY cells.execution_rank", (campaign_id,)), "amendments": store.rows("SELECT * FROM campaign_amendments WHERE campaign_id=?", (campaign_id,))}
+        if rows:
+            return rows[0]
+        path = campaign_file(campaign_id)
+        if not path.exists():
+            raise KeyError(campaign_id)
+        return {"campaign_id": campaign_id, "status": "draft", "config": json.loads(path.read_text()), "cells": []}
+
+    def campaign(campaign_id: str):
+        result = campaign_record(campaign_id)
+        if result["status"] != "draft":
+            result["config"] = json.loads(result["config_json"])
+            result["cells"] = store.rows("SELECT * FROM cells WHERE campaign_id=? ORDER BY execution_rank", (campaign_id,))
+            result["amendments"] = store.rows("SELECT * FROM campaign_amendments WHERE campaign_id=?", (campaign_id,))
         result["display_name"] = result["config"].get("study_label") or campaign_id
         games = {}
         ids = tuple(cell["job_id"] for cell in result["cells"] if cell["job_id"])
@@ -353,8 +356,7 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         for cell in result["cells"]:
             cell["models_by_seat"] = json.loads(cell["seat_order_json"])
             cell["game"] = games[cell["job_id"]] if cell["job_id"] else None
-            if cell["game"]:
-                cell["job_status"] = cell["game"]["status"]
+            cell["job_status"] = cell["game"]["status"] if cell["game"] else None
             cell["allowed_actions"] = cell["game"]["allowed_actions"] if cell["game"] else (["start"] if cell["status"] != "cancelled" and result["status"] not in {"done", "cancelled"} else [])
         budgets = {key: job["budget"] for key, job in games.items()}
         result["readiness"] = readiness(store, result, budgets=budgets)
@@ -363,15 +365,15 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         return result
 
     @app.post("/api/campaigns/{campaign_id}/cells/{cell_index}/start")
-    def campaign_cell_start(campaign_id: str, cell_index: int):
-        current = campaign(campaign_id)
+    def campaign_cell_start(campaign_id: str, cell_index: int, request: Request, view: str = ""):
+        current = campaign_record(campaign_id)
         if current["status"] in {"draft", "done", "cancelled"}:
             raise HTTPException(409, "This campaign cannot start games.")
-        check = readiness(store, {**current, "status": "frozen"})
+        check = readiness(store, current)
         if not check["can_start"]:
             raise HTTPException(409, " ".join(check["reasons"]))
         start_cell(store, campaign_id, cell_index)
-        return campaign(campaign_id)
+        return campaign_page(campaign_id, request, view)
 
     @app.post("/api/campaigns/{campaign_id}/freeze")
     def freeze_campaign(campaign_id: str):
@@ -385,26 +387,25 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         return campaign(campaign_id)
 
     @app.post("/api/campaigns/{campaign_id}/{action}")
-    def campaign_control(campaign_id: str, action: str):
-        current = campaign(campaign_id)
+    def campaign_control(campaign_id: str, action: str, request: Request, view: str = ""):
+        current = campaign_record(campaign_id)
         if action not in {"run", "pause", "cancel"} or current["status"] == "draft":
             if action == "export" and current["status"] != "draft":
                 from monopoly_arena.campaign_export import export_campaign
                 return {"export_id": export_campaign(store, campaign_id)}
             raise HTTPException(409, "Freeze the campaign before running it")
-        if action == "run":
-            check = readiness(store, {**current, "status": "frozen"})
-            if not check["can_start"]:
-                raise HTTPException(409, " ".join(check["reasons"]))
         if current["status"] in {"done", "cancelled"}:
             raise HTTPException(409, "This campaign has finished or was cancelled.")
         if action == "run":
+            check = readiness(store, current)
+            if not check["can_start"]:
+                raise HTTPException(409, " ".join(check["reasons"]))
             run_campaign(store, campaign_id)
         elif action == "pause":
             pause_campaign(store, campaign_id)
         else:
             cancel_campaign(store, campaign_id)
-        return campaign(campaign_id)
+        return campaign_page(campaign_id, request, view)
 
     @app.post("/api/preflight/run")
     async def run_preflight():

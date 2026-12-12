@@ -11,7 +11,7 @@ from typing import Any
 import uuid
 
 from monopoly_telemetry.execution_cost import call_cost, generation_id_from_response
-from monopoly_telemetry.writer_jsonl import atomic_write
+from monopoly_telemetry.writer_jsonl import atomic_write, decode_json
 from .budget import check_budget
 from .execution_policy import OperationalPause, UNKNOWN_PER_DECISION, UNKNOWN_PER_GAME, error_pause
 from .job_store import JobStore, encode
@@ -65,7 +65,7 @@ class CloudClient(OpenRouterClient):
                 raise OperationalPause(reason, result.error_type or "request failed")
 
         for call in previous:
-            intent = json.loads((self.directory / f"{call['call_id']}.intent.json").read_text())
+            intent = decode_json((self.directory / f"{call['call_id']}.intent.json").read_bytes())
             if intent["payload_sha256"] != digest:
                 raise ValueError("Resumed resolver request differs from saved payload")
             response_path = self.directory / f"{call['call_id']}.response.json"
@@ -74,8 +74,11 @@ class CloudClient(OpenRouterClient):
                 response_bytes = response_path.read_bytes()
                 if not receipt.exists() or receipt.read_bytes() != hashlib.sha256(response_bytes).hexdigest().encode():
                     raise OperationalPause("saved_response_missing_or_corrupt", f"Saved response hash mismatch for {call['call_id']}")
-                result = OpenRouterResult(**json.loads(response_bytes))
-                self._record_result(call["call_id"], result)
+                result = OpenRouterResult(**decode_json(response_bytes))
+                # A settled call can already include charges from the generation
+                # lookup. Replaying the original body must preserve that evidence.
+                if call["state"] in {"intent", "unknown"}:
+                    self._record_result(call["call_id"], result)
                 if result.ok or result.error_type == "invalid_json":
                     if result.ok:
                         validate_route(kwargs, result.response_json or {})
@@ -149,7 +152,7 @@ class CloudClient(OpenRouterClient):
         name = hashlib.sha256(encode([self.observation_scope, kwargs]).encode()).hexdigest()
         path = self.directory.parent / "observations" / f"{name}.json"
         if path.exists():
-            return OpenRouterResult(**json.loads(path.read_text()))
+            return OpenRouterResult(**decode_json(path.read_bytes()))
         try:
             result = await asyncio.wait_for(super()._get_json(**kwargs), 60)
         except asyncio.TimeoutError:
