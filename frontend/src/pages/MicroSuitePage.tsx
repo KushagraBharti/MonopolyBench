@@ -14,7 +14,6 @@ import {
   fetchMicroReview,
   fetchMicroScenario,
   fetchMicroScenarios,
-  legalActionArgKeys,
   runMicroBatch,
   runMicroScenario,
 } from '@/net/micro'
@@ -22,21 +21,6 @@ import {
 type ScenarioCategory = 'ALL' | MicroScenario['category']
 
 const filters: ScenarioCategory[] = ['ALL', ...CATEGORY_ORDER]
-
-const scenarioHighlightIndices = (
-  scenario: MicroScenario | null,
-  selectedActionName: string | null
-): number[] => {
-  if (!scenario) return []
-  const actions = scenario.decision_point.legal_actions
-  if (selectedActionName) {
-    const matching = actions.find((action) => action.action === selectedActionName)
-    return matching?.ui_hints?.highlight_space_indices ?? []
-  }
-  return Array.from(
-    new Set(actions.flatMap((action) => action.ui_hints?.highlight_space_indices ?? []))
-  )
-}
 
 export const MicroSuitePage = () => {
   const catalog = useResource(getApiBaseUrl(), fetchMicroScenarios)
@@ -96,7 +80,10 @@ export const MicroSuitePage = () => {
   const detail = useResource(selectedScenarioId, fetchMicroScenario)
   const scenario = detail.data ?? null
   const scenarioLoading = detail.loading
-  const selectedActionName = hovered?.id === selectedScenarioId ? hovered.action : scenario?.decision_point.legal_actions[0]?.action ?? null
+  const actions = scenario?.decision_point.legal_actions ?? []
+  const selectedAction = hovered?.id === selectedScenarioId
+    ? actions.find(action => action.action === hovered.action)
+    : actions[0]
   const deedHighlight = highlight?.id === selectedScenarioId ? highlight.index : null
   const setSelectedActionName = (action: string) => scenario && setHovered({ id: scenario.scenario_id, action })
   const setDeedHighlight = (index: number | null) => scenario && setHighlight({ id: scenario.scenario_id, index })
@@ -104,10 +91,6 @@ export const MicroSuitePage = () => {
   const savedReview = useResource(run && !lastRun?.review ? run.run_id : null, fetchMicroReview)
   const review = run ? lastRun?.review ?? savedReview.data : null
 
-  const highlightIndices = useMemo(
-    () => scenarioHighlightIndices(scenario, selectedActionName),
-    [scenario, selectedActionName]
-  )
   const snapshot = scenario?.decision_point.state ?? null
   const focalPlayerId = scenario?.focal_player_id ?? null
   const focalPlayerName =
@@ -286,7 +269,7 @@ export const MicroSuitePage = () => {
               phase={snapshot?.phase ?? null}
               highlightState={{
                 deedHighlight,
-                decisionHighlight: highlightIndices,
+                decisionHighlight: selectedAction?.ui_hints?.highlight_space_indices ?? [],
                 eventHighlight: [],
               }}
               className="w-full max-w-[min(52rem,100%,calc(100dvh-7rem))] self-center aspect-square p-1 sm:p-3"
@@ -350,9 +333,9 @@ export const MicroSuitePage = () => {
           <NeoCard id="actions" className="scroll-mt-3 p-3">
             <div className="text-xs font-black uppercase tracking-wide">Legal Actions</div>
             <div className="mt-3 space-y-2">
-              {(scenario?.decision_point.legal_actions ?? []).map((action) => {
-                const argKeys = legalActionArgKeys(action)
-                const isSelected = selectedActionName === action.action
+              {actions.map((action) => {
+                const argKeys = 'properties' in action.args_schema ? Object.keys(action.args_schema.properties ?? {}) : []
+                const isSelected = selectedAction === action
                 return (
                   <button
                     key={action.action}

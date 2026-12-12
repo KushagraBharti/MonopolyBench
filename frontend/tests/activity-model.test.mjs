@@ -16,16 +16,18 @@ const event = (seq, type, payload = {}, turn = 0, player = 'p1') => ({
 const turns = events => buildActivity(events, names, 'run-a')
 const rows = events => turns(events).flatMap(t => t.items)
 
-test('reconnecting out of order preserves setup and turn zero, without duplicates or foreign events', () => {
+test('reconnecting out of order retains setup, turn zero and unknown events without duplicates or foreign events', () => {
   const dice = event(2, 'DICE_ROLLED', { d1: 1, d2: 1, is_double: true })
   const input = Object.freeze([
     event(4, 'TURN_STARTED', {}, 1), event(3, 'TURN_ENDED'), dice,
-    event(1, 'TURN_STARTED'), event(0, 'GAME_STARTED'),
+    event(1, 'TURN_STARTED'), event(0, 'GAME_STARTED'), event(7, 'FUTURE_ENGINE_EVENT', { fact: 'retained' }, 1),
     { ...dice, seq: 5 }, { ...dice, event_id: 'retry' }, { ...event(6, 'GAME_STARTED'), run_id: 'foreign' },
   ])
   const timeline = turns(input)
   assert.deepEqual(timeline.map(t => [t.turnIndex, t.setup, t.ended]), [[0, true, false], [0, false, true], [1, false, false]])
   assert.deepEqual(timeline[1].items.map(i => i.eventIds), [['e2']])
+  assert.equal(timeline[2].items[0].label, 'Future engine event')
+  assert.equal(timeline[2].items[0].payload.fact, 'retained')
 })
 
 test('a clipped auction can have a bidder and a winning bid without revealing the turn owner', () => {
@@ -74,12 +76,6 @@ test('roll, move and purchase keep each event once in either payment order and s
     assert.equal(nextRoll.text, 'Rolled 3')
     assert.deepEqual(nextMove.eventIds, ['e6'])
   }
-})
-
-test('unknown future events retain a readable label and original payload', () => {
-  const [unknown] = rows([event(1, 'FUTURE_ENGINE_EVENT', { fact: 'retained' })])
-  assert.equal(unknown.label, 'Future engine event')
-  assert.equal(unknown.payload.fact, 'retained')
 })
 
 test('counteroffer and acceptance identify the actual offer author', () => {

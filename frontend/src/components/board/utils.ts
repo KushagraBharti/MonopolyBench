@@ -1,5 +1,5 @@
 /** Corner squares are wider than edge squares, as on a printed board. */
-export const CORNER_RATIO = 1.6;
+const CORNER_RATIO = 1.6;
 const TRACK_TOTAL = 9 + 2 * CORNER_RATIO;
 export const BOARD_TRACKS = `${CORNER_RATIO}fr repeat(9, minmax(0, 1fr)) ${CORNER_RATIO}fr`;
 
@@ -58,17 +58,8 @@ const JAIL_CELL: [number, number] = [0.65, 0.35];
 
 const cornerPoint = ([fx, fy]: [number, number]) => ({ x: CORNER_PERCENT * fx, y: 100 - CORNER_PERCENT + CORNER_PERCENT * fy });
 
-/**
- * Token anchor for a player. Jail (index 10) has two zones: the cell in the inner
- * corner for players the snapshot marks in_jail, and the outer strip for visitors.
- */
-export const getTokenAnchor = (index: number, inJail: boolean) => {
-    if (index !== 10) return getCSSPosition(index);
-    return inJail ? cornerPoint(JAIL_CELL) : cornerPoint(VISITOR_SLOTS[0]);
-};
-
 /** Offset of the n-th of `count` tokens sharing a zone, in board container units (cqw). */
-export const getSlotOffset = (count: number, index: number): [number, number] => {
+const getSlotOffset = (count: number, index: number): [number, number] => {
     if (count <= 1) return [0, 0];
     if (count === 2) return [index === 0 ? -SLOT_STEP : SLOT_STEP, 0];
     const [gx, gy] = SLOT_GRID[index % SLOT_GRID.length];
@@ -80,7 +71,8 @@ export const getSlotOffset = (count: number, index: number): [number, number] =>
 export const getTokenPlacement = (position: number, inJail: boolean, count: number, index: number) => {
     if (position === 10 && !inJail) return { ...cornerPoint(VISITOR_SLOTS[index % VISITOR_SLOTS.length]), dx: 0, dy: 0 };
     const [dx, dy] = getSlotOffset(count, index);
-    return { ...getTokenAnchor(position, inJail), dx, dy };
+    const anchor = position === 10 ? cornerPoint(JAIL_CELL) : getCSSPosition(position);
+    return { ...anchor, dx, dy };
 };
 
 /** Tokens that share a zone are spread together. Jail and visiting are separate zones. */
