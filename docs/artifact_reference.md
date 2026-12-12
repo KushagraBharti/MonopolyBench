@@ -78,6 +78,8 @@ For local review writes, retry with the original `queue_item_id` or `label_id` a
 
 Finalization shares a per-run lock with review saves. Regeneration keeps manual, unmarked and previously labeled items. It stops before replacing findings if a retained review would lose its evidence or point to different evidence. Review endpoints and playback return HTTP 409 for incomplete records, duplicate IDs or records from another run. Inspect the original journals before retrying.
 
+The review form reuses the pending ID for the same submission until the server confirms it. After a reload, check saved reviews before submitting again. A label with a missing queue item keeps its original ID. Find it under **Reviews with missing queue items**. The app reserves that ID and never assigns the label to a new decision.
+
 ## Batches and micro decisions
 
 Arena writes `runs/batches/<batch_id>/`. Inspect `batch_config.json` first.

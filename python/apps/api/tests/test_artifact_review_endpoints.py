@@ -147,10 +147,10 @@ def test_finalization_cannot_erase_a_concurrent_manual_review(tmp_path, client, 
 def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, client, monkeypatch):
     files = init_run_files(tmp_path, "run")
     review = "/runs/run/review/"
-    item = {"queue_item_id": "q1", "decision_id": "d1", "turn_index": 0}
+    item = {"queue_item_id": "review-000000", "decision_id": "d1", "turn_index": 0}
     assert client.post(review + "queue", json=item).json() == client.post(review + "queue", json=item).json()
     assert len(client.get(review + "queue").json()["queue"]) == 1
-    label = {"label_id": "retry-same", "queue_item_id": "q1", "selected_labels": ["inspect"]}
+    label = {"label_id": "retry-same", "queue_item_id": item["queue_item_id"], "selected_labels": ["inspect"]}
     with monkeypatch.context() as patch:
         def full_disk(*args):
             raise OSError("disk full")
@@ -164,9 +164,16 @@ def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, cli
     assert json.loads(files.review_summary_path.read_bytes()) == result["summary"]
     assert client.post(review + "labels", json={**label, "notes": "changed"}).status_code == 409
     assert files.review_labels_path.read_bytes() == prior
-    assert client.get("/runs/run/replay-view").json()["labeled_items"] == ["q1"]
+    assert client.get("/runs/run/replay-view").json()["labeled_items"] == [item["queue_item_id"]]
     for suffix in ("labels", "summary"):
         assert client.get(review + suffix).is_success
+    # Older finalizers could lose the queue item after a vote had been saved.
+    # Neither automatic numbering nor a supplied ID can relink that vote.
+    files.review_queue_path.unlink()
+    other = {"decision_id": "d2", "turn_index": 1}
+    assert client.post(review + "queue", json=other).json()["queue_item"]["queue_item_id"] != item["queue_item_id"]
+    assert client.post(review + "queue", json={**item, **other}).status_code == 409
+    assert files.review_labels_path.read_bytes() == prior
     files.review_labels_path.write_bytes(prior + b'{"partial":')
     for suffix in ("labels", "summary"):
         assert client.get(review + suffix).status_code == 409
@@ -184,12 +191,18 @@ def test_review_refuses_foreign_or_duplicate_receipts_without_modifying_the_file
     for suffix, file, body in (("queue", files.review_queue_path, item), ("labels", files.review_labels_path, label)):
         original = file.read_bytes()
         foreign = json.dumps({**json.loads(original), "run_id": "other"}).encode() + b'\n'
-        for bad in (foreign, original * 2, original + b'{"partial":'):
+        damaged = [foreign, original * 2, original + b'{"partial":']
+        if suffix == "labels":
+            missing = json.loads(original)
+            del missing["selected_labels"]
+            damaged.append(json.dumps(missing).encode() + b'\n')
+        for bad in damaged:
             file.write_bytes(bad)
             assert client.get(path + suffix).status_code == 409
             assert client.get("/runs/run/replay-view").status_code == 409
             assert client.post(path + suffix, json=body).status_code == 409
             assert client.post(path + "labels", json=label).status_code == 409
+            assert client.post(path + "queue", json={"decision_id": "new"}).status_code == 409
             assert file.read_bytes() == bad
         file.write_bytes(original)
 
