@@ -142,6 +142,18 @@ class Collection(unittest.TestCase):
 
         self.assertEqual(parse(answer(1, "illegal")).charge, Decimal(".01"))
         self.assertEqual(parse(dict(answer(2), choices=[])).status, "invalid_response")
+        # A provider error can accompany a legal-looking partial answer on HTTP 200.
+        failed = answer(3)
+        failed["choices"][0]["error"] = {"code": 503}
+        with operator(lambda n, _: failed) as (_, send, posts):
+            stopped = send()
+            self.assertEqual((stopped["closure"], stopped["held_usd"]), ("transport", "7.20"))
+            self.assertEqual(send(), stopped)
+            self.assertEqual(len(posts), 1)
+        failed["choices"][0] = {"finish_reason": "error"}
+        self.assertEqual(parse(failed).status, "transport")
+        failed["choices"][0] = {"finish_reason": "length"}
+        self.assertEqual(parse(failed).status, "incomplete_response")
         self.assertEqual(parse(dict(answer(3), usage={"is_byok": False, "cost": 0})).status, "route_mismatch")
         self.assertEqual(parse(dict(answer(3), provider="Other")).held, Decimal("7.20"))
         self.assertEqual(parse(dict(answer(3), usage={"is_byok": True, "cost": 0})).status, "unverified")
@@ -181,6 +193,8 @@ class Collection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Reserve"):
             check_endpoint(dict(SOL, reserve_usd="0.18"), prepare.encode(info))
         check_endpoint(dict(SOL, byok=False, reserve_usd="0.18"), prepare.encode(info))
+        with self.assertRaisesRegex(ValueError, "Price lookup"):
+            check_endpoint(SOL, prepare.encode(dict(info, error={"code": 503})))
         extra = answer(1)
         extra["usage"]["cost"] = "0.0005"
         result = parse(extra)

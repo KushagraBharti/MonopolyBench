@@ -38,13 +38,31 @@ def request_bytes(route: dict[str, Any], view: dict[str, Any]) -> bytes:
     return json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
 
 
+def generation_failed(payload: dict[str, Any]) -> bool:
+    """OpenRouter can report a generation error alongside partial content on HTTP 200."""
+    choices = payload.get("choices")
+    if payload.get("error") is not None:
+        return True
+    return isinstance(choices, list) and any(
+        choice.get("error") is not None
+        or choice.get("finish_reason") == "error"
+        or choice.get("native_finish_reason") == "error"
+        for choice in choices if isinstance(choice, dict)
+    )
+
+
 def parse_choice(payload: dict[str, Any], menu: list[str]) -> tuple[str | None, str]:
+    if generation_failed(payload):
+        return None, "transport"
     choices = payload.get("choices")
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
         return None, "invalid_response"
     choice = choices[0]
     message = choice.get("message")
-    if choice.get("finish_reason") == "content_filter" or (isinstance(message, dict) and message.get("refusal")):
+    details = payload.get("stop_details")
+    if (choice.get("finish_reason") in ("content_filter", "refusal") or choice.get("native_finish_reason") == "refusal"
+            or payload.get("stop_reason") == "refusal" or (isinstance(details, dict) and details.get("type") == "refusal")
+            or (isinstance(message, dict) and message.get("refusal"))):
         return None, "refusal"
     if choice.get("finish_reason") != "stop":
         return None, "incomplete_response"
