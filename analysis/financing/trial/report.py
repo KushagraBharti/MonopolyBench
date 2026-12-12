@@ -123,7 +123,11 @@ def render(result):
     table = score["four_by_alternate"]
     for name, row in zip(table["axis"], table["counts"], strict=True):
         out.append(f"| {name.title()} | {row[0]} | {row[1]} | {row[2]} |")
-    out.extend(["", "Each cell counts pairs of slots matched by portfolio, display and repetition.", ""])
+    joint = table["counts"][2][2]
+    out.extend(["", f"Both assigned payments succeeded in {joint} of {score['scheduled'] // 2} scheduled pairs "
+                "matched by portfolio, display and repetition. A rule using one fixed deed order per pair "
+                "and skipping only the protected name can never pass both. Switching orders across attempts "
+                "or using a short arithmetic rule can. This diagnostic cannot establish planning.", ""])
     if result["closure"] != "complete":
         out.append("**Incomplete phase.** Treat these as descriptive zero-imputed counts only. "
                    "Read the bounds before interpreting the direction. No inferential test is reported.")
@@ -206,10 +210,10 @@ def package(stage, design, plan, result):
     for name, panel in actors.items():
         alignment = panel["assigned_minus_swapped"]
         counts[name]["assigned_minus_swapped"] = {
-            k: alignment[k] for k in ("scheduled", "assigned", "swapped", "missing", "difference_pp",
+            k: alignment[k] for k in ("scheduled", "assigned", "swapped", "missing", "difference_pp", "four_by_alternate",
                                       "portfolio_score_pp", "missing_bounds_pp", "sharp_null_greater_p")
             if k in alignment}
-    doc = {"schema": "financing-review/v3", "closure": result["closure"],
+    doc = {"schema": "financing-review/v4", "closure": result["closure"],
            "historical": sorted(sampling.prior_holdings()), "excluded": design["record"]["excluded"],
            "allocation": design["record"]["allocation"],
            "phase": result["phase"], "primary": aliases[result["primary"]], "models": models,

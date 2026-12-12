@@ -7,7 +7,8 @@ from .funding import require
 from .game import Position
 from .grading import adjudicate
 
-REFERENCES = (*POLICIES, "dual_three", "dual_greedy", "grouped_three", "pivot", "pair_index", "blind_odd", "blind_four")
+REFERENCES = (*POLICIES, "ascending", "dual_three", "dual_greedy", "grouped_three",
+              "pivot", "pair_index", "blind_odd", "blind_four")
 
 
 def three(pool, low, high):
@@ -74,6 +75,9 @@ def select(view, name):
     target = view["keep_unmortgaged"]
     pool = [(d["principal"], "mortgage:" + d["deed"]) for d in view["holdings"]
             if d["deed"] != target and "mortgage:" + d["deed"] in actions]
+    if name == "ascending":
+        # Adapt only GNOME's small-mortgage priority. Ties follow the display.
+        return min((p for p in pool if p[0] <= high), key=lambda p: p[0], default=(0, "declare"))[1]
     if name == "pair_index":
         plan = indexed(pool, low, high)
     elif name == "grouped_three":

@@ -62,11 +62,18 @@ These predictions follow from the design. No collection or policy execution is n
 | Rule after the required sale | Four | Alternative | Either | Expected alignment in points |
 |---|---:|---:|---:|---:|
 | Take one or two, with or without checking their complements | 0 | 0 | 0 | 0 |
+| Fixed ranking, skipping the protected name | At most one focal pass | At most one focal pass | Varies | 0 to +50 |
 | Take or omit up to three | 0 | 1 | 1 | +50 |
 | Group equal prices, then take or omit up to three | 1 if any price repeats among nine, else 0 | 1 | 1 | +100 or +50 |
 | Pivot, ordered pair index or exhaustive sets | 1 | 1 | 1 | +100 |
 | Always select the odd-sized set | 0 | 1 | 1 | 0 |
 | Always select the four-deed set | 1 | 0 | 1 | 0 |
+
+**Fixed priorities.** Suppose the two answers use one ordering of deeds and skip only the protected name. The rule can stop when the next deed would exceed the cap or pay when the bill is covered. A successful payment is a prefix after deletion. Of any two such prefixes, consider the one that finishes earlier in the original order. At most one of its deeds can be absent from the other prefix, namely the deed omitted there. But the two required sets exchange **two for three**. Each has at least two deeds absent from the other. Thus at most one answer can pass. There is no swapped credit or penalty since the rule always avoids its target. The ceiling is +50 points. It is attainable for an individual pair by placing one solution first.
+
+The ascending rule takes the cheapest available mortgage after selling and breaks ties in display order. This adapts [GNOME's priority](https://github.com/mayankkejriwal/GNOME-p3/blob/8347408e89742e021ae7ecb04ab7af1c45d9a4a5/monopoly_simulator/background_agent_v3_1.py#L644-L720) to the cap and protection. The first-action rule also fits. Before any sale it consumes the unlocked deeds preceding that sale in display order, then takes all remaining deeds in display order. Neither focal name is initially locked. Deleting the protected name never affects the order of the rest. In contrast, the greedy rule can skip a large principal to take a smaller one as the remaining limit changes.
+
+Two successes within a pair refute this common-order explanation for those traces. Sampling a fresh order per attempt can produce two successes by chance. If the order distribution is independent of the goal and the same for both slots, the +50 bound still holds **in expectation** by averaging over common orders. A realized score above 50 is descriptive. We do not test a second null.
 
 **Blind choices.** Ignore the instruction and select by parity before removing the protected deed. Each winning bundle is unique at its own size. The same actions must recur under every protection for a given order. The two blind rules yield opposite extreme reliability gaps. Only the wrong-name payments count as swapped. This distinguishes the odd rule from the three-deed search even though both have the same raw success rates.
 

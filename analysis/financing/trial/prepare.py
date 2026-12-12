@@ -120,7 +120,7 @@ def sources():
     engine = ROOT / "python/packages/engine/src/monopoly_engine"
     if Path(monopoly_engine.__file__).resolve().parent != engine:
         raise ValueError("Use the engine in this checkout")
-    files = [BOARD, HERE / "prior.sha256", HERE / "protocol.md", ROOT / "python/uv.lock"]
+    files = [BOARD, HERE / "prior.sha256", HERE / "protocol.md", HERE / "support.md", ROOT / "python/uv.lock"]
     files.extend(HERE.glob("*.py"))
     files.extend(HERE.parent / name for name in ("check_engine.py", "study.py", "portfolios.py", "policies.py"))
     files.extend(engine.rglob("*.py"))
