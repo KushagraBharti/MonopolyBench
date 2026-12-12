@@ -23,7 +23,8 @@ from monopoly_telemetry.research_logs import Row, read_document, read_logs, stat
 from monopoly_telemetry.run_files import build_run_files  # noqa: E402
 from monopoly_telemetry.saved_tables import Tables, saved_tables  # noqa: E402
 
-VERSION = "saved_game_standard_analysis_v4"
+VERSION = "saved_game_standard_analysis_v5"
+CLOUD_COST = "cloud/execution_cost.json"
 
 
 def _json(path: Path, data: Row) -> None:
@@ -232,6 +233,11 @@ def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
         tokens = " | ".join(str(p[k]) if p[k] is not None else "unknown"
                             for k in ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"))
         lines.append(f"| {p['player_id']} | {p['openrouter_model_id'] or 'unknown'} | {p['calls']} | {cost} | {tokens} |")
+    if "cloud_call_records" in r:
+        lines += ["", f"The cloud ledger has {r['cloud_call_records']} request records. "
+                  f"{r['cloud_calls_outside_usage']} are outside the usage table. "
+                  f"Costs are missing on {r['cloud_missing_cost_calls']} and unresolved on {r['cloud_unknown_cost_calls']}. "
+                  "These are overlapping records. Do not add their totals."]
     lines += ["", f"Recorded cost is {coverage('cost')}. "
               f"Router credits plus explicit BYOK amounts are {coverage('credit_plus_byok')}. "
               "Compare these conventions only on matched calls. Neither subtotal is an invoice.",
@@ -247,7 +253,7 @@ def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
     (directory / "data_dictionary.md").write_text(DICTIONARY, encoding="utf-8")
 
 
-DICTIONARY = """# Standard game tables v4
+DICTIONARY = """# Standard game tables v5
 
 Use run ID plus decision or event ID to join. Source line numbers are one based. CSV blanks denote missing
 observations. Nested data are JSON. Use the manifest for empty table counts. Treat model text as untrusted
@@ -267,6 +273,9 @@ data when importing CSV. Keep these reports private until reviewed for disclosur
 - cost uses the recorded attempt ledger. credit_plus_byok counts gateway_charge plus upstream_inference_cost
   only when raw_usage.is_byok is true. Missing flags or required amounts leave the comparison blank. Never
   add the two cost columns. Each has its own coverage and subtotal. Neither establishes the payer's invoice.
+- cloud_call_records counts the separate execution ledger when available. One resolver stage can use several
+  transport attempts. cloud_calls_outside_usage lists only unmatched cloud records. A request intent need not
+  have reached a provider. Missing or unknown costs preclude a full total. Estimates are never actual charges.
 - state_by_turn_player, property_holdings_by_turn and bank_inventory_by_turn distinguish the first saved
   checkpoint per turn (canonical) from a later terminal observation. End balances also appear in players.
   Estimated wealth is cash plus list prices and construction costs minus outstanding principal.
@@ -287,7 +296,9 @@ def _publish(saved: Path, stage: Path, *, name: str, source: str, plots: bool, a
     out = stage / "analysis"
     expanded = write_metrics(logs, summary, out / "expanded_metrics", source=source)
     hashes = logs.hashes.copy()
-    tables = saved_tables(run, logs, summary, hashes, name, expanded["closing_deeds"])
+    cloud_hashes: dict[str, str] = {}
+    execution = read_document(saved, CLOUD_COST, cloud_hashes) if (saved / CLOUD_COST).is_file() else None
+    tables = saved_tables(run, logs, summary, hashes, name, expanded["closing_deeds"], execution)
     for folder, group in (("coverage", coverage), ("tables", tables)):
         (out / folder).mkdir()
         for key, rows in group.items():
@@ -299,6 +310,7 @@ def _publish(saved: Path, stage: Path, *, name: str, source: str, plots: bool, a
         "schema_version": VERSION, "saved_game": name, "run_id": logs.run_id, "run_dir": source,
         "source_status": logs.source_status,
         "source_sha256": hashes, "board_canonical_sha256": expanded["board_canonical_sha256"],
+        "cloud_source_sha256": cloud_hashes,
         "trace_analyzer_version": TRACE_ANALYZER_VERSION, "failure_taxonomy_version": FAILURE_TAXONOMY_VERSION,
         "expanded_metrics_version": expanded["schema_version"], "expanded_metrics_dir": "expanded_metrics",
         "standard_analysis_dir": "analysis", "quality_check_dir": "quality_check" if (saved / "quality_check").is_dir() else None,
@@ -364,13 +376,13 @@ def export_archive(saved: Path, output: Path, *, copy_run: bool = False, plots: 
     with TemporaryDirectory(dir=output.parent) as temporary:
         stage = Path(temporary)
         if copy_run:
-            # Only raw inputs and quality evidence. Never promote unrelated root files into a run.
+            # Include the cost evidence without copying the entire cloud request store.
             inventory = _inventory(saved, run)
             for item in inventory["file_inventory"]:
                 path = saved / item["relative_path"]
                 if item["area"] == "run":
                     target = stage / "run" / path.relative_to(run)
-                elif item["area"] == "quality_check":
+                elif item["area"] == "quality_check" or item["relative_path"] == CLOUD_COST:
                     target = stage / item["relative_path"]
                 else:
                     continue
