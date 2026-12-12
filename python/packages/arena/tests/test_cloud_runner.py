@@ -505,15 +505,39 @@ def test_recovery_after_journal_fsync_preserves_events_and_actions(tmp_path, mon
         assert (store.root / "runs" / job["run_id"] / name).read_bytes() == (reference.root / "runs" / baseline["run_id"] / name).read_bytes()
 
 
-def test_production_shaped_preflight_against_mock(tmp_path, monkeypatch):
-    import importlib.util
-    from monopoly_arena.cloud_preflight import preflight
+@pytest.fixture
+def mock_gateway():
+    from runpy import run_path
     script = Path(__file__).resolve().parents[4] / "scripts" / "mock_openrouter_server.py"
-    spec = importlib.util.spec_from_file_location("mock_server", script)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    return httpx.ASGITransport(app=run_path(str(script))["app"])
+
+
+def test_mock_scenarios_isolate_interleaved_retries(tmp_path, monkeypatch, mock_gateway):
+    scenarios = tmp_path / "scenarios.json"
+    scenarios.write_text(json.dumps({"a:0:0": "429", "b:0:0": "503", "b:1:0": "403", "b:0:1": "402", "default": "500"}))
+    monkeypatch.setenv("MB_MOCK_SCENARIOS", str(scenarios))
+
+    async def check():
+        async with httpx.AsyncClient(transport=mock_gateway, base_url="http://127.0.0.1") as client:
+            # Replaying an explicit worker request must not advance inferred retries for either game.
+            for decision, content, extra, expected in [
+                ("a", "{}", {"X-MB-Mock-Stage": "0", "X-MB-Mock-Attempt": "0"}, 429),
+                ("b", "{}", {}, 503),
+                ("a", "{}", {}, 429),
+                ("b", "{}", {"X-MB-Mock-Stage": "1"}, 403),
+                ("b", "{}", {}, 402),
+                ("b", '{"run_id":"other"}', {}, 503),
+            ]:
+                response = await client.post("/api/v1/chat/completions", headers={"X-MB-Mock-Decision": decision, **extra},
+                                             json={"messages": [{"content": content}]})
+                assert response.status_code == expected
+    asyncio.run(check())
+
+
+def test_production_shaped_preflight_against_mock(tmp_path, monkeypatch, mock_gateway):
+    from monopoly_arena.cloud_preflight import preflight
     store, _, _ = setup_job(tmp_path, monkeypatch)
-    use_transport(monkeypatch, httpx.ASGITransport(app=module.app))
+    use_transport(monkeypatch, mock_gateway)
     monkeypatch.setenv("MB_TEST_MODE", "0")
     real = OpenRouterClient()
     assert real._client.trust_env
