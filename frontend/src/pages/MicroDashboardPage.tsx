@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
-import { MicroHeader, ModelFields } from './MicroControls'
+import { AttemptStatus, Leaderboard, MicroHeader, ModelFields, ScoreBadge } from './MicroControls'
 import { CATEGORY_ORDER, formatLabel, initialModel, MICRO_PROMPT_CONDITION } from './microSetup'
 import { NeoBadge, NeoButton } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
@@ -144,6 +144,8 @@ export const MicroDashboardPage = () => {
   const targetLabel =
     loading
       ? 'Loading suite'
+      : !data ? 'Catalog unavailable'
+      : !scenarios.length ? 'No scenarios in suite'
       : selectedScenarios.length === 0
       ? blockedCount ? 'Choose scenarios' : `Full suite (${scenarios.length})`
       : selectedScenarios.length === 1
@@ -212,7 +214,7 @@ export const MicroDashboardPage = () => {
   }
 
   const responseEntries = Object.entries(responses)
-  const batchCompleted = responseEntries.filter(([, response]) => response.status !== 'running').length
+  const batchReported = responseEntries.filter(([, response]) => response.status !== 'running').length
   const failed = responseEntries.filter(([, response]) => response.status === 'error')
   const responseText = (field: 'reasoning' | 'output') => {
     const entries = responseEntries.filter(([, response]) => response[field])
@@ -234,7 +236,7 @@ export const MicroDashboardPage = () => {
         <main className="flex flex-1 flex-col gap-5 py-5">
           {catalog.error && <LoadState {...catalog} label="catalog" />}
           {readOnlyCloud ? <section className="neo-card p-4">
-            <h1 className="text-xl font-black uppercase">{loading ? 'Loading catalog…' : `${scenarios.length} scenarios`}</h1>
+            <h1 className="text-xl font-black uppercase">{loading ? 'Loading catalog…' : data ? `${scenarios.length} scenarios` : 'Catalog unavailable'}</h1>
             <p className="mt-1 text-sm">This catalog is read-only in the cloud. Choose a scenario to inspect its board and legal actions.</p>
           </section> : <section id="setup" className="mx-auto w-full max-w-[70rem] scroll-mt-3 rounded-lg border-2 border-black bg-white p-3 shadow-neo-lg sm:p-5">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:gap-6">
@@ -244,8 +246,8 @@ export const MicroDashboardPage = () => {
                   <div className="flex flex-wrap items-center gap-2">
                     {!configExpanded && <NeoBadge variant="neutral">{modelId} · {reasoningEffort}</NeoBadge>}
                     <NeoBadge className="hidden sm:inline-flex" variant="info" title="Uses the same decision prompt as a full game">live_game</NeoBadge>
-                    {batchTotal ? <NeoBadge variant="info">{batchCompleted}/{batchTotal}</NeoBadge> : null}
-                    {streamStatus ? <NeoBadge variant="warning">{streamStatus}</NeoBadge> : null}
+                    {batchTotal ? <NeoBadge variant="info">{batchReported}/{batchTotal} reported</NeoBadge> : null}
+                    {streamStatus ? <NeoBadge variant="warning">{streamStatus === 'complete' && failed.length ? 'Finished with failures' : streamStatus}</NeoBadge> : null}
                     <button
                       type="button"
                       onClick={() => setConfigExpanded((current) => !current)}
@@ -268,16 +270,16 @@ export const MicroDashboardPage = () => {
                 <div className="rounded-[4px] border-2 border-black bg-neo-bg p-2">
                   <div className="grid grid-cols-3 gap-2 text-center">
                     <div>
-                      <div className="text-2xl font-black tabular-nums">{loading ? '...' : scenarios.length}</div>
-                      <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Suite</div>
+                      <div className="text-2xl font-black tabular-nums">{loading ? '...' : data ? scenarios.length : '—'}</div>
+                      <div className="text-[10px] font-black uppercase tracking-[0.14em] text-gray-500">Suite</div>
                     </div>
                     <div>
-                      <div className="text-2xl font-black tabular-nums">{loading ? '...' : targetCount}</div>
-                      <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Target</div>
+                      <div className="text-2xl font-black tabular-nums">{loading ? '...' : data ? targetCount : '—'}</div>
+                      <div className="text-[10px] font-black uppercase tracking-[0.14em] text-gray-500">Target</div>
                     </div>
                     <div>
-                      <div className="text-2xl font-black tabular-nums">{selectedCategoryLabels.length || (targetCount ? scenariosByCategory.size : 0)}</div>
-                      <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Groups</div>
+                      <div className="text-2xl font-black tabular-nums">{loading ? '...' : !data ? '—' : selectedCategoryLabels.length || (targetCount ? scenariosByCategory.size : 0)}</div>
+                      <div className="text-[10px] font-black uppercase tracking-[0.14em] text-gray-500">Groups</div>
                     </div>
                   </div>
                 </div>
@@ -317,16 +319,17 @@ export const MicroDashboardPage = () => {
             {error ? (
               <p role="alert" className="mt-4 max-h-40 overflow-auto rounded-[4px] border-2 border-neo-red bg-neo-pink/10 p-3 text-sm break-words">{error}</p>
             ) : null}
-            <BatchFailures leaderboard={leaderboard ?? null} />
             {failed.length ? <details className="mt-3 text-sm">
-              <summary>{failed.length} failed scenarios</summary>
+              <summary>{failed.length} failed {failed.length === 1 ? 'scenario' : 'scenarios'}</summary>
               {failed.map(([id, response]) => <p key={id}><strong>{id}</strong> {response.output}</p>)}
             </details> : null}
           </section>}
 
+          {!!data && !scenarios.length && <p role="status">No scenarios in this catalog.</p>}
           <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {CATEGORY_ORDER.map((category) => {
               const categoryScenarios = scenariosByCategory.get(category) ?? []
+              if (!loading && !categoryScenarios.length) return null
               const selectedCount = categoryScenarios.filter((scenario) => selectedScenarioIds.has(scenario.scenario_id)).length
               const available = categoryScenarios.filter(item => !blocked?.[item.scenario_id]).length
               const allSelected = available > 0 && selectedCount === available
@@ -386,7 +389,7 @@ export const MicroDashboardPage = () => {
                                   )}>{checked ? '✓' : ''}</span>
                                   <ScenarioText scenario={scenario} checked={checked} />
                                 </button>}
-                            {checked || response ? (
+                            {response ? (
                               <div className={cn("mt-3 border-t pt-2", checked ? "border-white/15" : "border-black/15")}>
                                 <div className="flex flex-wrap items-center gap-2">
                                   <button
@@ -394,7 +397,7 @@ export const MicroDashboardPage = () => {
                                     aria-expanded={expandedResponse}
                                     onClick={() => setExpandedScenarioResponses(current => toggled(current, scenario.scenario_id))}
                                     className={cn(
-                                      'rounded-[3px] border px-2 py-1 text-[9px] font-black uppercase transition-all duration-100',
+                                      'rounded-[3px] border px-2 py-1 text-[10px] font-black uppercase transition-all duration-100',
                                       expandedResponse
                                         ? 'border-white bg-white text-black'
                                         : 'border-white/35 bg-black text-white hover:border-white'
@@ -407,18 +410,18 @@ export const MicroDashboardPage = () => {
                                       {responseStatus}
                                     </NeoBadge>
                                   ) : null}
-                                  {response?.scoreLabel ? <NeoBadge variant="success">{response.scoreLabel}</NeoBadge> : null}
+                                  {response?.scoreLabel ? <ScoreBadge label={response.scoreLabel} /> : null}
                                 </div>
                                 {expandedResponse ? (
                                   <div className="mt-2 grid gap-2">
                                     <div className="rounded-[6px] border border-white/15 bg-white p-2">
-                                      <div className="text-[9px] font-black uppercase tracking-[0.16em] text-gray-500">Reasoning</div>
+                                      <div className="text-[10px] font-black uppercase tracking-[0.16em] text-gray-500">Reasoning</div>
                                       <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-gray-800 brutal-scroll">
                                         {response?.reasoning || (isRunning ? 'Waiting for reasoning…' : 'No reasoning recorded.')}
                                       </pre>
                                     </div>
                                     <div className="rounded-[6px] border border-white/15 bg-white p-2">
-                                      <div className="text-[9px] font-black uppercase tracking-[0.16em] text-gray-500">Output</div>
+                                      <div className="text-[10px] font-black uppercase tracking-[0.16em] text-gray-500">Output</div>
                                       <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-gray-800 brutal-scroll">
                                         {response?.output || (isRunning ? 'Waiting for output…' : 'No output recorded.')}
                                       </pre>
@@ -455,21 +458,27 @@ export const MicroDashboardPage = () => {
                     {latestRun ? 'Single Run' : leaderboard ? 'Batch Leaderboard' : isRunning ? 'Streaming Run' : runState === 'cancelled' ? 'Cancelled Locally' : error ? 'Run failed' : 'Ready'}
                   </div>
                 </div>
-                {batchId ? <NeoBadge variant="info">{batchId}</NeoBadge> : latestRun ? <NeoBadge variant="success">{latestRun.score.label}</NeoBadge> : null}
+                {batchId ? <NeoBadge variant="info">{batchId}</NeoBadge> : latestRun ? <ScoreBadge label={latestRun.score.label} /> : null}
               </div>
 
+              <BatchFailures leaderboard={leaderboard ?? null} />
+              {latestRun && <div className="mt-2 space-y-2 text-xs">
+                <p className="font-bold">{latestRun.scenario_id}</p>
+                <p className="font-mono">{latestRun.model.openrouter_model_id} · {latestRun.run_id}</p>
+                <AttemptStatus outcome={latestRun.outcome} />
+              </div>}
               {latestRun || isRunning || (!leaderboard && responseEntries.length) ? (
                 <div className="mt-4 grid gap-3 md:grid-cols-3">
                   <div className="rounded-[8px] border border-black/10 bg-neo-bg/70 p-3">
-                    <div className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">Action</div>
+                    <div className="text-[10px] font-black uppercase tracking-[0.18em] text-gray-500">Action</div>
                     <div className="mt-1 font-mono text-sm">{latestRun?.outcome.action.action ?? 'n/a'}</div>
                   </div>
                   <div className="rounded-[8px] border border-black/10 bg-white p-3">
-                    <div className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">Score</div>
+                    <div className="text-[10px] font-black uppercase tracking-[0.18em] text-gray-500">Score</div>
                     <div className="mt-1 text-2xl font-black">{latestRun?.score.total ?? 'n/a'}</div>
                   </div>
                   <div className="rounded-[8px] border border-black/10 bg-white p-3">
-                    <div className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">Latency</div>
+                    <div className="text-[10px] font-black uppercase tracking-[0.18em] text-gray-500">Latency</div>
                     <div className="mt-1 text-2xl font-black">{latestRun?.outcome.latency_ms == null ? 'n/a' : `${latestRun.outcome.latency_ms} ms`}</div>
                   </div>
                   <div className="rounded-[8px] border border-black/10 bg-white p-3 text-[11px] leading-relaxed text-gray-600 md:col-span-3">
@@ -490,33 +499,7 @@ export const MicroDashboardPage = () => {
                     })}
                   </div>
                 </div>
-              ) : leaderboard?.rows.length ? (
-                <div className="mt-4 overflow-x-auto brutal-scroll">
-                  <table className="w-full min-w-[42rem] border-collapse text-left text-[11px]">
-                    <thead>
-                      <tr className="border-b-2 border-black">
-                        {['Model', 'Cases', 'Avg', 'Retry', 'Invalid', 'Latency'].map((item) => (
-                          <th key={item} className="px-2 py-2 font-black uppercase text-gray-500">
-                            {item}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {leaderboard.rows.map((row) => (
-                        <tr key={row.model} className="border-b border-black/10">
-                          <td className="px-2 py-2 font-mono">{row.model}</td>
-                          <td className="px-2 py-2">{row.scenario_count}</td>
-                          <td className="px-2 py-2 font-black">{row.average_score}</td>
-                          <td className="px-2 py-2">{row.retry_rate}</td>
-                          <td className="px-2 py-2">{row.invalid_rate}</td>
-                          <td className="px-2 py-2">{row.average_latency_ms} ms</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : leaderboard ? <p className="mt-4 text-sm">No completed scenarios to score.</p> : (
+              ) : leaderboard ? <Leaderboard {...leaderboard} /> : (
                 <div className="mt-4 rounded-[8px] border border-dashed border-black/20 bg-neo-bg/70 p-4 text-sm text-gray-600">
                   {blockedCount ? 'Choose eligible scenarios to run. Open a quarantined scenario to inspect its board.' :
                     'Choose scenarios or start the full suite with no selection.'}
