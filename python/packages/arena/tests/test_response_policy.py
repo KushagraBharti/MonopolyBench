@@ -3,12 +3,13 @@ import asyncio
 import copy
 import json
 
+import httpx
 import pytest
 
 from monopoly_arena.cloud_preflight import preflight
-from monopoly_arena.decision_resolver import SharedDecisionResolver, parse_tool_calls
+from monopoly_arena.decision_resolver import SharedDecisionResolver, parse_tool_calls, tool_call_to_action
 from monopoly_arena.job_store import JobStore
-from monopoly_arena.openrouter_client import OpenRouterResult, _StreamingCompletionAccumulator
+from monopoly_arena.openrouter_client import OpenRouterClient, OpenRouterResult, _StreamingCompletionAccumulator
 from monopoly_arena.player_config import build_single_player_config
 from monopoly_arena.prompting import (
     PromptMemory, build_compact_decision, build_openrouter_tools,
@@ -87,6 +88,77 @@ def test_normal_tool_is_not_rejected_based_on_prose():
     assert calls and calls[0]["name"] == "buy_property" and error is None
 
 
+@pytest.mark.parametrize("choices", [
+    [], [None], [{"message": None}], [{"message": {"tool_calls": [None]}}],
+    [{"message": {"tool_calls": [{"function": None}]}}],
+])
+def test_malformed_completions_retry_and_preserve_evidence(tmp_path, choices):
+    invalid = {"choices": choices}
+    outcome, client, files, *_ = resolve(tmp_path, [invalid, tool_response()])
+    assert len(client.calls) == 2 and outcome.retry_used and not outcome.fallback_used
+    assert outcome.attempts[0].outcome == "malformed" and outcome.attempts[0].validation_errors
+    assert outcome.action["action"] == "buy_property"
+    assert any(json.loads(path.read_text()) == invalid for path in files.prompts_dir.glob("*_response.json"))
+
+
+def test_unknown_argument_on_zero_arg_action_is_retried(tmp_path):
+    extra = tool_response("start_auction")
+    tool = extra["choices"][0]["message"]["tool_calls"][0]["function"]
+    tool["arguments"] = json.dumps({"public_message": "", "private_thought": "test", "bid_amount": 100})
+    outcome, client, *_ = resolve(tmp_path, [extra, tool_response()])
+    assert len(client.calls) == 2 and outcome.retry_used and not outcome.fallback_used
+    assert outcome.attempts[0].outcome == "malformed" and "bid_amount" in outcome.attempts[0].validation_errors[0]
+    assert outcome.action["action"] == "buy_property"
+
+
+def test_property_aliases_match_canonical_engine_keys():
+    from monopoly_engine.board import SPACE_KEY_BY_INDEX
+    decision = {"decision_id": "d", "legal_actions": [{"action": "mortgage_property"}]}
+    action, error = tool_call_to_action(decision, {"name": "mortgage_property", "arguments": {"space_key": "B. & O. Railroad"}})
+    assert not error and action["args"]["space_key"] == SPACE_KEY_BY_INDEX[25]
+
+
+def stream_result(tail):
+    first = {"id": "gen-1", "model": "model", "provider": "OpenAI",
+             "choices": [{"delta": tool_response()["choices"][0]["message"]}]}
+    wire = f"data: {json.dumps(first)}\n\n" + tail
+    async def run():
+        async def consume(event):
+            pass
+        client = OpenRouterClient(api_key="mock-only", base_url="http://127.0.0.1", stream_callback=consume)
+        await client.aclose()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, headers={"x-request-id": "http-1"}, text=wire)
+        ))
+        try:
+            return await client.create_chat_completion(model="model", messages=[])
+        finally:
+            await client.aclose()
+
+    return asyncio.run(run())
+
+
+def test_streamed_usage_and_generation_survive_separate_request_header():
+    usage = {"cost": 0, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.12},
+             "completion_tokens_details": {"reasoning_tokens": 13}}
+    chunk = {"choices": [], "usage": usage}
+    result = stream_result(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+    assert result.request_id == "http-1" and result.response_json["id"] == "gen-1"
+    assert result.response_json["usage"] == usage and result.response_json["provider"] == "OpenAI"
+    assert parse_tool_calls(result.response_json)[0][0]["name"] == "buy_property"
+
+
+@pytest.mark.parametrize("tail,error_type", [
+    ("", "network_error"),
+    ('data: {"error":{"message":"outage"}}\n\ndata: [DONE]\n\n', "network_error"),
+    ('data: {"choices":[{"delta":{"tool_calls":true}}]}\n\ndata: [DONE]\n\n', "invalid_json"),
+])
+def test_partial_stream_cannot_apply_an_earlier_tool(tail, error_type):
+    result = stream_result(tail)
+    assert not result.ok and result.error_type == error_type
+    assert "gen-1" in result.response_text and result.request_id == "http-1"
+
+
 @pytest.mark.parametrize("with_tool", [False, True])
 def test_refusal_retries_once_and_preserves_raw_response(tmp_path, with_tool):
     refused = refused_response(with_tool)
@@ -140,7 +212,7 @@ def test_tool_choice_on_initial_call_and_retry_preserves_prompt(tmp_path, model,
 
 @pytest.mark.parametrize("signal", ["delta_refusal", "native_finish_reason", "finish_reason", "stop_details"])
 def test_streamed_refusal_cannot_be_lost_after_tool_deltas(signal):
-    accumulator = _StreamingCompletionAccumulator(request_id="stream-refused")
+    accumulator = _StreamingCompletionAccumulator()
     accumulator.apply_chunk({"choices": [{"delta": tool_response()["choices"][0]["message"]}]})
     if signal == "delta_refusal":
         chunk = {"choices": [{"delta": {"refusal": "Declined."}}]}

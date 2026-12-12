@@ -115,16 +115,8 @@ class OpenRouterClient:
                 request_id = response.headers.get("x-request-id") or response.headers.get("openrouter-request-id")
                 if response.status_code >= 400:
                     status_code = response.status_code
-                    if status_code == 429:
-                        error_type = "http_429"
-                        retryable = True
-                    elif 500 <= status_code < 600:
-                        error_type = "http_5xx"
-                        retryable = True
-                    else:
-                        error_type = "http_4xx"
-                        retryable = False
-                    if retryable and attempt < self._max_retries:
+                    error_type = _http_error_type(status_code)
+                    if error_type != "http_4xx" and attempt < self._max_retries:
                         await asyncio.sleep(self._backoff_delay(attempt))
                         continue
                     error_text = response_text.strip()
@@ -140,7 +132,9 @@ class OpenRouterClient:
                     )
                 try:
                     data = response.json()
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    data = None
+                if not isinstance(data, dict):
                     return OpenRouterResult(
                         ok=False,
                         status_code=response.status_code,
@@ -199,22 +193,16 @@ class OpenRouterClient:
     ) -> OpenRouterResult:
         last_error: OpenRouterResult | None = None
         for attempt in range(self._max_retries + 1):
+            request_id = None
+            raw_chunks: list[str] = []
             try:
                 async with self._client.stream("POST", url, headers=headers, content=payload_text) as response:
                     request_id = response.headers.get("x-request-id") or response.headers.get("openrouter-request-id")
                     if response.status_code >= 400:
                         response_text = await response.aread()
                         text = response_text.decode("utf-8", errors="replace")
-                        if response.status_code == 429:
-                            error_type = "http_429"
-                            retryable = True
-                        elif 500 <= response.status_code < 600:
-                            error_type = "http_5xx"
-                            retryable = True
-                        else:
-                            error_type = "http_4xx"
-                            retryable = False
-                        if retryable and attempt < self._max_retries:
+                        error_type = _http_error_type(response.status_code)
+                        if error_type != "http_4xx" and attempt < self._max_retries:
                             await asyncio.sleep(self._backoff_delay(attempt))
                             continue
                         return OpenRouterResult(
@@ -227,8 +215,9 @@ class OpenRouterClient:
                             request_payload_raw=payload_text,
                             response_text=text,
                         )
-                    stream = _StreamingCompletionAccumulator(request_id=request_id)
-                    raw_chunks: list[str] = []
+                    stream = _StreamingCompletionAccumulator()
+                    finished = False
+                    failure = None
                     async for line in response.aiter_lines():
                         if not line.startswith("data:"):
                             continue
@@ -236,18 +225,33 @@ class OpenRouterClient:
                         if not data:
                             continue
                         if data == "[DONE]":
+                            finished = True
                             break
                         raw_chunks.append(data)
                         try:
                             chunk = json.loads(data)
                         except json.JSONDecodeError:
+                            stream.malformed = True
                             continue
+                        if not isinstance(chunk, dict):
+                            stream.malformed = True
+                            continue
+                        if chunk.get("error"):
+                            failure = str(chunk["error"])
                         events = stream.apply_chunk(chunk)
-                        if not events and chunk.get("choices"):
-                            events = [{"type": "raw_delta", "text": json.dumps(chunk.get("choices", [{}])[0].get("delta", {}), ensure_ascii=True)}]
                         for event in events:
                             await self._emit_stream_event(event)
                     response_json = stream.to_response_json()
+                    if not finished or failure or stream.failed:
+                        # A complete-looking delta can precede a disconnect or provider error.
+                        # Do not spend a corrective retry on an unknown transport outcome.
+                        return OpenRouterResult(False, response.status_code, None,
+                            failure or "OpenRouter stream interrupted", "network_error",
+                            request_id or response_json.get("id"), payload_text, "\n".join(raw_chunks))
+                    if stream.malformed and not is_provider_refusal(response_json):
+                        return OpenRouterResult(False, response.status_code, None,
+                            "Invalid JSON response from OpenRouter", "invalid_json",
+                            request_id or response_json.get("id"), payload_text, "\n".join(raw_chunks))
                     return OpenRouterResult(
                         ok=True,
                         status_code=response.status_code,
@@ -265,9 +269,9 @@ class OpenRouterClient:
                     response_json=None,
                     error=str(exc),
                     error_type="network_error",
-                    request_id=None,
+                    request_id=request_id,
                     request_payload_raw=payload_text,
-                    response_text=None,
+                    response_text="\n".join(raw_chunks) or None,
                 )
                 if attempt < self._max_retries:
                     await asyncio.sleep(self._backoff_delay(attempt))
@@ -434,19 +438,26 @@ def is_provider_refusal(response: dict[str, Any]) -> bool:
     details = response.get("stop_details")
     if isinstance(details, dict) and details.get("type") == "refusal":
         return True
-    for choice in response.get("choices") or []:
-        if (choice.get("finish_reason") in {"content_filter", "refusal"}
+    choices = response.get("choices")
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        if (choice.get("finish_reason") in ("content_filter", "refusal")
                 or choice.get("native_finish_reason") == "refusal"):
             return True
         message = choice.get("message") or choice.get("delta") or {}
-        if message.get("refusal"):
+        if isinstance(message, dict) and message.get("refusal"):
             return True
     return False
 
 
 class _StreamingCompletionAccumulator:
-    def __init__(self, *, request_id: str | None) -> None:
-        self._id = request_id
+    def __init__(self) -> None:
+        # HTTP request IDs and provider generation IDs have different lifetimes.
+        self._id: str | None = None
+        self._metadata: dict[str, Any] = {}
         self._model: str | None = None
         self._created: int | None = None
         self._content_parts: list[str] = []
@@ -456,7 +467,8 @@ class _StreamingCompletionAccumulator:
         self._native_finish_reason: str | None = None
         self._refusal_parts: list[str] = []
         self._refused = False
-        self._stop_metadata: dict[str, Any] = {}
+        self.failed = False
+        self.malformed = False
 
     def apply_chunk(self, chunk: dict[str, Any]) -> list[dict[str, Any]]:
         if self._id is None:
@@ -467,11 +479,25 @@ class _StreamingCompletionAccumulator:
             self._created = chunk.get("created")
         events: list[dict[str, Any]] = []
         self._refused = self._refused or is_provider_refusal(chunk)
-        for key in ("stop_reason", "stop_details"):
+        # Usage-only chunks can arrive after the last choice and before [DONE].
+        for key in ("stop_reason", "stop_details", "usage", "provider", "generation_id", "openrouter_metadata"):
             if chunk.get(key) is not None:
-                self._stop_metadata[key] = chunk[key]
-        choice = (chunk.get("choices") or [{}])[0]
-        delta = choice.get("delta") or {}
+                self._metadata[key] = chunk[key]
+        choices = chunk.get("choices")
+        if choices is None or choices == []:
+            return events
+        if not isinstance(choices, list) or not isinstance(choices[0], dict):
+            self.malformed = True
+            return events
+        choice = choices[0]
+        if choice.get("error") or choice.get("finish_reason") == "error":
+            self.failed = True
+        delta = choice.get("delta")
+        if delta is None:
+            delta = {}
+        if not isinstance(delta, dict):
+            self.malformed = True
+            return events
         if choice.get("finish_reason") is not None:
             self._finish_reason = choice.get("finish_reason")
         if choice.get("native_finish_reason") is not None:
@@ -487,10 +513,19 @@ class _StreamingCompletionAccumulator:
         if isinstance(content, str) and content:
             self._content_parts.append(content)
             events.append({"type": "content_delta", "text": content})
-        for item in delta.get("tool_calls") or []:
+        tools = delta.get("tool_calls")
+        if tools is not None and not isinstance(tools, list):
+            self.malformed = True
+            return events
+        for item in tools or []:
             if not isinstance(item, dict):
+                self.malformed = True
                 continue
-            index = int(item.get("index") or 0)
+            try:
+                index = int(item.get("index") or 0)
+            except (ValueError, TypeError, OverflowError):
+                self.malformed = True
+                continue
             current = self._tool_calls.setdefault(
                 index,
                 {
@@ -503,7 +538,11 @@ class _StreamingCompletionAccumulator:
                 current["id"] = item["id"]
             if item.get("type"):
                 current["type"] = item["type"]
-            function_delta = item.get("function") or {}
+            function_delta = item.get("function")
+            if not isinstance(function_delta, dict):
+                if function_delta is not None:
+                    self.malformed = True
+                continue
             function = current.setdefault("function", {"name": "", "arguments": ""})
             name = function_delta.get("name")
             if isinstance(name, str) and name:
@@ -513,7 +552,7 @@ class _StreamingCompletionAccumulator:
             if isinstance(arguments, str) and arguments:
                 function["arguments"] = f"{function.get('arguments', '')}{arguments}"
                 events.append({"type": "tool_arguments_delta", "text": arguments})
-        return events
+        return events or [{"type": "raw_delta", "text": json.dumps(delta, ensure_ascii=True)}]
 
     def to_response_json(self) -> dict[str, Any]:
         message: dict[str, Any] = {
@@ -540,5 +579,5 @@ class _StreamingCompletionAccumulator:
             "created": self._created,
             "model": self._model,
             "choices": [choice],
-            **self._stop_metadata,
+            **self._metadata,
         }

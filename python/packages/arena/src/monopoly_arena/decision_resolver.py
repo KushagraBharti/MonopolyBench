@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
+from monopoly_engine.board import normalize_space_key
 from monopoly_telemetry import RunFiles
 
 from .action_validation import validate_action_payload
@@ -512,7 +513,7 @@ class SharedDecisionResolver:
         if response_json is None:
             errors.append(result.error or "OpenRouter error")
         else:
-            assistant_content = response_json.get("choices", [{}])[0].get("message", {}).get("content")
+            assistant_content = (_first_message(response_json) or {}).get("content")
             tool_calls, parse_error = parse_tool_calls(response_json)
             if parse_error:
                 errors.append(parse_error)
@@ -549,9 +550,7 @@ class SharedDecisionResolver:
     def _build_action_from_attempt(
         self,
         decision: dict[str, Any],
-        attempt: Any,
-        *,
-        check_rules: bool = True,
+        attempt: DecisionResolutionAttempt,
     ) -> tuple[dict[str, Any] | None, list[str], str | None, dict[str, Any] | None]:
         # A provider may return a complete-looking tool call before refusing.
         # Refusal takes precedence over parsing, schema checks and game legality.
@@ -587,7 +586,7 @@ class SharedDecisionResolver:
             attempt.validation_errors.extend(errors)
             _mark_attempt(attempt, "malformed", "unexpected_private_thought" if "Unexpected private_thought in action-only response" in errors else _malformed_reason_from_errors(errors))
             return action, errors, "malformed", None
-        if check_rules and self._rules_validator is not None:
+        if self._rules_validator is not None:
             rule_errors = self._rules_validator(decision, action)
             if rule_errors:
                 attempt.validation_errors.extend(rule_errors)
@@ -816,30 +815,6 @@ class SharedDecisionResolver:
             }
         )
 
-    def _build_request_payload_raw(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        tool_choice: str | dict[str, Any] | None,
-        parallel_tool_calls: bool | None,
-        reasoning: dict[str, Any] | None,
-        provider: dict[str, Any] | None,
-    ) -> str:
-        payload: dict[str, Any] = {"model": model, "messages": messages}
-        if tools is not None:
-            payload["tools"] = tools
-        if tool_choice is not None:
-            payload["tool_choice"] = tool_choice
-        if parallel_tool_calls is not None:
-            payload["parallel_tool_calls"] = parallel_tool_calls
-        if reasoning is not None:
-            payload["reasoning"] = reasoning
-        if provider is not None:
-            payload["provider"] = provider
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
-
     def _write_quality_artifacts(
         self,
         *,
@@ -850,15 +825,12 @@ class SharedDecisionResolver:
     ) -> None:
         if self._run_files is None:
             return
-        try:
-            self._run_files.write_quality_artifacts(
-                decision_id=decision_id,
-                attempt_index=attempt_index,
-                request_text=request_text,
-                response_text=response_text,
-            )
-        except OSError:
-            raise
+        self._run_files.write_quality_artifacts(
+            decision_id=decision_id,
+            attempt_index=attempt_index,
+            request_text=request_text,
+            response_text=response_text,
+        )
 
 
 def _owns_call_records(client: Any) -> bool:
@@ -942,18 +914,29 @@ def _illogical_reason_from_errors(errors: list[str]) -> str:
     return "rules_invalid"
 
 
+def _first_message(response: dict[str, Any]) -> dict[str, Any] | None:
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get("message")
+    return message if isinstance(message, dict) else {}
+
+
 def parse_tool_calls(response_json: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | None]:
     if is_provider_refusal(response_json):
         return None, "Provider refused the response"
-    choices = response_json.get("choices", [])
-    if not choices:
+    message = _first_message(response_json)
+    if message is None:
         return None, "No choices in response"
-    message = choices[0].get("message", {})
     tool_calls = message.get("tool_calls") or []
     if tool_calls:
+        if not isinstance(tool_calls, list):
+            return None, "No tool call found"
         parsed_calls: list[dict[str, Any]] = []
         for idx, call in enumerate(tool_calls):
-            func = call.get("function", {})
+            func = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(func, dict):
+                return None, f"Tool call #{idx} missing function.name"
             name = func.get("name")
             if not isinstance(name, str) or not name.strip():
                 return None, f"Tool call #{idx} missing function.name"
@@ -961,6 +944,8 @@ def parse_tool_calls(response_json: dict[str, Any]) -> tuple[list[dict[str, Any]
         return parsed_calls, None
     function_call = message.get("function_call")
     if function_call:
+        if not isinstance(function_call, dict):
+            return None, "function_call missing name"
         name = function_call.get("name")
         if not isinstance(name, str) or not name.strip():
             return None, "function_call missing name"
@@ -1043,7 +1028,7 @@ def _normalize_kind(value: Any) -> Any:
 
 def _normalize_space_key_value(value: Any) -> Any:
     if isinstance(value, str):
-        return value.strip().replace(" ", "_").replace("-", "_").upper()
+        return normalize_space_key(value)
     return value
 
 
@@ -1155,20 +1140,8 @@ def _canonicalize_action_args(
 ) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(args_payload, dict):
         return {}, []
-    if action_name in {
-        "ROLL_DICE",
-        "buy_property",
-        "start_auction",
-        "drop_out",
-        "accept_trade",
-        "reject_trade",
-        "pay_jail_fine",
-        "use_get_out_of_jail_card",
-        "roll_for_doubles",
-        "end_turn",
-        "declare_bankruptcy",
-    }:
-        return {}, []
+    # Keep unrecognized fields, including arguments on zero-argument actions.
+    # The protocol schema rejects them before any action reaches the engine.
     if action_name == "bid_auction":
         return _canonicalize_object_keys(args_payload, allowed_keys={"bid_amount"}, context=action_name)
     if action_name in {"mortgage_property", "unmortgage_property"}:
