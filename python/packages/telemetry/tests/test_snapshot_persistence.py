@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from monopoly_telemetry import (
     init_run_files,
     write_scorecard_artifacts,
@@ -7,6 +9,7 @@ from monopoly_telemetry import (
     write_usage_artifacts,
 )
 from monopoly_telemetry.summary import build_summary
+from monopoly_telemetry.writer_jsonl import read_jsonl_strict
 
 
 def test_write_snapshot_does_not_overwrite_turn_file(tmp_path) -> None:
@@ -59,243 +62,136 @@ def test_run_files_exposes_research_artifact_paths_and_manifest(tmp_path) -> Non
     assert len(by_label["run_config"]["sha256"]) == 64
 
 
+def _record_events(files, rows):
+    for seq, (turn, kind, actor, payload) in enumerate(rows):
+        files.write_event({
+            "schema_version": "v1", "run_id": files.run_id, "event_id": f"evt-{seq}",
+            "seq": seq, "turn_index": turn, "ts_ms": seq, "type": kind, "payload": payload,
+            "actor": {"kind": "PLAYER" if actor else "ENGINE", "player_id": actor},
+        })
+
+
 def test_write_scorecard_artifacts_from_logs(tmp_path) -> None:
-    run_files = init_run_files(tmp_path, "run-scorecard")
-    run_files.write_players(
-        {
-            "schema_version": "v1",
-            "players": [
-                {
-                    "player_id": "p1",
-                    "name": "Alpha",
-                    "openrouter_model_id": "model/a",
-                    "model_display_name": "a",
-                },
-                {
-                    "player_id": "p2",
-                    "name": "Beta",
-                    "openrouter_model_id": "model/b",
-                    "model_display_name": "b",
-                },
-            ],
-        }
-    )
-    run_files.write_seat_assignment(
-        {
-            "schema_version": "v1",
-            "assignments": [
-                {"player_id": "p1", "seat_index": 0, "turn_order": 0},
-                {"player_id": "p2", "seat_index": 1, "turn_order": 1},
-            ],
-        }
-    )
-    run_files.write_event(
-        {
-            "schema_version": "v1",
-            "run_id": "run-scorecard",
-            "event_id": "evt-1",
-            "seq": 1,
-            "turn_index": 0,
-            "ts_ms": 0,
-            "actor": {"kind": "ENGINE", "player_id": None},
-            "type": "PROPERTY_PURCHASED",
-            "payload": {"player_id": "p1", "space_index": 1, "price": 60},
-        }
-    )
-    run_files.write_event(
-        {
-            "schema_version": "v1",
-            "run_id": "run-scorecard",
-            "event_id": "evt-2",
-            "seq": 2,
-            "turn_index": 1,
-            "ts_ms": 1,
-            "actor": {"kind": "ENGINE", "player_id": None},
-            "type": "RENT_PAID",
-            "payload": {"from_player_id": "p2", "to_player_id": "p1", "amount": 12, "space_index": 1},
-        }
-    )
-    run_files.write_event(
-        {
-            "schema_version": "v1",
-            "run_id": "run-scorecard",
-            "event_id": "evt-3",
-            "seq": 3,
-            "turn_index": 1,
-            "ts_ms": 2,
-            "actor": {"kind": "ENGINE", "player_id": None},
-            "type": "HOUSE_BUILT",
-            "payload": {"player_id": "p1", "space_index": 1, "count": 1},
-        }
-    )
-    run_files.write_decision(
-        {
-            "phase": "decision_resolved",
-            "run_id": "run-scorecard",
-            "turn_index": 0,
-            "decision_id": "dec-1",
-            "decision_type": "BUY_OR_AUCTION_DECISION",
-            "player_id": "p1",
-            "openrouter_model_id": "model/a",
-            "model_display_name": "a",
-            "retry_used": True,
-            "fallback_used": False,
-            "fallback_reason": None,
-            "final_action": {"action": "buy_property"},
-            "attempts": [{"validation_errors": ["bad"]}, {"validation_errors": []}],
-            "latency_ms": 123,
-        }
-    )
-    run_files.write_action(
-        {
-            "decision_id": "dec-1",
-            "actor_player_id": "p1",
-            "decision_type": "BUY_OR_AUCTION_DECISION",
-            "turn_index": 0,
-            "action": {"action": "buy_property"},
-        }
-    )
-    run_files.write_summary(
-        {
-            "run_id": "run-scorecard",
-            "winner_player_id": "p1",
-            "turn_count": 2,
-            "reason": "BANKRUPTCY",
-            "players": {
-                "p1": {"name": "Alpha", "cash": 1520, "net_worth_estimate": 1580, "bankrupt": False, "turns_played": 2},
-                "p2": {"name": "Beta", "cash": 1488, "net_worth_estimate": 1488, "bankrupt": True, "turns_played": 2},
-            },
-        }
-    )
-
-    scorecard = write_scorecard_artifacts(run_files)
-    players = {entry["player_id"]: entry for entry in scorecard["players"]}
-
-    assert run_files.scorecard_path.exists()
-    assert run_files.scorecard_players_path.exists()
-    assert run_files.scorecard_decisions_path.exists()
-    assert run_files.scorecard_events_path.exists()
-    assert scorecard["run"]["total_rent_paid"] == 12
-    assert scorecard["run"]["total_houses_built"] == 1
-    assert scorecard["run"]["decision_stats"]["invalid_attempts"] == 1
-    assert players["p1"]["winner"] is True
-    assert players["p1"]["primary_score"] == 1580
-    assert players["p1"]["rent_collected"] == 12
-    assert players["p2"]["rent_paid"] == 12
-    assert players["p1"]["retries_used"] == 1
+    files = init_run_files(tmp_path, "run-scorecard")
+    offer = {"initiator_player_id": "p1", "counterparty_player_id": "p2"}
+    _record_events(files, [
+        (0, "PROPERTY_PURCHASED", "p1", {"player_id": "p1", "space_index": 1, "price": 60}),
+        (0, "CASH_CHANGED", "p1", {"player_id": "p1", "delta": -60, "reason": "buy_property"}),
+        (1, "RENT_PAID", "p2", {"from_player_id": "p2", "to_player_id": "p1", "amount": 12, "space_index": 1}),
+        (2, "TRADE_PROPOSED", "p1", offer),
+        (2, "TRADE_COUNTERED", "p2", offer),
+        (2, "TRADE_REJECTED", "p1", offer),
+        (2, "TRADE_PROPOSED", "p1", offer),
+        (2, "TRADE_COUNTERED", "p2", offer),
+        (2, "TRADE_COUNTERED", "p1", offer),
+        (2, "TRADE_ACCEPTED", "p2", offer),
+        (2, "PROPERTY_TRANSFERRED", None, {"from_player_id": "p1", "to_player_id": "p2", "space_index": 1}),
+        (3, "PROPERTY_PURCHASED", "p2", {"player_id": "p2", "space_index": 3, "price": 30}),
+        (3, "CASH_CHANGED", "p2", {"player_id": "p2", "delta": -30, "reason": "auction_bid"}),
+        (3, "HOUSE_BUILT", "p2", {"player_id": "p2", "space_index": 3, "count": 1}),
+        (3, "HOUSE_BUILT", "p2", {"player_id": "p2", "space_index": 1, "count": 2}),
+    ])
+    files.write_decision({
+        "phase": "decision_resolved", "decision_id": "dec-1", "decision_type": "BUY_OR_AUCTION_DECISION",
+        "player_id": "p1", "retry_used": True, "final_action": {"action": "buy_property"},
+        "attempts": [{"validation_errors": ["bad"]}, {"validation_errors": []}], "latency_ms": 123,
+    })
+    files.write_action({"decision_id": "dec-1", "actor_player_id": "p1", "action": {"action": "buy_property"}})
+    files.write_summary({
+        "winner_player_id": "p1", "turn_count": 4, "reason": "TURN_LIMIT",
+        "players": {"p1": {"cash": 1580, "net_worth_estimate": 1580},
+                    "p2": {"cash": 1200, "net_worth_estimate": 1370}},
+    })
+    card = write_scorecard_artifacts(files)
+    a, b = card["players"]
+    assert json.loads(files.scorecard_path.read_bytes()) == card
+    assert json.loads(files.scorecard_players_path.read_bytes()) == card["players"]
+    assert read_jsonl_strict(files.scorecard_decisions_path) == card["decision_rows"]
+    assert read_jsonl_strict(files.scorecard_events_path) == card["event_rows"]
+    assert card["run"]["total_rent_paid"] == a["rent_collected"] == b["rent_paid"] == 12
+    assert card["run"]["total_houses_built"] == b["houses_owned"] == 3
+    assert card["run"]["strategic_descriptive_metrics"]["development_event_count"] == 2
+    assert b["final_complete_color_group_count"] == b["final_developed_monopoly_count"] == 1
+    assert card["run"]["decision_stats"]["invalid_attempts"] == a["retries_used"] == 1
+    assert a["winner"] and a["primary_score"] == 1580
+    assert a["properties_bought_directly"] == b["properties_won_by_auction"] == 1
+    assert a["properties_lost_by_trade"] == b["properties_acquired_by_trade"] == 1
+    assert (a["counters_made"], b["counters_made"]) == (1, 2)
+    assert (a["trades_rejected"], b["trades_rejected"]) == (1, 0)
+    assert [row["player_id"] for row in card["event_rows"] if row["type"] == "TRADE_COUNTERED"] == ["p2", "p2", "p1"]
+    assert card["scorecard_version"] == "scorecard_v4"
 
 
-def test_summary_bankruptcy_cash_does_not_mark_creditor_bankrupt(tmp_path) -> None:
-    run_files = init_run_files(tmp_path, "run-bankruptcy-summary")
-    run_files.write_players(
-        {
-            "schema_version": "v1",
-            "players": [
-                {"player_id": "winner", "name": "Winner", "openrouter_model_id": "model/w"},
-                {"player_id": "debtor", "name": "Debtor", "openrouter_model_id": "model/d"},
-                {"player_id": "p3", "name": "P3", "openrouter_model_id": "model/3"},
-                {"player_id": "p4", "name": "P4", "openrouter_model_id": "model/4"},
-            ],
-        }
-    )
-    for seq, event in enumerate(
-        [
-            {
-                "type": "CASH_CHANGED",
-                "payload": {"player_id": "debtor", "delta": -42, "reason": "BANKRUPTCY_CASH"},
-            },
-            {
-                "type": "CASH_CHANGED",
-                "payload": {"player_id": "winner", "delta": 42, "reason": "BANKRUPTCY_CASH"},
-            },
-            {
-                "type": "CASH_CHANGED",
-                "payload": {"player_id": "debtor", "delta": 0, "reason": "BANKRUPTCY"},
-            },
-            {
-                "type": "GAME_ENDED",
-                "payload": {"winner_player_id": "winner", "reason": "BANKRUPTCY"},
-            },
-        ]
-    ):
-        run_files.write_event(
-            {
-                "schema_version": "v1",
-                "run_id": "run-bankruptcy-summary",
-                "event_id": f"evt-{seq}",
-                "seq": seq,
-                "turn_index": 12,
-                "ts_ms": seq,
-                "actor": {"kind": "ENGINE", "player_id": None},
-                **event,
-            }
-        )
+def test_bankruptcy_distinguishes_bank_repossession_from_creditor_transfers(tmp_path) -> None:
+    files = init_run_files(tmp_path, "run-bankruptcy")
+    _record_events(files, [
+        (0, "PROPERTY_PURCHASED", "a", {"player_id": "a", "space_index": 1, "price": 60}),
+        (0, "PROPERTY_PURCHASED", "a", {"player_id": "a", "space_index": 3, "price": 60}),
+        (0, "HOUSE_BUILT", "a", {"player_id": "a", "space_index": 1, "count": 1}),
+        (1, "CASH_CHANGED", "a", {"player_id": "a", "delta": 0, "reason": "BANKRUPTCY"}),
+        (1, "CASH_CHANGED", "a", {"player_id": "a", "delta": 0, "reason": "BANKRUPTCY_ASSETS_TO_BANK"}),
+        (2, "PROPERTY_PURCHASED", "b", {"player_id": "b", "space_index": 1, "price": 60}),
+        (3, "CASH_CHANGED", "b", {"player_id": "b", "delta": -42, "reason": "BANKRUPTCY_CASH"}),
+        (3, "CASH_CHANGED", "c", {"player_id": "c", "delta": 42, "reason": "BANKRUPTCY_CASH"}),
+        (3, "CASH_CHANGED", "b", {"player_id": "b", "delta": 0, "reason": "BANKRUPTCY"}),
+        (3, "PROPERTY_PURCHASED", "c", {"player_id": "c", "space_index": 1, "price": 0}),
+        (3, "GAME_ENDED", None, {"winner_player_id": "c", "reason": "BANKRUPTCY"}),
+    ])
+    summary = build_summary(files)
+    assert summary["winner_player_id"] == "c" and not summary["players"]["c"]["bankrupt"]
+    assert summary["players"]["b"]["bankrupt"]
+    assert summary["players"]["c"]["building_value_estimate"] == 0
+    files.write_summary(summary)
+    card = write_scorecard_artifacts(files)
+    a, b, c = card["players"]
+    assert a["bankruptcy_creditor_type"] == "bank" and a["properties_lost_by_bankruptcy"] == 2
+    assert b["bankruptcy_creditor_player_id"] == "c" and b["properties_lost_by_bankruptcy"] == 1
+    assert c["opponents_bankrupted"] == 1 and not c["bankrupt"]
+    assert c["final_property_count"] == 1 and c["final_building_value_estimate"] == 0
+    assert card["run"]["total_property_purchase_count"] == 3
+    assert card["run"]["total_property_purchase_volume"] == 180
 
-    summary = build_summary(run_files)
 
-    assert summary["winner_player_id"] == "winner"
-    assert summary["players"]["winner"]["bankrupt"] is False
-    assert summary["players"]["debtor"]["bankrupt"] is True
+def test_scorecard_turn_observations_ignore_duplicate_snapshots_and_idle_seats(tmp_path) -> None:
+    files = init_run_files(tmp_path, "turns")
+    _record_events(files, [
+        (0, "TURN_STARTED", None, {}),
+        (0, "LLM_DECISION_REQUESTED", None, {"player_id": "a", "decision_type": "JAIL_DECISION"}),
+        (0, "CASH_CHANGED", "a", {"player_id": "a", "delta": -1430, "reason": "RENT"}),
+        (0, "LLM_DECISION_REQUESTED", None, {"player_id": "b", "decision_type": "TRADE_RESPONSE_DECISION"}),
+        (0, "TURN_ENDED", None, {}),
+        (1, "TURN_STARTED", None, {}),
+        (1, "DICE_ROLLED", "b", {}),
+        (1, "CASH_CHANGED", "b", {"player_id": "b", "delta": -1450, "reason": "RENT"}),
+        (1, "CASH_CHANGED", "b", {"player_id": "b", "delta": 50, "reason": "MORTGAGE"}),
+        (1, "TURN_ENDED", None, {}),
+    ])
+    for _ in range(3):
+        files.write_snapshot({"phase": "AWAITING_DECISION", "turn_index": 1,
+                              "players": [{"player_id": "a", "cash": 70}, {"player_id": "b", "cash": 50}]})
+    a, b = write_scorecard_artifacts(files)["players"]
+    assert (a["jail_turns"], b["jail_turns"]) == (1, 0)
+    assert (a["ended_turn_low_cash_count"], b["ended_turn_low_cash_count"]) == (1, 0)
+    assert b["lowest_cash_reached"] == 50
 
 
 def test_scorecard_winner_not_bankrupt_even_if_summary_is_stale(tmp_path) -> None:
-    run_files = init_run_files(tmp_path, "run-scorecard-winner-bankrupt-guard")
-    run_files.write_players(
-        {
-            "schema_version": "v1",
-            "players": [
-                {"player_id": "winner", "name": "Winner", "openrouter_model_id": "model/w"},
-                {"player_id": "p2", "name": "P2", "openrouter_model_id": "model/2"},
-                {"player_id": "p3", "name": "P3", "openrouter_model_id": "model/3"},
-                {"player_id": "p4", "name": "P4", "openrouter_model_id": "model/4"},
-            ],
-        }
-    )
-    run_files.write_seat_assignment(
-        {
-            "schema_version": "v1",
-            "assignments": [
-                {"player_id": "winner", "seat_index": 0, "turn_order": 0},
-                {"player_id": "p2", "seat_index": 1, "turn_order": 1},
-                {"player_id": "p3", "seat_index": 2, "turn_order": 2},
-                {"player_id": "p4", "seat_index": 3, "turn_order": 3},
-            ],
-        }
-    )
-    run_files.write_event(
-        {
-            "schema_version": "v1",
-            "run_id": "run-scorecard-winner-bankrupt-guard",
-            "event_id": "evt-end",
-            "seq": 0,
-            "turn_index": 10,
-            "ts_ms": 0,
-            "actor": {"kind": "ENGINE", "player_id": None},
-            "type": "GAME_ENDED",
-            "payload": {"winner_player_id": "winner", "reason": "BANKRUPTCY"},
-        }
-    )
-    run_files.write_summary(
-        {
-            "run_id": "run-scorecard-winner-bankrupt-guard",
-            "winner_player_id": "winner",
-            "turn_count": 10,
-            "reason": "BANKRUPTCY",
-            "players": {
-                "winner": {"name": "Winner", "cash": 2000, "net_worth_estimate": 2000, "bankrupt": True, "turns_played": 10},
-                "p2": {"name": "P2", "cash": 0, "net_worth_estimate": 0, "bankrupt": True, "turns_played": 9},
-                "p3": {"name": "P3", "cash": 0, "net_worth_estimate": 0, "bankrupt": True, "turns_played": 8},
-                "p4": {"name": "P4", "cash": 0, "net_worth_estimate": 0, "bankrupt": True, "turns_played": 7},
-            },
-        }
-    )
+    files = init_run_files(tmp_path, "winner")
+    _record_events(files, [(10, "GAME_ENDED", None, {"winner_player_id": "winner", "reason": "BANKRUPTCY"})])
+    files.write_summary({"winner_player_id": "winner", "turn_count": 10,
+                         "players": {"winner": {"cash": 2000, "net_worth_estimate": 2000, "bankrupt": True}}})
+    winner, = write_scorecard_artifacts(files)["players"]
+    assert winner["winner"] and not winner["bankrupt"] and winner["survival_censored"]
+    assert winner["score_matrix"]["survival_score"] == 1.0
 
-    scorecard = write_scorecard_artifacts(run_files)
-    players = {entry["player_id"]: entry for entry in scorecard["players"]}
 
-    assert players["winner"]["winner"] is True
-    assert players["winner"]["bankrupt"] is False
-    assert players["winner"]["score_matrix"]["survival_score"] == 1.0
+def test_terminal_holdings_compare_deeds_even_when_counts_match(tmp_path) -> None:
+    files = init_run_files(tmp_path, "holdings")
+    _record_events(files, [(0, "PROPERTY_PURCHASED", "a", {"player_id": "a", "space_index": 1, "price": 60})])
+    files.write_snapshot({"turn_index": 0, "phase": "GAME_OVER", "board": [{"index": 3, "owner_id": "a"}]})
+    with pytest.raises(ValueError, match="Derived holdings disagree"):
+        write_scorecard_artifacts(files)
+    assert not files.scorecard_path.exists()
 
 
 def test_write_usage_artifacts_from_openrouter_actuals(tmp_path) -> None:
@@ -347,16 +243,8 @@ def test_write_usage_artifacts_from_openrouter_actuals(tmp_path) -> None:
     )
 
     usage = write_usage_artifacts(run_files)
-    attempts = [
-        json.loads(line)
-        for line in run_files.usage_attempts_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    decisions = [
-        json.loads(line)
-        for line in run_files.usage_decisions_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    attempts = read_jsonl_strict(run_files.usage_attempts_path)
+    decisions = read_jsonl_strict(run_files.usage_decisions_path)
     cost_report = json.loads(run_files.cost_report_path.read_text(encoding="utf-8"))
 
     assert usage["source"] == "openrouter_actuals_only"
@@ -375,6 +263,22 @@ def test_write_usage_artifacts_from_openrouter_actuals(tmp_path) -> None:
     assert usage["by_player"]["p1"]["cost"] is None
     assert cost_report["total_actual_cost"] is None
     assert cost_report["total_estimated_cost"] is None
+
+    # An interrupted call can have generation usage and no matching action or decision.
+    calls = run_files.run_dir / "calls"
+    calls.mkdir()
+    (calls / "extra.json").write_text(json.dumps({
+        "call_id": "extra", "decision_id": "unapplied", "attempt_index": 0, "status": "received",
+        "request": {"model": "model/a"}, "result": {"response_json": {"openrouter_generation": {
+            "status": "ok", "data": {"total_cost": 0.1, "tokens_prompt": 3, "tokens_completion": 4},
+        }}},
+    }))
+    summary = build_summary(run_files)
+    assert summary["decision_stats"]["total_decisions"] == 1
+    assert summary["token_usage"] == {
+        "prompt_tokens": 13, "completion_tokens": 9, "total_tokens": 22,
+        "total_cost": None, "known_cost_subtotal": 0.1123,
+    }
 
 
 def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
@@ -412,22 +316,10 @@ def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
     )
 
     result = write_trace_failure_artifacts(run_files)
-    trace_findings = [
-        json.loads(line)
-        for line in run_files.trace_findings_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    failure_findings = [
-        json.loads(line)
-        for line in run_files.failure_findings_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    trace_findings = read_jsonl_strict(run_files.trace_findings_path)
+    failure_findings = read_jsonl_strict(run_files.failure_findings_path)
     failure_summary = json.loads(run_files.failure_summary_path.read_text(encoding="utf-8"))
-    review_queue = [
-        json.loads(line)
-        for line in run_files.review_queue_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    review_queue = read_jsonl_strict(run_files.review_queue_path)
 
     assert result["trace_summary"]["total_findings"] >= 2
     assert any(finding["finding_type"] == "large_rent_payment" for finding in trace_findings)

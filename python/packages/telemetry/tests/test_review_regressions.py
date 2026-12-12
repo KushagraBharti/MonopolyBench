@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from monopoly_telemetry import build_summary, build_usage_report, init_run_files, write_usage_artifacts
+from monopoly_telemetry import build_scorecard, build_summary, build_usage_report, init_run_files, write_usage_artifacts
 from monopoly_telemetry.commit import repair_committed_tails, write_commit
 from monopoly_telemetry.scorecard import _rank_players
 from monopoly_telemetry.experiment import build_review_cost_aggregate
@@ -170,6 +170,14 @@ def test_reported_zero_has_priority_over_generation_and_aliases(tmp_path):
     for field in ("cost", "native_prompt_tokens", "native_completion_tokens", "native_total_tokens",
                   "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_write_tokens"):
         assert row[field] == report["totals"][field] == 0, field
+    # A historical report can contain both provider fields and stale aliases.
+    files.write_players({"players": [{"player_id": "p"}]})
+    report["totals"].update({"input_tokens": 3, "output_tokens": 5})
+    report["by_player"]["p"] = report["totals"]
+    files.write_json_artifact(files.usage_path, report)
+    scorecard = build_scorecard(files)
+    for metrics in (scorecard["run"]["usage_metrics"], scorecard["players"][0]):
+        assert metrics["total_input_tokens"] == metrics["total_output_tokens"] == metrics["total_tokens"] == 0
 
 
 @pytest.mark.parametrize("journal", ["actions", "decisions"])
@@ -238,3 +246,6 @@ def test_invalid_attempt_rate_divides_calls_by_calls_not_decisions():
     assert run_metrics["decision_stats"]["attempts"] == 3
     assert by_player["p1"]["invalid_attempt_rate"] == pytest.approx(2 / 3)
     assert by_player["p2"]["invalid_attempt_rate"] is None  # A baseline seat made no model calls.
+    assert by_player["p2"]["valid_first_response_count"] == 0
+    assert by_player["p2"]["valid_first_response_rate"] is None
+    assert by_player["p1"]["valid_first_response_rate"] == 0.5
