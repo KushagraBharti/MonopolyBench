@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+import csv
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,34 @@ class ResearchLogs:
     starts: int
 
 
+def read_document(run: Path, name: str, hashes: dict[str, str]) -> Row:
+    data = (run / name).read_bytes()
+    document = json.loads(data)
+    if not isinstance(document, dict):
+        raise ValueError(f"{run / name}: expected object")
+    hashes[name] = sha256(data).hexdigest()
+    return document
+
+
+def read_rows(run: Path, name: str, hashes: dict[str, str]) -> Iterator[Row]:
+    if not (run / name).is_file():
+        raise FileNotFoundError(run / name)
+    digest = sha256()
+    yield from iter_jsonl_strict(run / name, observe_bytes=digest.update)
+    hashes[name] = digest.hexdigest()
+
+
+def write_csv(path: Path, rows: list[Row]) -> None:
+    """Emit all columns, including keys first introduced by a later row."""
+    fields = list(dict.fromkeys(key for row in rows for key in row))
+    with path.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: json.dumps(v, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                             if isinstance(v, (dict, list)) else v for k, v in row.items()})
+
+
 def _compact(decision: Row, review: bool) -> Row:
     # Prompt copies and raw generations dominate the log. Keep only the fields
     # needed after the current line has been validated and fingerprinted.
@@ -37,7 +67,7 @@ def _compact(decision: Row, review: bool) -> Row:
     for a in decision.get("attempts", []):
         if not isinstance(a, dict):
             raise ValueError(f"Invalid attempt in {row['decision_id']}")
-        keys = ["outcome", "reason", "validation_errors", "response_condition", "requested_model"]
+        keys = ["outcome", "reason", "validation_errors", "response_condition", "requested_model", "call_id"]
         if review:
             keys += ["assistant_content", "parsed_tool_call", "parsed_tool_calls"]
         item = {k: a[k] for k in keys if k in a}
@@ -60,14 +90,7 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
     """Join by explicit identities. Never infer a decision from turn number or list position."""
     hashes: dict[str, str] = {}
 
-    def rows(name: str) -> Iterator[Row]:
-        if not (run / name).is_file():
-            raise FileNotFoundError(run / name)
-        digest = sha256()
-        yield from iter_jsonl_strict(run / name, observe_bytes=digest.update)
-        hashes[name] = digest.hexdigest()
-
-    events = list(rows("events.jsonl"))
+    events = list(read_rows(run, "events.jsonl", hashes))
     if not events:
         raise ValueError(f"{run}: empty event log")
     run_id = _identifier(events[0], "run_id")
@@ -78,7 +101,7 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
         seq = event.get("seq")
         if event.get("run_id") != run_id or eid in by_event or type(seq) is not int or seq <= last:
             raise ValueError(f"{run_id}: duplicate, foreign or unordered event {eid}")
-        if not isinstance(event.get("payload"), dict) or not event.get("type"):
+        if not isinstance(event.get("payload"), dict) or not isinstance(event.get("type"), str) or not event["type"]:
             raise ValueError(f"{run_id}: incomplete event {eid}")
         by_event[eid] = event
         last = seq
@@ -91,7 +114,8 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
     # A game can finish without reaching a single decision. The live writer
     # creates journals lazily. Missing records otherwise invalidate the export.
     needs_decisions = bool(requested) or (run / "decisions.jsonl").is_file() or (run / "actions.jsonl").is_file()
-    for line, d in enumerate(rows("decisions.jsonl") if needs_decisions else (), 1):
+    journal = read_rows(run, "decisions.jsonl", hashes) if needs_decisions else ()
+    for line, d in enumerate(journal, 1):
         key = _identifier(d, "decision_id")
         identity = tuple(d.get(k) for k in ("player_id", "turn_index", "decision_type", "openrouter_model_id"))
         if d.get("run_id") != run_id or key in decisions or identity != starts.get(key, identity):
@@ -114,8 +138,8 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
             emitted[eid] = key
         if ids:
             seqs = [by_event[eid]["seq"] for eid in ids]
-            if any(left >= right for left, right in zip(seqs, seqs[1:])):
-                raise ValueError(f"{key}: unordered emitted events")
+            if any(left + 1 != right for left, right in zip(seqs, seqs[1:])):
+                raise ValueError(f"{key}: noncontiguous emitted events")
             for field, eid in (("start", ids[0]), ("end", ids[-1])):
                 expected = by_event[eid]["seq"]
                 if decision.setdefault(f"emitted_event_seq_{field}", expected) != expected:
@@ -133,28 +157,39 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
         # identifies its own subject. Do not label it with the preceding move.
         direct = event["payload"].get("decision_id")
         cause = emitted.get(event["event_id"])
+        if direct is not None:
+            if not isinstance(direct, str) or direct not in decisions:
+                raise ValueError(f"{run_id}: unrecognized decision on {event['event_id']}")
+            if event["type"] == "LLM_DECISION_REQUESTED":
+                subject = decisions[direct]
+                if event.get("turn_index") != subject["turn_index"] or any(
+                    event["payload"].get(k) != subject.get(k) for k in ("player_id", "decision_type")
+                    if k in event["payload"]
+                ):
+                    raise ValueError(f"{direct}: request and resolution differ")
         if direct and cause and cause != direct and event["type"] != "LLM_DECISION_REQUESTED":
             raise ValueError(f"{run_id}: inconsistent decision for {event['event_id']}")
         event["source_decision_id"] = direct or cause
 
-    applied = list(rows("actions.jsonl")) if actions and needs_decisions else []
+    applied = list(read_rows(run, "actions.jsonl", hashes)) if actions and needs_decisions else []
     if actions:
-        _check_actions(applied, decisions)
+        _check_actions(applied, decisions, run_id)
     return ResearchLogs(run_id, events, decisions, applied, hashes, started)
 
 
-def _check_actions(actions: list[Row], decisions: dict[str, Row]) -> None:
+def _check_actions(actions: list[Row], decisions: dict[str, Row], run_id: str) -> None:
     if len(actions) != len(decisions):
         raise ValueError("Action and resolution counts differ")
     seen: set[str] = set()
     for row in actions:
         key = _identifier(row, "decision_id")
         d = decisions.get(key)
-        if key in seen or d is None:
+        if key in seen or d is None or row.get("run_id", run_id) != run_id:
             raise ValueError(f"Repeated or unmatched action {key}")
         seen.add(key)
         action = row.get("action")
-        if (d.get("applied") is not True or not isinstance(action, dict) or not action.get("action")
+        if (d.get("applied") is not True or not isinstance(action, dict)
+                or not isinstance(action.get("action"), str) or not action["action"]
                 or row.get("actor_player_id") != d.get("player_id") or d.get("final_action") != action
                 or action.get("decision_id", key) != key
                 or any(row.get(k, d.get(k)) != d.get(k) for k in ("decision_type", "turn_index"))):

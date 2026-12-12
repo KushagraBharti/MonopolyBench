@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import csv
+from hashlib import sha256
+import importlib.util
 import json
 from pathlib import Path
+import zipfile
 
 import pytest
 
+from monopoly_telemetry.board import load_board_spec
 from monopoly_telemetry.expanded_metrics import analyze_saved_game
 from monopoly_telemetry.writer_jsonl import write_jsonl
 
@@ -48,6 +52,7 @@ def _make_saved_game(saved: Path) -> Path:
     trade = {"initiator_player_id": "A", "counterparty_player_id": "B"}
     deed, money = {"cash": 0, "properties": ["MEDITERRANEAN_AVENUE"]}, {"cash": 60, "properties": []}
     emit("LLM_DECISION_REQUESTED", decision_id="d", player_id="A")
+    emit("LLM_PRIVATE_THOUGHT", "A", player_id="A", decision_id="d", thought="do not print")
     proposal = emit("TRADE_PROPOSED", "A", **trade, offer=deed, request=money)
     emit("TRADE_COUNTERED", "B", **trade, offer=money, request=deed)
     emit("TRADE_ACCEPTED", "A", **trade, offer=money, request=deed)
@@ -58,10 +63,10 @@ def _make_saved_game(saved: Path) -> Path:
     pledge("B", 1, -33)
 
     emit("AUCTION_STARTED", property_space="BOARDWALK", initiator_player_id="A")
-    emit("AUCTION_BID_PLACED", "B", bidder_player_id="B", bid_amount=300)
-    emit("AUCTION_PLAYER_DROPPED", "A", player_id="A")
+    emit("AUCTION_BID_PLACED", "B", bidder_player_id="B", bid_amount=300, property_space="BOARDWALK")
+    emit("AUCTION_PLAYER_DROPPED", "A", player_id="A", property_space="BOARDWALK")
     purchase("B", 39, 300, "auction_bid")
-    emit("AUCTION_ENDED", winning_bid=300, winner_player_id="B", reason="SOLD")
+    emit("AUCTION_ENDED", winning_bid=300, winner_player_id="B", reason="SOLD", property_space="BOARDWALK")
     pledge("B", 39, 200)
     cash("B", -1344, "BANKRUPTCY_CASH")
     cash("A", 1344, "BANKRUPTCY_CASH")
@@ -78,22 +83,38 @@ def _make_saved_game(saved: Path) -> Path:
     cash("C", 0, "BANKRUPTCY_ASSETS_TO_BANK")
     emit("GAME_ENDED", winner_player_id="A", reason="BANKRUPTCY")
     write_jsonl(run / "events.jsonl", events)
-    action = {"action": "propose_trade", "args": {}, "decision_id": "d"}
+    action = {"action": "propose_trade", "args": {}, "decision_id": "d", "private_thought": "do not print"}
     write_jsonl(run / "actions.jsonl", [{"decision_id": "d", "actor_player_id": "A", "action": action}])
     header = {"run_id": "test-run", "turn_index": 1, "decision_id": "d", "player_id": "A",
-              "decision_type": "POST_TURN_ACTION_DECISION"}
+              "decision_type": "POST_TURN_ACTION_DECISION", "openrouter_model_id": "participant"}
     start = dict(header, phase="decision_started")
     end = dict(header, phase="decision_resolved", applied=True, final_action=action, latency_ms=0,
-               attempts=[{"outcome": "valid"}], emitted_event_ids=[proposal])
+               attempts=[{"outcome": "refused", "validation_errors": ["Provider refused"], "call_id": "c0"},
+                         {"outcome": "valid", "call_id": "c1"}],
+               emitted_event_ids=[proposal])
     write_jsonl(run / "decisions.jsonl", [start, start, end])
+    write_jsonl(run / "usage_attempts.jsonl", [
+        dict(header, call_id="c0", attempt_index=0, cost=0, latency_ms=0, input_tokens=0, prompt_tokens=9),
+        dict(header, call_id="c1", attempt_index=1, cost=1.25, latency_ms=10, input_tokens=12,
+             requested_model_id="alternate", fallback_model_used=True),
+        dict(header, call_id="unused", attempt_index=1, cost=None, applied=False),
+    ])
     (run / "state").mkdir()
-    (run / "state/turn_0000.json").write_text(json.dumps({
-        "turn_index": 0, "phase": "AWAITING_DECISION",
-        "players": [{"player_id": p, "cash": 1250 if p == "A" else 1500} for p in "ABC"],
-    }))
+    board = [dict(s, owner_id=None, houses=0, hotel=False, mortgaged=False) for s in load_board_spec()["spaces"]]
+    state = {"run_id": "test-run", "phase": "AWAITING_DECISION", "turn_index": 0, "board": board,
+             "bank": {"houses_remaining": 32, "hotels_remaining": 12},
+             "players": [{"player_id": p, "cash": 1250 if p == "A" else 1500} for p in "ABC"]}
+    (run / "state/turn_0000.json").write_text(json.dumps(state))
+    turn = events[-1]["turn_index"]
+    state.update(turn_index=turn, phase="START_TURN")
+    (run / f"state/turn_{turn:04d}.json").write_text(json.dumps(state))
+    board[1].update(owner_id="A", mortgaged=True)
+    board[39].update(owner_id="A")
+    state.update(phase="GAME_OVER", players=[{"player_id": p, "cash": 2640 if p == "A" else 0} for p in "ABC"])
+    (run / f"state/turn_{turn:04d}_snapshot_0001.json").write_text(json.dumps(state))
     (run / "players.json").write_text(json.dumps({"players": [{"player_id": p} for p in "ABC"]}))
     (run / "summary.json").write_text(json.dumps({
-        "run_id": "test-run", "winner_player_id": "A",
+        "run_id": "test-run", "winner_player_id": "A", "turn_count": turn, "reason": "BANKRUPTCY",
         "players": {p: {"cash": 2640 if p == "A" else 0, "bankrupt": p != "A"} for p in "ABC"},
     }))
     return run
@@ -104,12 +125,57 @@ def _csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(f))
 
 
+def _check_archive(saved: Path, out: Path) -> None:
+    # The cloud finalizer loads this module by path, outside the Python package.
+    path = Path(__file__).resolve().parents[4] / "scripts/standardize_saved_games.py"
+    spec = importlib.util.spec_from_file_location("cloud_analysis", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    original = saved / "analysis/expanded_metrics/summary.json"
+    before = original.read_bytes()
+    (saved / "notes.txt").write_text("unrelated")
+    with pytest.raises(FileExistsError):
+        module.generate_analysis(saved)
+    manifest = module.export_archive(saved, out, plots=False)
+    tables = out / "analysis/tables"
+    assert (manifest["counts"]["decision_starts"], manifest["counts"]["decision_rows"]) == (2, 1)
+    assert manifest["source_sha256"]["decisions.jsonl"] == sha256((saved / "run/decisions.jsonl").read_bytes()).hexdigest()
+    d, = _csv(tables / "decisions.csv")
+    assert (d["selected_action_type"], d["latency_ms"], d["source_line"]) == ("propose_trade", "0", "3")
+    assert all("do not print" not in p.read_text() for p in tables.glob("*.csv"))
+    counter, = [e for e in _csv(tables / "events.csv") if e["event_type"] == "TRADE_COUNTERED"]
+    assert counter["player_id"] == "B"
+    a, *_ = _csv(tables / "model_usage.csv")
+    assert (a["cost"], a["known_cost_subtotal"], a["missing_cost_calls"]) == ("", "1.25", "1")
+    assert (a["fallback_model_calls"], a["fallback_model_cost"], a["retry_attempts"]) == ("1", "1.25", "1")
+    assert (a["input_tokens"], a["known_input_tokens_subtotal"], a["unlinked_calls"]) == ("", "12", "1")
+    states = [s for s in _csv(tables / "state_by_turn_player.csv") if s["player_id"] == "A"]
+    assert [s["canonical"] for s in states] == ["True", "True", "False"]
+    assert (states[-1]["phase"], states[-1]["net_worth_estimate"]) == ("GAME_OVER", "3070")
+    with zipfile.ZipFile(out / f"{saved.name}-analysis.zip") as bundle:
+        assert set(bundle.namelist()) == {p.relative_to(out).as_posix() for p in (out / "analysis").rglob("*") if p.is_file()}
+        assert all(bundle.read(n) == (out / n).read_bytes() for n in bundle.namelist())
+    with pytest.raises(FileExistsError):
+        module.export_archive(saved, out, plots=False)
+    assert original.read_bytes() == before and (saved / "notes.txt").read_text() == "unrelated"
+    calls = saved / "run/usage_attempts.jsonl"
+    calls.write_bytes(calls.read_bytes().replace(b"unused", b"c1"))
+    bad = out.with_name("bad-ledger")
+    with pytest.raises(ValueError, match="repeated usage call"):
+        module.export_archive(saved, bad, plots=False)
+    assert not bad.exists()
+
+
 def test_expanded_metrics_reconstructs_domain_episodes(tmp_path: Path) -> None:
+    archive = tmp_path / "archive"
+    tmp_path = tmp_path / "game"
     run = _make_saved_game(tmp_path)
     result = analyze_saved_game(tmp_path)
     out = tmp_path / "analysis/expanded_metrics"
     assert (result["counts"]["decision_starts"], result["counts"]["resolved_decisions"]) == (2, 1)
     a, b, c = result["player_metrics"]
+    assert a["invalid_attempts"] == 1
     assert a["trade_acceptance_rate_as_initiator"] == 1 and a["mean_trade_counteroffers"] == 1
     trade, = _csv(out / "trade_episodes.csv")
     assert (trade["offer_revisions"], trade["final_offer_player_id"]) == ("0", "B")
@@ -124,6 +190,7 @@ def test_expanded_metrics_reconstructs_domain_episodes(tmp_path: Path) -> None:
     assert a["optimal_decision_status"] == "REQUIRES_DECLARED_ORACLE"
     with pytest.raises(FileExistsError):
         analyze_saved_game(tmp_path)
+    _check_archive(tmp_path, archive)
     bad = tmp_path / "rejected"
     (run / "summary.json").write_bytes((run / "summary.json").read_bytes().replace(b"2640", b"2639"))
     with pytest.raises(ValueError, match="cash ledger"):
