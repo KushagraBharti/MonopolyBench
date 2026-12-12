@@ -24,6 +24,19 @@ def test_third_jail_roll_finances_fine_and_moves_once():
     assert next_decision["decision_type"] == "BUY_OR_AUCTION_DECISION"
 
 
+def test_bankrupt_jail_debtor_cannot_use_the_reserved_roll():
+    game = make_engine(seats=3)
+    player = game.state.players[0]
+    player.cash, player.position, player.in_jail, player.jail_turns = 0, 10, True, 2
+    game._rng.roll_dice = lambda: (1, 2)
+    _, _, jail, _ = game.advance_until_decision()
+    _, _, debt, _ = game.apply_action(action(jail, "roll_for_doubles"))
+    _, events, decision, _ = game.apply_action(action(debt, "declare_bankruptcy"))
+    assert player.bankrupt and player.position == 10
+    assert decision is None and events[-1]["type"] == "TURN_ENDED"
+    assert game.state.active_player_id == "p2"
+
+
 def test_birthday_finances_other_player_and_resumes_turn_owner():
     game = make_engine(seed=7, seats=4)
     recipient, debtor = game.state.players[:2]
