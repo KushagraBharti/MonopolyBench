@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 
 from monopoly_engine.board import normalize_space_key
 from monopoly_telemetry import RunFiles
+from monopoly_telemetry.execution_cost import first_number
 
 from .action_validation import validate_action_payload
 from .openrouter_client import OpenRouterResult, is_provider_refusal
@@ -1251,41 +1252,31 @@ def _generation_data_from_result(generation_result: OpenRouterResult) -> dict[st
 def _merge_generation_usage(response_json: dict[str, Any], generation_data: dict[str, Any]) -> None:
     usage_value = response_json.get("usage")
     usage = dict(usage_value) if isinstance(usage_value, dict) else {}
-    _set_missing_number(usage, "prompt_tokens", generation_data.get("tokens_prompt"))
-    _set_missing_number(usage, "completion_tokens", generation_data.get("tokens_completion"))
-    if not isinstance(usage.get("total_tokens"), (int, float)):
-        total_tokens = generation_data.get("total_tokens")
-        if not isinstance(total_tokens, (int, float)):
-            prompt_tokens = usage.get("prompt_tokens")
-            completion_tokens = usage.get("completion_tokens")
-            if isinstance(prompt_tokens, (int, float)) and isinstance(completion_tokens, (int, float)):
-                total_tokens = int(prompt_tokens) + int(completion_tokens)
-        _set_missing_number(usage, "total_tokens", total_tokens)
-    _set_missing_number(usage, "cost", generation_data.get("total_cost") or generation_data.get("usage"))
-
     native_value = usage.get("native_tokens")
     native = dict(native_value) if isinstance(native_value, dict) else {}
-    _set_missing_number(native, "prompt_tokens", generation_data.get("native_tokens_prompt"))
-    _set_missing_number(native, "completion_tokens", generation_data.get("native_tokens_completion"))
-    if not isinstance(native.get("total_tokens"), (int, float)):
-        native_prompt = native.get("prompt_tokens")
-        native_completion = native.get("completion_tokens")
-        if isinstance(native_prompt, (int, float)) and isinstance(native_completion, (int, float)):
-            native["total_tokens"] = int(native_prompt) + int(native_completion)
-    _set_missing_number(usage, "reasoning_tokens", generation_data.get("native_tokens_reasoning"))
-    _set_missing_number(usage, "cached_tokens", generation_data.get("native_tokens_cached"))
+    for counts, prefix in ((usage, ""), (native, "native_")):
+        for field in ("prompt", "completion"):
+            _backfill(counts, f"{field}_tokens", generation_data.get(f"{prefix}tokens_{field}"))
+        _backfill(counts, "total_tokens", generation_data.get(f"{prefix}total_tokens"))
+        prompt = first_number(counts.get("prompt_tokens"))
+        completion = first_number(counts.get("completion_tokens"))
+        if prompt is not None and completion is not None:
+            _backfill(counts, "total_tokens", int(prompt) + int(completion))
+    _backfill(usage, "reasoning_tokens", generation_data.get("native_tokens_reasoning"))
+    _backfill(usage, "cached_tokens", generation_data.get("native_tokens_cached"))
+    # A free generation is a reported charge. Only missing data needs a fallback.
+    cost = first_number(generation_data.get("total_cost"), generation_data.get("usage"))
+    _backfill(usage, "cost", cost)
+    _backfill(response_json, "total_cost", generation_data.get("total_cost"))
+    _backfill(response_json, "cost", cost)
     if native:
         usage["native_tokens"] = native
     if usage:
         response_json["usage"] = usage
-    _set_missing_number(response_json, "total_cost", generation_data.get("total_cost"))
-    _set_missing_number(response_json, "cost", generation_data.get("total_cost") or generation_data.get("usage"))
 
 
-def _set_missing_number(target: dict[str, Any], key: str, value: Any) -> None:
-    if isinstance(target.get(key), (int, float)):
-        return
-    if isinstance(value, (int, float)):
+def _backfill(target: dict[str, Any], key: str, value: Any) -> None:
+    if first_number(target.get(key)) is None and first_number(value) is not None:
         target[key] = value
 
 
