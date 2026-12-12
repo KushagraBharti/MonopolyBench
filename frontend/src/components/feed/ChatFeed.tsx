@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useGameStore } from '@/state/store'
 import { buildActivity, type ActivityItem } from '@/domain/activity'
 import { getPlayerColor, getPlayerIndex } from '@/domain/monopoly/colors'
@@ -27,7 +27,7 @@ function Message({ id, player, players, text, decisionId }: {
       </span>
       {seat?.model_display_name && <span className="text-gray-600 font-mono text-[9px] normal-case" title="Configured participant. Inspect the decision to see which model answered.">{seat.model_display_name}</span>}
       <button type="button" onClick={() => inspect({ decisionId, eventId: id })}
-        className="text-[10px] font-bold uppercase text-neo-blue hover:underline px-1">Inspect</button>
+        className="min-h-7 text-[11px] font-bold uppercase text-neo-blue hover:underline px-1">Inspect</button>
     </div>
     <div className="max-w-[92%] border-[1.5px] border-black/30 p-2.5 text-[12px] rounded-[3px] bg-white whitespace-pre-wrap break-words leading-relaxed">
       {text}
@@ -93,7 +93,7 @@ export function ChatFeed() {
     card: formatCardTitle,
   }, events[0]?.run_id), [events, players])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (autoScroll && container.current) container.current.scrollTop = container.current.scrollHeight
   }, [autoScroll, events, showThoughts])
 
@@ -106,13 +106,13 @@ export function ChatFeed() {
       </label>
     </div>
     {!autoScroll && <button type="button" onClick={() => setAutoScroll(true)}
-      className="absolute top-12 left-1/2 -translate-x-1/2 z-30 brutal-btn bg-neo-yellow text-[9px] py-1 px-3 shadow-neo-sm rounded-[2px]">
+      className="absolute bottom-2 right-3 z-30 brutal-btn bg-neo-yellow text-[10px] min-h-8 py-1 px-3 shadow-neo-sm rounded-[2px]">
       Resume live
     </button>}
-    <div ref={container} className="flex-1 overflow-y-auto px-3 py-2 brutal-scroll space-y-5"
+    <div ref={container} className="flex-1 overflow-y-auto px-3 py-2 brutal-scroll space-y-5 pb-12"
       onScroll={event => {
         const { scrollTop, scrollHeight, clientHeight } = event.currentTarget
-        setAutoScroll(scrollHeight - scrollTop - clientHeight < 40)
+        setAutoScroll(scrollHeight - scrollTop - clientHeight < 2)
       }}>
       {!turns.length && <p className="pt-12 text-center text-[10px] font-bold uppercase tracking-wide text-gray-500">Waiting for messages</p>}
       {turns.map(turn => <section key={turn.id} className="space-y-2">

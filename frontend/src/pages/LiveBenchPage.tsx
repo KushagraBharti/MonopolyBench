@@ -33,6 +33,9 @@ export const LiveBenchPage = () => {
   const inspectorOpen = useGameStore(state => state.inspectorOpen);
   const setInspectorOpen = useGameStore(state => state.setInspectorOpen);
 
+  const active = snapshot?.phase !== 'GAME_OVER'
+    ? snapshot?.players.find(player => player.player_id === snapshot.active_player_id)
+    : undefined;
   const runState = runStatus.error ? 'FAILED'
     : runStatus.running ? runStatus.paused ? 'PAUSED' : 'RUNNING'
     : !runStatus.runId ? 'IDLE'
@@ -109,10 +112,10 @@ export const LiveBenchPage = () => {
   const badge = runState === 'FAILED' ? 'error' : runState === 'RUNNING' ? 'info' : runState === 'PAUSED' ? 'warning' : runState === 'ENDED' ? 'success' : 'neutral';
 
   return <>
-    <div inert={inspectorOpen || undefined} className="grid grid-cols-1 min-h-screen bg-neo-bg font-sans text-black lg:h-screen lg:grid-cols-[22rem_minmax(0,1fr)_21rem] lg:grid-rows-[auto_minmax(0,1fr)] lg:overflow-hidden 2xl:grid-cols-[24rem_minmax(0,1fr)_23rem]">
+    <div inert={inspectorOpen || undefined} className="grid grid-cols-1 min-h-screen bg-neo-bg font-sans text-black [overflow-wrap:anywhere] lg:h-dvh lg:grid-cols-[18rem_minmax(0,1fr)_18rem] xl:grid-cols-[22rem_minmax(0,1fr)_21rem] lg:grid-rows-[auto_minmax(0,1fr)] lg:overflow-hidden 2xl:grid-cols-[24rem_minmax(0,1fr)_23rem]">
       <header className="border-b-2 border-black bg-white lg:col-start-1 lg:row-start-1 lg:border-r-2 lg:border-b lg:border-b-black/10">
         <div className="space-y-2.5 px-3 py-2.5 border-b-2 border-black bg-neo-bg/60">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-1">
             <h1 className="text-base font-black uppercase leading-none">Monopoly<span className="text-neo-pink ml-0.5">Bench</span></h1>
             <div className="flex items-center gap-1.5">
               <span role="status" title={connection.lastError ?? connection.status} className={cn(
@@ -130,6 +133,14 @@ export const LiveBenchPage = () => {
         </div>
         <div className="p-2">
           <GameControls />
+          {connection.status === 'disconnected' && <p role="status" className="mt-2 text-xs font-bold text-red-800">
+            Updates disconnected. Showing the last received state.
+          </p>}
+          {snapshot && snapshot.run_id !== 'idle' && <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 border-t border-black/15 pt-2 text-xs font-bold">
+            <span className="font-mono tabular-nums">Turn {snapshot.turn_index}</span>
+            {active && <span className="text-neo-blue">{active.name || active.player_id}</span>}
+            <span className="ml-auto text-[10px] uppercase tracking-wide text-gray-600">{snapshot.phase.replaceAll('_', ' ')}</span>
+          </div>}
           {runStatus.error && <p role="alert" className="mt-2 text-xs font-bold text-red-800">{runStatus.error}</p>}
         </div>
       </header>
@@ -137,15 +148,17 @@ export const LiveBenchPage = () => {
       <main className="relative flex min-w-0 items-center justify-center overflow-hidden p-2 sm:p-4 lg:col-start-2 lg:row-start-1 lg:row-span-2">
         <div className="bench-backdrop" />
         <Board
+          key={snapshot?.run_id}
+          inspectable={!!snapshot}
           spaces={snapshot?.board ?? []}
           players={snapshot?.run_id === 'idle' ? [] : snapshot?.players ?? []}
           activePlayerId={snapshot?.active_player_id ?? null}
           phase={snapshot?.phase}
           highlightState={highlights}
+          overlay={<BoardEffectsLayer key={logResetId} />}
           label={`Monopoly board at turn ${snapshot?.turn_index ?? 0}`}
-          className="z-10 aspect-square w-full max-w-[min(100%,calc(100vh-2rem))] p-1 sm:p-3"
+          className="z-10 aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] p-1 sm:p-3"
         />
-        <BoardEffectsLayer key={logResetId} />
       </main>
 
       <aside aria-label="Players" className="space-y-2 p-2 min-h-0 border-t-2 border-black bg-white/60 brutal-scroll lg:col-start-1 lg:row-start-2 lg:border-t-0 lg:border-r-2 lg:overflow-y-auto">
@@ -155,7 +168,7 @@ export const LiveBenchPage = () => {
       </aside>
 
       <aside aria-label="Activity" className="flex flex-col h-[75vh] min-h-[22rem] border-t-2 border-black bg-white lg:col-start-3 lg:row-start-1 lg:row-span-2 lg:h-full lg:min-h-0 lg:border-l-2 lg:border-t-0">
-        <div className="px-3 py-2.5 border-b-2 border-black flex items-center gap-2 bg-neo-bg/60">
+        <div className="px-3 py-2.5 border-b-2 border-black flex flex-wrap items-center gap-2 bg-neo-bg/60">
           {(['Events', 'Feed'] as const).map(tab => (
             <button key={tab} type="button" className="bench-link" aria-pressed={rightTab === tab} onClick={() => setRightTab(tab)}>
               {tab}
@@ -166,7 +179,7 @@ export const LiveBenchPage = () => {
           <span className="text-lg font-mono font-black tabular-nums">{snapshot?.turn_index ?? 0}</span>
         </div>
         <div className="flex-1 min-h-0 relative">
-          {rightTab === 'Events' ? <EventFeed /> : <ChatFeed key={logResetId} />}
+          {rightTab === 'Events' ? <EventFeed key={logResetId} /> : <ChatFeed key={logResetId} />}
         </div>
       </aside>
     </div>

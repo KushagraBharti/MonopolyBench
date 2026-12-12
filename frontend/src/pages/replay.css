@@ -1,0 +1,77 @@
+.replay-stage { gap: 8px; }
+.replay-board { width: min(100%, 72dvh); }
+@media (min-width: 1024px) {
+  .replay-stage { container-type: size; }
+  .replay-board { width: min(100cqw, 100cqh - 108px); }
+}
+.replay-seat[aria-current=true] { border-color: #111; background: #fff6c2; }
+.replay-center {
+  width: 82%;
+  text-align: center;
+  font-size: clamp(11px, 2.3cqw, 18px);
+  line-height: 1.2;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.replay-center h1 {
+  font-weight: 950;
+  text-transform: uppercase;
+  font-size: 1.25em;
+  transform: rotate(-3deg);
+  margin-bottom: .65em;
+}
+.replay-event {
+  background: white;
+  border: 2px solid;
+  box-shadow: 3px 3px black;
+  padding: .55em;
+}
+.replay-event p { font-weight: 750; }
+.replay-event .line-clamp-2 { min-height: 2.4em; }
+.replay-event strong {
+  display: grid;
+  place-items: center;
+  min-height: 2.4em;
+  font-size: 1.25em;
+  text-transform: uppercase;
+  font-weight: 950;
+  margin: .15em 0;
+}
+.replay-event button { text-decoration: underline; text-underline-offset: .18em; padding: .5em; margin-bottom: -.25em; }
+.replay-timing {
+  display: inline-block;
+  margin-top: .95em;
+  font: bold .95em var(--font-mono);
+  background: #ffd900;
+  border: 1px solid;
+  padding: .22em .5em;
+}
+.replay-transport {
+  width: min(100%, 42rem);
+  padding: 4px 8px 8px;
+  font-weight: bold;
+}
+.replay-track { display: flex; gap: 8px; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.replay-transport input { display: block; width: 100%; height: 30px; accent-color: #111; cursor: pointer; touch-action: pan-y; }
+.replay-buttons { display: grid; grid-template-columns: 1fr 1.3fr 1fr minmax(4rem,.8fr); gap: 6px; }
+.replay-buttons > * {
+  background: white;
+  border: 2px solid;
+  border-radius: 2px;
+  min-height: 40px;
+  font-weight: 850;
+  text-align: center;
+}
+.replay-buttons > :enabled:hover { box-shadow: 2px 2px #111; }
+.replay-buttons .replay-play { background: #ffd900; }
+.replay-buttons :disabled { opacity: .48; }
+.replay-buttons :enabled:active { transform: translate(1px,1px); box-shadow: none; }
+
+@media (max-width: 1023px) {
+  #replay-panel[data-tab="Timeline"] { flex: 0 0 auto; overflow-y: auto; max-height: 75dvh; }
+}
+@container (max-width: 360px) {
+  .replay-center { width: 92%; }
+  .replay-event { padding: .3em; }
+  .replay-event strong { font-size: 1.08em; }
+}

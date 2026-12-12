@@ -233,26 +233,42 @@ export function ActivityTimeline({ events, seats, jobId, runId, live, onOpenDeci
   const shown = useMemo(() => filterActivity(turns, filter), [turns, filter])
   const waiting = live ? waitingDecisionId(turns) : null
 
+  const anchor = useRef<number | undefined>(undefined)
   const latestRef = useRef(latest)
   useLayoutEffect(() => { latestRef.current = latest }, [latest])
   // Re-reads where the reader is. Never scrolls; only decides whether new events should follow.
   const measure = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
+    if (anchor.current !== undefined && el.scrollHeight <= el.clientHeight) return
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX
     pinned.current = near
     setFollowing(near)
     if (near) setSeenSeq(latestRef.current)
   }, [])
   const relayout = useCallback(() => { requestAnimationFrame(measure) }, [measure])
-  useEffect(() => { relayout() }, [filter, relayout])
+  function switchFilter(value: ActivityFilter) {
+    const el = scrollRef.current
+    if (value === filter || !el) return
+    const top = el.getBoundingClientRect().top
+    const visible = Array.from(el.querySelectorAll<HTMLElement>('[data-turn]')).find(t => t.getBoundingClientRect().bottom > top)
+    if (!pinned.current && visible && el.scrollHeight > el.clientHeight) anchor.current = Number(visible.dataset.turn)
+    setFilter(value)
+  }
 
-  // The only automatic scroll: new events while the reader is at the bottom. It runs in a
-  // layout effect, before the resize observer below sees the new content.
+  // Keep the latest turn in view or restore the turn the reader was inspecting.
   useLayoutEffect(() => {
     const el = scrollRef.current
-    if (el && pinned.current) el.scrollTop = el.scrollHeight
-  }, [latest])
+    if (!el) return
+    if (pinned.current) el.scrollTop = el.scrollHeight
+    else if (anchor.current !== undefined && el.scrollHeight > el.clientHeight) {
+      const turns = Array.from(el.querySelectorAll<HTMLElement>('[data-turn]'))
+      const target = turns.find(t => Number(t.dataset.turn) >= anchor.current!) ?? turns.at(-1)
+      if (target) el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top
+      anchor.current = undefined
+    }
+    measure()
+  }, [latest, filter, measure])
 
   // Content that grows or shrinks without a new event (a decision record arriving, reasoning
   // opened, fonts loading) is the reader's doing: re-measure so a later event does not yank
@@ -262,7 +278,7 @@ export function ActivityTimeline({ events, seats, jobId, runId, live, onOpenDeci
     const content = contentRef.current
     if (!el || !content || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(entries => {
-      if (pinned.current && entries.some(e => e.target === el) && !entries.some(e => e.target === content)) el.scrollTop = el.scrollHeight
+      if (pinned.current && entries.some(e => e.target === el)) el.scrollTop = el.scrollHeight
       measure()
     })
     observer.observe(el)
@@ -275,6 +291,7 @@ export function ActivityTimeline({ events, seats, jobId, runId, live, onOpenDeci
     const el = scrollRef.current
     if (!el) return
     el.scrollTop = el.scrollHeight
+    anchor.current = undefined
     pinned.current = true
     setFollowing(true)
     setSeenSeq(latest)
@@ -287,7 +304,7 @@ export function ActivityTimeline({ events, seats, jobId, runId, live, onOpenDeci
     <header className="mba-head">
       <h2 id="mba-title">Game activity</h2>
       <div className="mba-filter" role="group" aria-label="Show">
-        {FILTERS.map(f => <button key={f.value} type="button" aria-pressed={filter === f.value} onClick={() => setFilter(f.value)}>{f.label}</button>)}
+        {FILTERS.map(f => <button key={f.value} type="button" aria-pressed={filter === f.value} onClick={() => switchFilter(f.value)}>{f.label}</button>)}
       </div>
     </header>
     <div ref={scrollRef} className="mba-scroll" onScroll={measure} tabIndex={0} role="log" aria-labelledby="mba-title" aria-live="off">
@@ -296,10 +313,10 @@ export function ActivityTimeline({ events, seats, jobId, runId, live, onOpenDeci
         : shown.length === 0 ? <p className="mba-empty">{filter === 'chat' ? 'No public messages in the events shown.' : 'No moves in the events shown.'}</p>
         : shown.map(turn => {
           const seat = turn.playerId ? bySeat.get(turn.playerId) : undefined
-          return <section key={turn.id} className="mba-turn" aria-label={turnTitle(turn)}>
+          return <section key={turn.id} className="mba-turn" data-turn={turn.turnIndex} aria-label={turnTitle(turn)}>
             <h3 className="mba-turn-head">
               <span>{turnTitle(turn)}</span>
-              {seat ? <span className="mba-turn-who"><Avatar seat={seat} small />{seat.label}</span> : null}
+              {seat ? <span className="mba-turn-who"><Avatar seat={seat} small /><span className="truncate" title={seat.label}>{seat.label}</span></span> : null}
             </h3>
             <ol className="mba-items">{turn.items.map(item => <Item key={item.id} item={item} filter={filter} waiting={waiting} ctx={ctx} />)}</ol>
           </section>

@@ -21,7 +21,7 @@ export function ThoughtsPanel({ players, turns }: Props) {
     <div className="flex flex-wrap gap-1">
       {Array.from(players, ([id, player]) => <button key={id} type="button"
         onClick={() => setSelected(id)} aria-pressed={active === id}
-        className={cn('px-1.5 py-1 text-[10px] font-bold uppercase border rounded-[2px]',
+        className={cn('min-h-8 px-1.5 py-1 text-[10px] font-bold uppercase border rounded-[2px]',
           active === id ? 'bg-black text-white border-black' : 'bg-white text-gray-600 border-gray-300 hover:border-black')}>
         {player.name}
       </button>)}
@@ -30,10 +30,10 @@ export function ThoughtsPanel({ players, turns }: Props) {
     <div className="flex flex-col gap-1.5 max-h-[280px] overflow-y-auto pr-1 brutal-scroll">
       {!groups.length && <p className="text-[11px] text-gray-500 italic">No private thoughts yet.</p>}
       {groups.map(group => <details key={group.id} className="border border-black/10 rounded-[2px] bg-neo-bg/40" open>
-        <summary className="px-2 py-1 cursor-pointer text-[10px] font-mono text-gray-600 hover:text-black">
+        <summary className="px-2 py-1 cursor-pointer text-[11px] font-mono text-gray-600 hover:text-black">
           Turn {group.turn}{group.decision && ` · ${group.decision}`}
         </summary>
-        <div className="px-2 py-1 text-[11px] text-gray-700 space-y-1 border-t border-black/10">
+        <div className="px-2 py-1 text-xs text-gray-700 space-y-1 border-t border-black/10">
           {group.thoughts.map(entry => <p key={entry.eventId} className="whitespace-pre-wrap break-words leading-snug">{entry.text}</p>)}
         </div>
       </details>)}

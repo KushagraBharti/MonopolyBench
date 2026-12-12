@@ -43,12 +43,10 @@ export const TokenLayer = ({ players, activePlayerId, playerModels, playerLabels
 
                 return (
                     <div
-                        key={player.player_id}
+                        key={player.player_id + ':' + key}
                         role="listitem"
                         aria-label={label}
                         style={{
-                            // Keep positions relative during resize. Transitions on
-                            // container units animate from the old board's pixels.
                             left: `${x + dx}%`,
                             top: `${y + dy}%`,
                             transform: isActive ? 'scale(1.1)' : undefined,

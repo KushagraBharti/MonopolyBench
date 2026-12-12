@@ -5,6 +5,7 @@ import { getBoardSide } from '@/components/board/utils';
 import './board.css';
 
 interface TileProps {
+  id?: string;
   space: Space;
   highlightSource?: 'deed' | 'event' | 'decision' | null;
   /** Display name for the owner, used in the accessible label. */
@@ -79,7 +80,7 @@ const Corner = ({ space }: { space: Space }) => {
  * One board square. Renders only what the snapshot says: owner, houses, the hotel flag
  * and the mortgage flag. Color bands face the board center, like a printed board.
  */
-export const Tile = memo(({ space, highlightSource = null, ownerName }: TileProps) => {
+export const Tile = memo(({ id, space, highlightSource = null, ownerName }: TileProps) => {
   const { name, kind, price, group, owner_id, houses, hotel, mortgaged } = space;
   const side = getBoardSide(space.index);
   const groupColor = getGroupColor(group);
@@ -87,7 +88,7 @@ export const Tile = memo(({ space, highlightSource = null, ownerName }: TileProp
 
   if (side === 'corner') {
     return (
-      <div className="mb-tile" data-side="corner" data-highlight={highlightSource ?? undefined} title={name} role="img" aria-label={name}>
+      <div id={id} className="mb-tile" data-side="corner" data-highlight={highlightSource ?? undefined} title={name} role="img" aria-label={name}>
         <Corner space={space} />
       </div>
     );
@@ -104,6 +105,7 @@ export const Tile = memo(({ space, highlightSource = null, ownerName }: TileProp
 
   return (
     <div
+      id={id}
       className="mb-tile"
       data-side={side}
       data-kind={kind}
@@ -129,7 +131,7 @@ export const Tile = memo(({ space, highlightSource = null, ownerName }: TileProp
         {price !== null && !owner_id ? <span className="mb-tile-price">{formatPrice(price)}</span> : null}
       </div>
       {owner_id ? <div className="mb-tile-owner" style={{ backgroundColor: getPlayerColor(owner_id) }} aria-hidden="true" /> : null}
-      {mortgaged ? <div className="mb-tile-mortgage" aria-hidden="true"><span>Mortgaged</span></div> : null}
+      {mortgaged ? <div className="mb-tile-mortgage" aria-hidden="true"><span>M<b>ortgaged</b></span></div> : null}
     </div>
   );
 });
