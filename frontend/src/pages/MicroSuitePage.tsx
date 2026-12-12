@@ -32,7 +32,7 @@ const CATEGORY_ORDER: ScenarioCategory[] = [
 ]
 
 const reasoningOptions = ['low', 'medium', 'high'] as const
-const MICRO_PROMPT_CONDITION = 'live_game'
+const MICRO_PROMPT_CONDITION = 'live_game' as const
 
 const PageLink = ({ href, label, active }: { href: string; label: string; active: boolean }) => (
   <a
@@ -96,10 +96,13 @@ export const MicroSuitePage = () => {
   const [hovered, setHovered] = useState<{ id: string; action: string } | null>(null)
   const [highlight, setHighlight] = useState<{ id: string; index: number | null } | null>(null)
   const [lastRun, setRun] = useState<{ result: MicroResult; review?: MicroRunReview } | null>(null)
-  const [running, setRunning] = useState(false)
-  const [batchRunning, setBatchRunning] = useState(false)
-  const [batchId, setBatchId] = useState<string | null>(null)
-  const [leaderboard, setLeaderboard] = useState<MicroLeaderboard | null>(null)
+  const [eligibleOnly, setEligibleOnly] = useState(false)
+  const [active, setActive] = useState<'single' | 'filtered' | 'suite' | null>(null)
+  const [batch, setBatch] = useState<{ batch_id: string; leaderboard: MicroLeaderboard } | null>(null)
+  const leaderboard = batch?.leaderboard ?? null
+  const batchId = batch?.batch_id
+  const checks = catalog.data?.preflight
+  const blocked = checks?.blocked
   const [modelId, setModelId] = useState('openai/gpt-5.4-mini')
   const [modelName, setModelName] = useState('Micro Agent')
   const [reasoningEffort, setReasoningEffort] = useState<(typeof reasoningOptions)[number]>('low')
@@ -108,6 +111,7 @@ export const MicroSuitePage = () => {
     const query = deferredSearch.trim().toLowerCase()
     const scenarios = catalog.data?.scenarios ?? []
     return scenarios.filter((item) => {
+      if (eligibleOnly && blocked?.[item.scenario_id]) return false
       if (selectedCategory !== 'ALL' && item.category !== selectedCategory) return false
       if (!query) return true
       return (
@@ -118,11 +122,19 @@ export const MicroSuitePage = () => {
         item.research_metadata?.expected_failure_modes.some((mode) => mode.toLowerCase().includes(query))
       )
     })
-  }, [deferredSearch, catalog.data, selectedCategory])
+  }, [deferredSearch, catalog.data, selectedCategory, eligibleOnly, blocked])
 
-  const filtering = search !== deferredSearch
-  const selectedScenarioId = chosenScenario && filteredScenarios.some(item => item.scenario_id === chosenScenario)
-    ? chosenScenario : filteredScenarios[0]?.scenario_id ?? null
+  const stale = chosenScenario !== null && catalog.data && !catalog.data.scenarios.some(item => item.scenario_id === chosenScenario)
+  const selectedScenarioId = chosenScenario === null
+    ? filteredScenarios[0]?.scenario_id ?? null
+    : filteredScenarios.find(item => item.scenario_id === chosenScenario)?.scenario_id ?? null
+
+  const chooseScenario = (id: string) => {
+    const url = new URL(window.location.href)
+    url.searchParams.set('scenario', id)
+    window.history.replaceState(window.history.state, '', url)
+    setChosenScenario(id)
+  }
   const detail = useResource(selectedScenarioId, fetchMicroScenario)
   const scenario = detail.data ?? null
   const scenarioLoading = detail.loading
@@ -145,61 +157,44 @@ export const MicroSuitePage = () => {
   const effort = run?.model.reasoning?.effort
   const attemptErrors = review?.validation_errors ?? []
 
-  const handleRun = async () => {
-    if (!scenario || filtering || running) return
-    try {
-      const modelValue = modelId.trim()
-      if (!modelValue) {
-        throw new Error('Model ID is required.')
-      }
-      setRunning(true)
-      setRun(null)
-      setError(null)
-      setRun(await runMicroScenario({
-        scenario_id: scenario.scenario_id,
-        openrouter_model_id: modelValue,
-        name: modelName || null,
-        reasoning: { effort: reasoningEffort },
-        prompt_condition: MICRO_PROMPT_CONDITION,
-      }))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to run micro scenario.')
-    } finally {
-      setRunning(false)
-    }
+  const suiteId = scenario?.suite_id ?? 'micro-v1'
+  const suite = checks?.suites[suiteId] ?? catalog.data?.scenarios.map(item => item.scenario_id) ?? []
+  const unavailable = suite.filter(id => blocked?.[id]).length
+  const reasons = scenario && blocked?.[scenario.scenario_id]
+  const ready = !readOnlyCloud && !active && !stale && !!catalog.data && !detail.error && !scenarioLoading && search === deferredSearch
+  const enabled = {
+    single: ready && !!scenario && !reasons,
+    filtered: ready && filteredScenarios.length > 0 && !filteredScenarios.some(item => blocked?.[item.scenario_id]),
+    suite: ready && suite.length > 0 && !unavailable,
   }
 
-  const handleBatchRun = async (scope: 'category' | 'suite') => {
-    if (batchRunning || (scope === 'category' && (filtering || !filteredScenarios.length))) return
+  const launch = async (scope: keyof typeof enabled) => {
+    if (!enabled[scope]) return
+    const model = modelId.trim()
+    if (!model) { setError('Model ID is required.'); return }
+    const config = { reasoning: { effort: reasoningEffort }, prompt_condition: MICRO_PROMPT_CONDITION }
+    setActive(scope)
+    setError(null)
     try {
-      const modelValue = modelId.trim()
-      if (!modelValue) {
-        throw new Error('Model ID is required.')
+      if (scope === 'single') {
+        if (!scenario) return
+        setRun(null)
+        setRun(await runMicroScenario({
+          ...config, scenario_id: scenario.scenario_id, openrouter_model_id: model, name: modelName || null,
+        }))
+      } else {
+        setBatch(null)
+        setBatch(await runMicroBatch({
+          ...config, suite_id: suiteId, openrouter_model_ids: [model],
+          scenario_ids: scope === 'filtered' ? filteredScenarios.map(item => item.scenario_id) : null,
+        }))
       }
-      setBatchRunning(true)
-      setError(null)
-      setBatchId(null)
-      setLeaderboard(null)
-      const scenarioIds =
-        scope === 'category'
-          ? filteredScenarios.map((item) => item.scenario_id)
-          : null
-      const payload = await runMicroBatch({
-        suite_id: 'micro-v1',
-        openrouter_model_ids: [modelValue],
-        prompt_condition: MICRO_PROMPT_CONDITION,
-        reasoning: { effort: reasoningEffort },
-        scenario_ids: scenarioIds,
-      })
-      setBatchId(payload.batch_id)
-      setLeaderboard(payload.leaderboard)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to run micro batch.')
+      setError(err instanceof Error ? err.message : 'Micro run failed.')
     } finally {
-      setBatchRunning(false)
+      setActive(null)
     }
   }
-
   return (
     <div className="min-h-screen bg-neo-bg text-black">
       <div className="bench-backdrop opacity-80" />
@@ -226,6 +221,7 @@ export const MicroSuitePage = () => {
           <div className="flex-1 overflow-y-auto brutal-scroll p-3 space-y-3">
             {catalog.error && <LoadState {...catalog} label="catalog" />}
             {detail.error && <LoadState {...detail} label="scenario" />}
+            {stale && <p role="alert" className="neo-card p-3 text-sm">This scenario is no longer in the catalog. Choose a scenario below.</p>}
             {readOnlyCloud ? <NeoCard className="p-3 text-sm">Read-only cloud catalog. Select a scenario to inspect its board and legal actions.</NeoCard> : <NeoCard className="p-3">
               <div className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-500">Model Config</div>
               <div className="mt-2 space-y-2">
@@ -259,35 +255,28 @@ export const MicroSuitePage = () => {
                     ))}
                   </select>
                 </label>
-                <div className="rounded-[4px] border border-black/10 bg-neo-bg/70 px-3 py-2 text-[11px] font-semibold text-gray-600">
-                  Prompt mode is fixed to live_game, matching the normal Monopoly LLM prompt path.
+                <div className="rounded-[4px] bg-neo-bg px-3 py-2 text-xs font-bold" role="status">
+                  {scenarioLoading ? 'Loading scenario…' : scenario?.title ?? 'Choose a scenario below.'}
+                  {reasons && <p className="mt-1 text-red-800">Quarantined · {reasons.join(' ')}</p>}
                 </div>
-                <NeoButton
-                  type="button"
-                  className="w-full justify-center text-[11px]"
-                  onClick={() => void handleRun()}
-                  disabled={!scenario || filtering || running}
-                >
-                  {running ? 'Running Scenario...' : 'Run Scenario'}
+                <NeoButton type="button" className="w-full justify-center text-[11px]"
+                  onClick={() => void launch('single')} disabled={!enabled.single}>
+                  {active === 'single' ? 'Running scenario…' : 'Run Scenario'}
                 </NeoButton>
                 <div className="grid grid-cols-2 gap-2">
-                  <NeoButton
-                    type="button"
-                    className="justify-center text-[10px]"
-                    onClick={() => void handleBatchRun('category')}
-                    disabled={batchRunning || filtering || !filteredScenarios.length}
-                  >
-                    {batchRunning ? 'Running...' : 'Run Category'}
+                  <NeoButton type="button" className="justify-center text-[10px]" variant="secondary"
+                    onClick={() => void launch('filtered')} disabled={!enabled.filtered}>
+                    {active === 'filtered' ? 'Running…' : `Run filtered · ${filteredScenarios.length}`}
                   </NeoButton>
-                  <NeoButton
-                    type="button"
-                    className="justify-center text-[10px]"
-                    onClick={() => void handleBatchRun('suite')}
-                    disabled={batchRunning}
-                  >
-                    Run Suite
+                  <NeoButton type="button" className="justify-center text-[10px]" variant="secondary"
+                    onClick={() => void launch('suite')} disabled={!enabled.suite}>
+                    {active === 'suite' ? 'Running…' : `Run suite · ${suite.length}`}
                   </NeoButton>
                 </div>
+                {!!unavailable && <label className="flex min-h-9 cursor-pointer items-center gap-2 text-xs font-bold">
+                  <input type="checkbox" checked={eligibleOnly} onChange={event => setEligibleOnly(event.target.checked)} />
+                  Eligible only · {unavailable} quarantined in suite
+                </label>}
                 {error ? (
                   <p role="alert" className="max-h-40 overflow-auto rounded-[4px] border-2 border-neo-red bg-neo-pink/10 p-3 text-sm break-words">{error}</p>
                 ) : null}
@@ -328,7 +317,7 @@ export const MicroSuitePage = () => {
                     key={item.scenario_id}
                     type="button"
                     aria-pressed={item.scenario_id === selectedScenarioId}
-                    onClick={() => setChosenScenario(item.scenario_id)}
+                    onClick={() => chooseScenario(item.scenario_id)}
                     className={cn(
                       'w-full text-left border-2 border-black rounded-[3px] px-3 py-2 transition-all duration-100',
                       item.scenario_id === selectedScenarioId
@@ -343,6 +332,7 @@ export const MicroSuitePage = () => {
                       </NeoBadge>
                     </div>
                     <div className="mt-1 text-[10px] leading-snug text-gray-600">{item.description}</div>
+                    {blocked?.[item.scenario_id] && <div className="mt-1 text-xs font-bold text-red-800">Quarantined</div>}
                     {item.research_metadata ? (
                       <div className="mt-1 text-[9px] font-mono uppercase text-gray-400">
                         {item.research_metadata.target_capability.replace(/_/g, ' ')}

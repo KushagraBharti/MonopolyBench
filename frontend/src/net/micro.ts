@@ -1,4 +1,4 @@
-import { getApiBaseUrl } from './ws.ts'
+import { getApiBaseUrl, readOnlyCloud } from './ws.ts'
 import type { LegalAction, MicroCatalog, MicroLeaderboard, MicroResult, MicroRunReview, MicroScenario, MicroSuite } from '@/net/contracts'
 import { readJson } from './http.ts'
 
@@ -27,9 +27,10 @@ type SavedRun = {
   artifact_paths: { result: string; summary: string; prompts: string[] }
 }
 
-export const fetchMicroScenarios = async (apiBase = getApiBaseUrl(), signal?: AbortSignal) =>
-  readJson<MicroCatalog | { scenarios: MicroCatalog['scenarios']; suite_ids?: undefined }>(
-    await fetch(`${apiBase}/micro/scenarios?view=cards`, { signal }))
+export async function fetchMicroScenarios(apiBase = getApiBaseUrl(), signal?: AbortSignal) {
+  const url = `${apiBase}/micro/scenarios?view=cards${readOnlyCloud ? '' : '&preflight=true'}`
+  return readJson<Omit<MicroCatalog, 'suite_ids'> & { suite_ids?: string[] }>(await fetch(url, { signal }))
+}
 
 export async function fetchMicroScenario(id: string, signal: AbortSignal) {
   const response = await fetch(`${getApiBaseUrl()}/micro/scenarios/${encodeURIComponent(id)}`, { signal })
@@ -38,12 +39,12 @@ export async function fetchMicroScenario(id: string, signal: AbortSignal) {
   return scenario
 }
 
-export const fetchMicroCatalog = async (apiBase = getApiBaseUrl(), signal?: AbortSignal) => {
-  const { scenarios, suite_ids } = await fetchMicroScenarios(apiBase, signal)
-  if (suite_ids) return { scenarios, suiteIds: suite_ids }
+export const fetchMicroCatalog = async (apiBase = getApiBaseUrl(), signal?: AbortSignal): Promise<MicroCatalog> => {
+  const { suite_ids, ...catalog } = await fetchMicroScenarios(apiBase, signal)
+  if (suite_ids) return { ...catalog, suite_ids }
   // Older servers ignore the cards query and list suites separately.
   const { suites } = await readJson<{ suites: MicroSuite[] }>(await fetch(`${apiBase}/micro/suites`, { signal }))
-  return { scenarios, suiteIds: suites.map(suite => suite.suite_id) }
+  return { ...catalog, suite_ids: suites.map(suite => suite.suite_id) }
 }
 
 // Older servers send the result without the optional review fields.

@@ -67,6 +67,13 @@ def test_scenario_reads_are_isolated_and_revalidate_edited_files(tmp_path, monke
     with pytest.raises(ValueError, match="Duplicate micro scenario"):
         load_scenario(VERMONT)
     duplicate.unlink()
+    assert catalog.ScenarioCatalog().selection_errors([VERMONT]) == {}
+    player = next(p for p in source["decision_point"]["state"]["players"] if p["player_id"] == source["focal_player_id"])
+    player["cash"] = 0
+    path.write_text(json.dumps(source))
+    assert VERMONT in catalog.ScenarioCatalog().selection_errors([VERMONT])
+    with pytest.raises(ValueError, match=VERMONT):
+        catalog.preflight_selection([VERMONT])
     source["focal_player_id"] = "wrong-player"
     path.write_text(json.dumps(source))
     for read in readers:

@@ -55,7 +55,9 @@ rationales, legal-action context, and rubrics are curated per scenario.
 
 FastAPI exposes the thin adapter endpoints:
 
-- `GET /micro/scenarios`
+- `GET /micro/scenarios` lists all summaries. `?view=cards&preflight=true`
+  includes v1 suite membership and the server's reasons for blocking each
+  invalid reference. A launch always screens the current files again.
 - `GET /micro/scenarios/{scenario_id}`
 - `GET /micro/suites`
 - `GET /micro/suites/{suite_id}`
@@ -75,7 +77,10 @@ are isolated under `runs/micro_batches/<batch_id>`.
 MonopolyBench game decisions so micro-decision results are directly comparable
 to live-game behavior. The `/micro` frontend page exposes single runs, category
 batches, full-suite batches, result inspection, artifact paths, and category
-leaderboards using this fixed prompt mode.
+leaderboards using this fixed prompt mode. When the full suite is blocked,
+select eligible scenarios explicitly on the dashboard or use **Eligible
+only** and **Run filtered** in the detail inspector. Both produce a subset,
+not a full-suite result. Quarantined boards remain available for inspection.
 
 The Rich TUI (`monopoly-micro tui`) mirrors the micro dashboard workflow in a
 terminal-friendly form: search/filter scenarios, inspect scenario details, run a
