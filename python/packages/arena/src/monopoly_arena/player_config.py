@@ -147,11 +147,11 @@ def build_player_configs(
     file_entries = load_player_config_file(config_path)
     if not file_entries:
         raise ValueError(f"players.json missing or invalid at {config_path}.")
-    _validate_player_entries(file_entries, source=f"players.json ({config_path})")
+    validate_player_entries(file_entries, source=f"players.json ({config_path})")
     defaults = {entry.get("player_id"): entry for entry in file_entries if entry.get("player_id")}
 
     if requested_players is not None:
-        _validate_player_entries(requested_players, source="run/start request")
+        validate_player_entries(requested_players, source="run/start request")
         overrides = {entry.get("player_id"): entry for entry in requested_players}
         for player_id in overrides:
             if player_id not in defaults:
@@ -203,7 +203,7 @@ def build_single_player_config(
     )
 
 
-def _validate_player_entries(entries: list[dict[str, Any]], *, source: str) -> None:
+def validate_player_entries(entries: list[dict[str, Any]], *, source: str) -> None:
     if len(entries) != EXPECTED_PLAYER_COUNT:
         raise ValueError(f"{source} must define exactly {EXPECTED_PLAYER_COUNT} players.")
     seen: set[str] = set()

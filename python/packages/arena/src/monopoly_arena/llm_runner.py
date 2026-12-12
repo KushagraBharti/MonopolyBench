@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterable, Awaitable, Callable
 
 from monopoly_engine import Engine, canonical_event_lines
-from monopoly_engine.replay import load_jsonl
+from monopoly_telemetry.writer_jsonl import iter_jsonl_strict
 from monopoly_telemetry import (
     RunFiles,
     build_summary,
@@ -375,7 +375,7 @@ class LlmRunner:
             and self._run_files is not None
             and any(row.get("phase") == "decision_started"
                     and row.get("decision_id") == self._recovered_pending_decision_id
-                    for row in load_jsonl(self._run_files.decisions_path))
+                    for row in iter_jsonl_strict(self._run_files.decisions_path))
         )
 
         async def write_decision(entry: dict[str, Any]) -> None:

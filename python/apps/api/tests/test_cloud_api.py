@@ -375,7 +375,7 @@ def test_review_summary_read_keeps_a_journaled_run_recoverable(tmp_path, monkeyp
     files = JournalRunFiles.create(journal, job["run_id"])
     with journal.transition("advance"):
         files.write_event({"seq": 0, "turn_index": 0, "type": "GAME_STARTED", "run_id": job["run_id"]})
-    manager = RunManager(store.root / "runs", runner_factory=lambda **_: None, openrouter_factory=lambda: object())
+    manager = RunManager(store.root / "runs")
     assert manager.saved.reviews(job["run_id"], "summary") is not None
     assert not files.review_summary_path.exists()
     Journal(store, job["job_id"], execution).recover()  # No unjournaled canonical file.

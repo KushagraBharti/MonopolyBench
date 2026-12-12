@@ -55,14 +55,16 @@ def test_run_start_existing_run_returns_client_error_without_mutating_files(tmp_
 
 
 def test_start_preserves_a_free_route_and_records_the_generated_seed(tmp_path, monkeypatch):
-    from test_run_manager_idempotency import FakeRunner
+    from runner_scripts import Script
+    from monopoly_arena import OpenRouterResult
 
     players = [{"player_id": f"p{i}", "openrouter_model_id": "openai/gpt-oss-120b:free"} for i in range(1, 5)]
     config = tmp_path / "players.json"
     config.write_text(json.dumps({"players": players}))
     monkeypatch.setattr(api_main, "settings", replace(api_main.settings, players_config_path=config))
     monkeypatch.setattr(api_main.secrets, "randbits", lambda bits: 4_294_967_291 if bits == 32 else 0)
-    manager = RunManager(tmp_path, runner_factory=FakeRunner, openrouter_factory=lambda: object())
+    rejected = OpenRouterResult(False, 429, None, "Offline", "http_429", None)
+    manager = RunManager(tmp_path, openrouter_factory=lambda: Script(rejected))
     monkeypatch.setattr(api_main, "run_manager", manager)
     with TestClient(app) as client:
         assert client.post("/run/start", json={"players": players}).json()["run_id"].startswith("mock-4294967291-")

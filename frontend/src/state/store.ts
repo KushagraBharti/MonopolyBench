@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { RunStatusPlayer } from '@contracts/local'
 
 import type { Event, StateSnapshot } from '@/net/contracts'
 import type { DecisionSummary } from '@/net/decisions'
@@ -9,16 +10,6 @@ type ConnectionState = {
   lastError?: string
 }
 
-export type RunStatusPlayer = {
-  player_id: string
-  name: string
-  model_display_name: string
-  openrouter_model_id: string
-  reasoning?: {
-    effort?: string
-  }
-}
-
 export type RunStatus = {
   runId: string | null
   turnIndex: number | null
@@ -26,7 +17,8 @@ export type RunStatus = {
   paused?: boolean
   connectedClients?: number
   players?: RunStatusPlayer[]
-  lastUpdatedAt?: number
+  error?: string
+  stopped?: boolean
 }
 
 export type UiState = {
@@ -116,7 +108,6 @@ export const useGameStore = create<StoreState>((set) => ({
       const nextRunStatus = {
         ...state.runStatus,
         ...status,
-        lastUpdatedAt: Date.now(),
       }
       const nextRunning = nextRunStatus.running
       const nextRunId = nextRunStatus.runId

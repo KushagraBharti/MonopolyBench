@@ -1,13 +1,15 @@
 """Durable action commits and conservative repair of interrupted append tails."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 from .run_files import RunFiles, evidence_paths
-from .writer_jsonl import append_jsonl, read_jsonl_strict
+from .writer_jsonl import append_jsonl, iter_jsonl_strict
 
 
 def write_commit(files: RunFiles, action: dict[str, Any], decision: dict[str, Any],
@@ -20,48 +22,74 @@ def write_commit(files: RunFiles, action: dict[str, Any], decision: dict[str, An
     files.write_json_artifact(path, record)
 
 
-def repair_committed_tails(files: RunFiles) -> None:
-    """Only restore bytes represented by complete commits; reject contradictions."""
-    try:
-        commits = [json.loads(path.read_text(encoding="utf-8"))
-                   for path in evidence_paths(files.run_dir / "commits")]
-        commits.sort(key=lambda commit: commit["events"][0]["seq"])
-        expected_by_path = (
-            (files.actions_path, [commit["action"] for commit in commits], "decision_id"),
-            (files.decisions_path, [commit["decision"] for commit in commits], "decision_id"),
-            (files.events_path, [event for commit in commits for event in commit["events"]], "seq"),
-        )
-        repairs: list[tuple[Path, dict[str, Any]]] = []
-        for path, expected, key in expected_by_path:
-            rows = read_jsonl_strict(path)
-            if path == files.decisions_path:
-                rows = [row for row in rows if row.get("phase") == "decision_resolved"]
-            indexed = {row[key]: row for row in rows}
-            expected_ids = [row[key] for row in expected]
-            if len(indexed) != len(rows) or len(set(expected_ids)) != len(expected_ids):
-                raise ValueError(f"Duplicate records in {path.name} or its commits")
-            expected_keys = set(expected_ids)
-            if commits and key == "decision_id" and set(indexed) - expected_keys:
-                raise ValueError(f"Unknown committed record in {path.name}")
-            present_ids = [row[key] for row in rows if row[key] in expected_keys]
-            if present_ids != expected_ids[:len(present_ids)]:
-                raise ValueError(f"Missing or reordered record in {path.name} is not an append tail")
-            last_seq = max(indexed, default=0) if key == "seq" else None
-            for row in expected:
-                prior = indexed.get(row[key])
-                if prior is not None:
-                    if prior != row:
-                        raise ValueError(f"Conflicting committed record in {path.name}")
-                else:
-                    if last_seq is not None:
-                        if row[key] != last_seq + 1:
-                            raise ValueError("Missing event is not a contiguous append tail")
-                        last_seq = row[key]
-                    repairs.append((path, row))
-    except (KeyError, IndexError, TypeError) as exc:
-        raise ValueError(f"Malformed committed journal: {exc}") from exc
+@dataclass
+class Recovery:
+    """Replay these rows before applying any repair to the interrupted run."""
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    repairs: list[tuple[Path, dict[str, Any]]] = field(default_factory=list)
 
-    # Validate every journal and every commit before changing any canonical bytes.
-    # A write failure can leave a shorter valid prefix; rerunning remains idempotent.
-    for path, row in repairs:
-        append_jsonl(path, row)
+    def apply(self) -> None:
+        for path, row in self.repairs:
+            append_jsonl(path, row)
+
+
+def prepare_recovery(files: RunFiles, on_decision: Callable[[dict[str, Any]], None] | None = None) -> Recovery:
+    """Validate all three journals. Project prompt-heavy rows once, keeping only replay inputs."""
+    result = Recovery()
+    try:
+        commits = [json.loads(path.read_bytes()) for path in evidence_paths(files.run_dir / "commits")]
+        commits.sort(key=lambda commit: commit["events"][0]["seq"])
+        for commit in commits:
+            if (commit["decision"]["decision_id"] != commit["action"]["decision_id"]
+                    or commit["decision"].get("phase") != "decision_resolved"):
+                raise ValueError("Conflicting durable action and decision")
+        for path, expected, key, replay in (
+            (files.actions_path, [c["action"] for c in commits], "decision_id", result.actions),
+            (files.decisions_path, [c["decision"] for c in commits], "decision_id", None),
+            (files.events_path, [e for c in commits for e in c["events"]], "seq", result.events),
+        ):
+            expected_ids = {row[key] for row in expected}
+            if len(expected_ids) != len(expected):
+                raise ValueError(f"Duplicate records in commits for {path.name}")
+            seen: set[Any] = set()
+            matched = 0
+            for row in iter_jsonl_strict(path):
+                if replay is None:
+                    if on_decision:
+                        on_decision(row)
+                    if row.get("phase") != "decision_resolved":
+                        continue
+                else:
+                    replay.append(row)
+                identity = row[key]
+                if identity in seen:
+                    raise ValueError(f"Duplicate records in {path.name}")
+                seen.add(identity)
+                if identity not in expected_ids:
+                    if commits and key == "decision_id":
+                        raise ValueError(f"Unknown committed record in {path.name}")
+                    continue  # Events from automatic steps have no action commit.
+                if identity != expected[matched][key]:
+                    raise ValueError(f"Missing or reordered record in {path.name} is not an append tail")
+                if row != expected[matched]:
+                    raise ValueError(f"Conflicting committed record in {path.name}")
+                matched += 1
+            last_seq = max(seen, default=0) if key == "seq" else None
+            for row in expected[matched:]:
+                if last_seq is not None:
+                    if row[key] != last_seq + 1:
+                        raise ValueError("Missing event is not a contiguous append tail")
+                    last_seq = row[key]
+                result.repairs.append((path, row))
+                if replay is not None:
+                    replay.append(row)
+                elif on_decision:
+                    on_decision(row)
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError(f"Malformed committed journal: {exc}") from exc
+    return result
+
+
+def repair_committed_tails(files: RunFiles) -> None:
+    prepare_recovery(files).apply()

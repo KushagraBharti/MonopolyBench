@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getApiBaseUrl, subscribeLive } from '@/net/ws';
-import { useGameStore, type RunStatusPlayer } from '@/state/store';
+import { useGameStore } from '@/state/store';
+import type { LocalRunStatus } from '@contracts/local';
 import { Board } from '@/components/board/Board';
 import { BoardEffectsLayer } from '@/components/board/BoardEffectsLayer';
 import { PlayerStackPanel } from '@/components/panels/PlayerStackPanel';
@@ -27,67 +28,66 @@ export const LiveBenchPage = () => {
   const runStatus = useGameStore((state) => state.runStatus);
   const logResetId = useGameStore((state) => state.logResetId);
   const latestEvent = useGameStore((state) => state.events[0]);
-  const apiBase = useMemo(() => getApiBaseUrl(), []);
   const highlightTimerRef = useRef<number | null>(null);
   const [rightTab, setRightTab] = useState<'Events' | 'Feed'>('Events');
   const inspectorOpen = useGameStore(state => state.inspectorOpen);
   const setInspectorOpen = useGameStore(state => state.setInspectorOpen);
 
-  const runState = useMemo(() => {
-    if (runStatus.running && runStatus.paused) return 'PAUSED';
-    if (runStatus.running) return 'RUNNING';
-    if (snapshot?.phase === 'GAME_OVER' && runStatus.runId) return 'ENDED';
-    if (runStatus.runId) return 'STOPPED';
-    return 'IDLE';
-  }, [runStatus.running, runStatus.paused, runStatus.runId, snapshot?.phase]);
-
-  useEffect(() => subscribeLive({
-    onHello: runId => setRunStatus({ runId }),
-    onSnapshot: setSnapshot,
-    onEvent: pushEvent,
-    onStatusChange: setStatus,
-  }), [pushEvent, setRunStatus, setSnapshot, setStatus]);
+  const runState = runStatus.error ? 'FAILED'
+    : runStatus.running ? runStatus.paused ? 'PAUSED' : 'RUNNING'
+    : !runStatus.runId ? 'IDLE'
+    : runStatus.stopped || snapshot?.run_id !== runStatus.runId || snapshot.phase !== 'GAME_OVER' ? 'STOPPED'
+    : 'ENDED';
 
   useEffect(() => {
-    let active = true;
+    let fallback: AbortController | null = null;
     let timer: number;
-    const fetchStatus = async () => {
-      const previous = useGameStore.getState().runStatus;
-      try {
-        const res = await fetch(`${apiBase}/run/status`);
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          running: boolean;
-          paused?: boolean;
-          run_id: string | null;
-          turn_index: number | null;
-          connected_clients: number;
-          players?: RunStatusPlayer[];
-        };
-        // A control action or new connection can supersede an in-flight poll.
-        const current = useGameStore.getState().runStatus;
-        if (!active || current.running !== previous.running || current.paused !== previous.paused ||
-            (current.runId !== previous.runId && current.runId !== data.run_id)) return;
-        setRunStatus({
-          running: data.running,
-          paused: data.paused ?? false,
-          runId: data.run_id,
-          turnIndex: data.turn_index ?? null,
-          connectedClients: data.connected_clients,
-          players: data.players ?? [],
-        });
-      } catch {
-        // Keep the last known status through transient connection loss.
-      } finally {
-        if (active) timer = window.setTimeout(fetchStatus, 2500);
-      }
-    };
-    fetchStatus();
-    return () => {
-      active = false;
+    function update(data: LocalRunStatus) {
+      setRunStatus({
+        running: data.running, paused: data.paused ?? false, runId: data.run_id,
+        turnIndex: data.turn_index, connectedClients: data.connected_clients,
+        players: data.players ?? [], stopped: data.stopped, error: data.error,
+      });
+    }
+    function stopPolling() {
       window.clearTimeout(timer);
-    };
-  }, [apiBase, setRunStatus]);
+      fallback?.abort();
+      fallback = null;
+    }
+    // Older servers ignore the query. Poll only until a live status arrives,
+    // and again if the socket disconnects while a game is running.
+    function startPolling() {
+      if (fallback) return;
+      fallback = new AbortController();
+      const { signal } = fallback;
+      async function poll() {
+        const previous = useGameStore.getState().runStatus;
+        try {
+          if (document.hidden) return;
+          const res = await fetch(`${getApiBaseUrl()}/run/status`, { signal });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (!signal.aborted && previous === useGameStore.getState().runStatus) update(data);
+        } catch {
+          // Keep the last confirmed status while reconnecting.
+        } finally {
+          if (!signal.aborted) timer = window.setTimeout(poll, 2500);
+        }
+      }
+      timer = window.setTimeout(poll, 800);
+    }
+    startPolling();
+    const unsubscribe = subscribeLive({
+      onSnapshot: setSnapshot,
+      onEvent: pushEvent,
+      onRunStatus: status => { stopPolling(); update(status); },
+      onStatusChange(status, error) {
+        setStatus(status, error);
+        if (status === 'disconnected') startPolling();
+      },
+    });
+    return () => { unsubscribe(); stopPolling(); };
+  }, [pushEvent, setRunStatus, setSnapshot, setStatus]);
 
   useEffect(() => {
     if (!latestEvent) return;
@@ -106,7 +106,7 @@ export const LiveBenchPage = () => {
     if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
   }, []);
 
-  const badge = runState === 'RUNNING' ? 'info' : runState === 'PAUSED' ? 'warning' : runState === 'ENDED' ? 'success' : 'neutral';
+  const badge = runState === 'FAILED' ? 'error' : runState === 'RUNNING' ? 'info' : runState === 'PAUSED' ? 'warning' : runState === 'ENDED' ? 'success' : 'neutral';
 
   return <>
     <div inert={inspectorOpen || undefined} className="grid grid-cols-1 min-h-screen bg-neo-bg font-sans text-black lg:h-screen lg:grid-cols-[22rem_minmax(0,1fr)_21rem] lg:grid-rows-[auto_minmax(0,1fr)] lg:overflow-hidden 2xl:grid-cols-[24rem_minmax(0,1fr)_23rem]">
@@ -128,7 +128,10 @@ export const LiveBenchPage = () => {
             {runStatus.runId && <a href={`/runs/${encodeURIComponent(runStatus.runId)}/replay`} className="bench-link">Replay</a>}
           </nav>
         </div>
-        <div className="p-2"><GameControls /></div>
+        <div className="p-2">
+          <GameControls />
+          {runStatus.error && <p role="alert" className="mt-2 text-xs font-bold text-red-800">{runStatus.error}</p>}
+        </div>
       </header>
 
       <main className="relative flex min-w-0 items-center justify-center overflow-hidden p-2 sm:p-4 lg:col-start-2 lg:row-start-1 lg:row-span-2">

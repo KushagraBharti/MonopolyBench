@@ -4,7 +4,6 @@ import secrets
 import os
 from typing import Any, Literal
 from fastapi import APIRouter, FastAPI, Request, Response, WebSocket, HTTPException, Query
-from fastapi import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -169,7 +168,7 @@ async def run_resume() -> dict:
 
 
 @app.get("/run/status")
-def run_status() -> dict:
+async def run_status() -> dict:
     return run_manager.get_status()
 
 
@@ -458,28 +457,9 @@ def micro_research_report_artifact(report_id: str, artifact_name: str) -> dict:
 
 
 @app.websocket("/ws")
-async def ws(websocket: WebSocket) -> None:
+async def ws(websocket: WebSocket, status: bool = False) -> None:
     await websocket.accept()
-    try:
-        await run_manager.subscribe(websocket)
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        await websocket.send_json(
-            {
-                "type": "ERROR",
-                "payload": {
-                    "schema_version": "v1",
-                    "message": "WebSocket error",
-                    "details": None,
-                },
-            }
-        )
-    finally:
-        await run_manager.unsubscribe(websocket)
-
+    await run_manager.subscribe(websocket, status=status)
 
 # Cloud exposes only the authenticated, job-scoped application.
 if os.getenv("MB_MODE") == "cloud":

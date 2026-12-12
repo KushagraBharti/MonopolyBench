@@ -1,15 +1,11 @@
 import type { Event, StateSnapshot } from '@/net/contracts'
 
-type WsEnvelope =
-  | { type: 'HELLO'; payload: { run_id: string | null } }
-  | { type: 'SNAPSHOT'; payload: StateSnapshot }
-  | { type: 'EVENT'; payload: Event }
-  | { type: 'ERROR'; payload: { message: string } }
+import type { LocalMessage, LocalRunStatus } from '@contracts/local'
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected'
 
 type WsHandlers = {
-  onHello: (runId: string | null) => void
+  onRunStatus: (data: LocalRunStatus) => void
   onSnapshot: (payload: StateSnapshot) => void
   onEvent: (payload: Event) => void
   onStatusChange: (status: ConnectionStatus, error?: string) => void
@@ -33,8 +29,9 @@ export const getApiBaseUrl = (): string => {
 }
 
 /** Subscribe until unmount. A stale socket must never mark its replacement offline. */
-export function subscribeLive({ onHello, onSnapshot, onEvent, onStatusChange }: WsHandlers) {
-  const url = import.meta.env.VITE_WS_URL || getApiBaseUrl().replace(/^http/, 'ws') + '/ws'
+export function subscribeLive({ onRunStatus, onSnapshot, onEvent, onStatusChange }: WsHandlers) {
+  const url = new URL(import.meta.env.VITE_WS_URL || getApiBaseUrl().replace(/^http/, 'ws') + '/ws', window.location.href)
+  url.searchParams.set('status', '1')
   let socket: WebSocket
   let timer: number | undefined
   let failures = 0
@@ -56,7 +53,7 @@ export function subscribeLive({ onHello, onSnapshot, onEvent, onStatusChange }: 
       onStatusChange('connected')
     }
     socket.onmessage = event => {
-      let message: WsEnvelope
+      let message: LocalMessage
       try {
         message = JSON.parse(event.data)
       } catch {
@@ -64,7 +61,7 @@ export function subscribeLive({ onHello, onSnapshot, onEvent, onStatusChange }: 
       }
       if (!message?.payload) return offline('Malformed message')
       switch (message.type) {
-        case 'HELLO': onHello(message.payload.run_id); break
+        case 'STATUS': onRunStatus(message.payload); break
         case 'SNAPSHOT': onSnapshot(message.payload); break
         case 'EVENT': onEvent(message.payload); break
         case 'ERROR': return offline(message.payload.message)

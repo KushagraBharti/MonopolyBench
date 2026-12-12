@@ -80,6 +80,7 @@ const examples = {
   "replay_step.current": "benchmark_artifact.replayStep",
   "replay_report.batch": "benchmark_artifact.replayReport",
   "cloud_live.hello": "cloud.live",
+  local_live: "local_live",
   "batch_config.micro": "benchmark_artifact.batchConfig",
   "batch_config.mixed": "benchmark_artifact.batchConfig",
   "budget_report.micro": "benchmark_artifact.budgetReport",
