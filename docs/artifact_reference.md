@@ -41,6 +41,9 @@ Score and accounting artifacts:
 - `pricing_snapshot.json`: OpenRouter model metadata snapshot when available.
 
 Trace, failure, and review artifacts:
+
+See [research export versions and join rules](research_exports.md) before comparing derived tables across runs.
+
 - `trace_findings.jsonl`: deterministic trace findings and human-review candidates.
 - `failure_findings.jsonl`: failure taxonomy findings.
 - `trace_summary.json`: trace finding counts.

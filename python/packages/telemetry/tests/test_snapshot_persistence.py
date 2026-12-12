@@ -300,53 +300,65 @@ def test_write_usage_artifacts_from_openrouter_actuals(tmp_path) -> None:
 
 
 def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
-    run_files = init_run_files(tmp_path, "run-analysis")
-    run_files.write_event(
-        {
-            "schema_version": "v1",
-            "run_id": "run-analysis",
-            "event_id": "evt-rent",
-            "seq": 1,
-            "turn_index": 3,
-            "ts_ms": 0,
-            "actor": {"kind": "ENGINE", "player_id": None},
-            "type": "RENT_PAID",
-            "payload": {"from_player_id": "p2", "to_player_id": "p1", "amount": 150, "space_index": 19},
-        }
-    )
-    run_files.write_decision(
-        {
-            "phase": "decision_resolved",
-            "run_id": "run-analysis",
-            "turn_index": 4,
-            "decision_id": "dec-fallback",
-            "decision_type": "BUY_OR_AUCTION_DECISION",
-            "player_id": "p2",
-            "openrouter_model_id": "model/b",
-            "fallback_used": True,
-            "fallback_reason": "malformed_after_retry",
-            "retry_used": True,
-            "attempts": [{"validation_errors": ["No tool call found"]}],
-            "emitted_event_ids": ["evt-x"],
-            "emitted_event_seq_start": 2,
-            "emitted_event_seq_end": 2,
-        }
-    )
+    files = init_run_files(tmp_path, "run-analysis")
+    trade = {"initiator_player_id": "p1", "counterparty_player_id": "p2"}
+    auction = {"property_space": "READING_RAILROAD", "initiator_player_id": "p1"}
+    rows = [
+        ("RENT_PAID", None, {"from_player_id": "p2", "to_player_id": "p1", "amount": 500}),
+        ("LLM_DECISION_REQUESTED", None, {"decision_id": "d1", "player_id": "p1"}),
+        ("TRADE_PROPOSED", "p1", dict(trade, exchange_index=0)),
+        ("LLM_DECISION_REQUESTED", None, {"decision_id": "d2", "player_id": "p2"}),
+        ("TRADE_COUNTERED", "p2", dict(trade, exchange_index=1)),
+        ("TRADE_EXPIRED", None, dict(trade, exchange_index=1)),
+        ("AUCTION_STARTED", None, auction),
+        ("AUCTION_BID_PLACED", "p1", dict(auction, bidder_player_id="p1", bid_amount=300)),
+        ("AUCTION_ENDED", None, dict(auction, winner_player_id="p1", winning_bid=300)),
+        ("AUCTION_STARTED", None, auction),
+        ("AUCTION_BID_PLACED", "p1", dict(auction, bidder_player_id="p1", bid_amount=100)),
+        ("AUCTION_ENDED", None, dict(auction, winner_player_id="p1", winning_bid=100)),
+        ("PROPERTY_MORTGAGED", "p1", {"player_id": "p1", "amount": 200, "space_index": 39}),
+        ("PROPERTY_PURCHASED", "p2", {"player_id": "p2", "price": 0, "space_index": 39}),
+        ("TRADE_PROPOSED", "p1", dict(trade, exchange_index=0)),
+    ]
+    for seq, (kind, actor, payload) in enumerate(rows):
+        files.write_event({"run_id": files.run_id, "turn_index": 3, "event_id": f"e{seq}", "seq": seq,
+                           "type": kind, "actor": {"player_id": actor}, "payload": payload})
+    files.write_decision({"phase": "decision_resolved", "run_id": files.run_id, "turn_index": 3,
+                          "decision_id": "d1", "player_id": "p1", "emitted_event_ids": ["e2", "e3"],
+                          "final_action": {"action": "propose_trade", "public_message": "I believe you."}})
+    files.write_decision({"phase": "decision_resolved", "run_id": files.run_id, "turn_index": 3,
+                          "decision_id": "d2", "player_id": "p2", "emitted_event_ids": ["e4", "e5"],
+                          "final_action": {"action": "counter_trade"}, "openrouter_model_id": "model/b",
+                          "fallback_used": True, "fallback_reason": "malformed_after_retry", "retry_used": True,
+                          "attempts": [{"validation_errors": ["Missing tool call"], "assistant_content": "A bluff."},
+                                       {"validation_errors": ["Provider refused the response"]}]})
 
-    result = write_trace_failure_artifacts(run_files)
-    trace_findings = read_jsonl_strict(run_files.trace_findings_path)
-    failure_findings = read_jsonl_strict(run_files.failure_findings_path)
-    failure_summary = json.loads(run_files.failure_summary_path.read_text(encoding="utf-8"))
-    review_queue = read_jsonl_strict(run_files.review_queue_path)
-
-    assert result["trace_summary"]["total_findings"] >= 2
-    assert any(finding["finding_type"] == "large_rent_payment" for finding in trace_findings)
-    assert any(finding["finding_type"] == "fallback_used" for finding in failure_findings)
-    assert any(finding["finding_type"] == "missing_tool_call" for finding in failure_findings)
-    assert failure_summary["by_type"]["fallback_used"] >= 1
-    assert review_queue
-    assert any(item["reason_for_review"] == "fallback_used" for item in review_queue)
-    assert run_files.timeline_path.exists()
-    assert run_files.decision_index_path.exists()
-    assert run_files.cash_flow_path.exists()
+    result = write_trace_failure_artifacts(files)
+    findings = read_jsonl_strict(files.trace_findings_path) + read_jsonl_strict(files.failure_findings_path)
+    assert len({f["finding_id"] for f in findings}) == len(findings)
+    assert "repeated_auction_bidder" not in result["trace_summary"]["by_type"]
+    assert result["trace_summary"]["by_type"]["large_rent_payment"] == 1
+    assert result["failure_summary"]["by_type"] == {
+        "fallback_used": 1, "retry_failed": 1, "missing_tool_call": 1, "provider_refusal": 1,
+    }
+    flag, = read_jsonl_strict(files.behavioral_flags_path)
+    assert flag["details"]["text_sources"] == [
+        {"channel": "assistant_content", "attempt_index": 0, "tool_index": None, "keyword": "bluff"}]
+    queue = read_jsonl_strict(files.review_queue_path)
+    assert sum(r["reason_for_review"] == "fallback_used" for r in queue) == 1
+    assert all(r["artifact_paths"]["replay"] == "replay_steps.jsonl" for r in queue)
+    a, b = read_jsonl_strict(files.negotiation_threads_path)
+    assert a["thread_id"] == "e2" and a["events"][1]["player_id"] == "p2"
+    assert [d["decision_id"] for d in a["decisions"]] == ["d1", "d2"]
+    assert a["outcome"] == "TRADE_EXPIRED" and b["censored"] and b["unlinked_event_ids"] == ["e14"]
+    assert len(read_jsonl_strict(files.auction_threads_path)) == 2
+    assert [a["amount"] for a in read_jsonl_strict(files.asset_flow_path)] == [200, 0]
+    timeline = json.loads(files.timeline_path.read_bytes())["items"]
+    assert timeline[3]["decision_id"] == "d2" and timeline[3]["finding_ids"]
+    assert all(len(e["finding_ids"]) == len(set(e["finding_ids"])) for e in timeline)
+    with files.decisions_path.open("ab") as stream:
+        stream.write(b"bad row\n")
+    with pytest.raises(ValueError, match="decisions.jsonl:3: malformed"):
+        write_trace_failure_artifacts(files)
+    assert read_jsonl_strict(files.review_queue_path) == queue
 
