@@ -17,15 +17,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from monopoly_arena.cloud_campaign import freeze, amend, run_config
 from monopoly_arena.campaign_setup import prepare as prepare_campaign, create as create_campaign, readiness
 from monopoly_arena.campaign_controls import pause_campaign, run_campaign, cancel_campaign, start_cell
-from monopoly_arena.budget import BudgetStatus, budget_status, campaign_budget_statuses
+from monopoly_arena.budget import BudgetStatus, account_cost, budget_status, campaign_budget_statuses
 from monopoly_arena.cloud_preflight import preflight
 from monopoly_arena.execution_policy import MODELS, MAX_ACTIVE_GAMES, data_root
 from monopoly_arena.job_store import JobStore
-from monopoly_telemetry.execution_cost import execution_cost
 from monopoly_telemetry.inventory import safe_path
 from .auth import Auth, COOKIE, SESSION_SECONDS
 from .live import live, LiveHub
 from .cloud_readers import CloudReaders
+from .job_views import allowed_actions, read_jobs
 from .paths import resolve_repo_root
 
 
@@ -109,59 +109,51 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
 
     @app.get("/api/status")
     def status():
-        return {"demo": mock_demo(), "account_stop": store.state("account_stop"), "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free, "active_workers": len(store.rows("SELECT job_id FROM jobs WHERE status='running'")), "cost": execution_cost(store.rows("SELECT * FROM calls")), "preflight": store.state("preflight"), "models": MODELS}
+        with store.connect() as db:
+            db.execute("BEGIN")
+            state = {r["key"]: json.loads(r["value_json"]) for r in db.execute(
+                "SELECT key,value_json FROM account_state WHERE key IN ('account_stop','drain','preflight')"
+            )}
+            workers = db.execute("SELECT count(*) FROM jobs WHERE status='running'").fetchone()[0]
+            cost = account_cost(db)
+        return {
+            "demo": mock_demo(), "account_stop": state.get("account_stop"), "drain": state.get("drain", False),
+            "free_disk": shutil.disk_usage(store.root).free, "active_workers": workers, "cost": cost,
+            "preflight": state.get("preflight"), "models": MODELS,
+        }
 
     @app.get("/api/jobs")
-    def jobs(status: str | None = None, kind: str | None = None, campaign: str | None = None, search: str = "", cursor: int = 0, archived: bool = False):
-        rows = store.rows("""SELECT * FROM jobs WHERE (? IS NULL OR status=?) AND (? IS NULL OR kind=?)
+    def jobs(status: str | None = None, kind: str | None = None, campaign: str | None = None,
+             search: str = "", cursor: int = 0, archived: bool = False):
+        cursor = max(0, cursor)
+        pattern = f"%{search}%"
+        rows, more = read_jobs(store, """(? IS NULL OR status=?) AND (? IS NULL OR kind=?)
             AND (? IS NULL OR campaign_id=?) AND archived=? AND (run_id LIKE ? OR config_json LIKE ? OR campaign_id LIKE ?)
-            ORDER BY created_at DESC,job_id LIMIT 50 OFFSET ?""", (status, status, kind, kind, campaign, campaign, int(archived), "%"+search+"%", "%"+search+"%", "%"+search+"%", max(0, cursor)))
-        budgets = campaign_budget_statuses(store, campaign) if campaign is not None else None
-        return {"jobs": [job_detail(row["job_id"], budgets) for row in rows], "next_cursor": cursor+50 if len(rows) == 50 else None}
+            ORDER BY jobs.created_at DESC,jobs.job_id LIMIT 51 OFFSET ?""",
+            (status, status, kind, kind, campaign, campaign, int(archived), pattern, pattern, pattern, cursor),
+            page_size=50)
+        return {"jobs": rows, "next_cursor": cursor + 50 if more else None}
 
     @app.get("/api/jobs/{job_id}")
     def detail(job_id: str):
-        return job_detail(job_id)
-
-    def job_detail(job_id: str, budgets: dict[str, BudgetStatus] | None = None):
-        # budgets is a request-local campaign snapshot; never reuse it across requests.
-        job = store.job(job_id)
-        job["config"] = json.loads(job.pop("config_json"))
-        job["outcome"] = json.loads(job.pop("outcome_json") or "null")
-        job["cost"] = execution_cost(store.rows("SELECT * FROM calls WHERE job_id=?", (job_id,)))
-        job["pauses"] = store.rows("SELECT * FROM pauses WHERE job_id=?", (job_id,))
-        job["allowed_actions"] = ({"queued": ["pause", "cancel"], "running": ["pause", "cancel"], "recovering": ["pause", "cancel"], "paused": ["resume", "cancel"], "completed": ["archive"], "failed": ["archive"], "cancelled": ["archive"]}).get(job["status"], [])
-        commits = store.rows("SELECT * FROM commits WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1", (job_id,))
-        job["snapshot"] = json.loads((store.root / commits[0]["snapshot_path"]).read_text()) if commits and commits[0]["snapshot_path"] else None
-        job["snapshot_kind"] = "committed" if job["snapshot"] else "initial_preview"
-        if job["snapshot"] is None:
-            # An engine-produced initial board is a display preview, never a canonical checkpoint.
-            from monopoly_engine import Engine
-            config = job["config"]
-            job["snapshot"] = Engine(seed=config["seed"], run_id=config["run_id"],
-                                     players=[{"player_id": p["player_id"], "name": p["name"]} for p in config["players"]],
-                                     max_turns=config["max_turns"], max_trade_exchanges=config.get("max_trade_exchanges", 20),
-                                     max_auction_actions=config.get("max_auction_actions", 200)).get_snapshot()
-        job["budget"] = budgets[job_id] if budgets is not None and job_id in budgets else budget_status(store, job_id)
-        job["commit_seq"] = commits[0]["commit_seq"] if commits else 0
-        now = time.time()
-        job["elapsed_seconds"] = max(0, (job["ended_at"] or now) - job["started_at"]) if job["started_at"] else None
-        job["progress_age_seconds"] = max(0, now - job["last_progress_at"]) if job["last_progress_at"] else None
-        job["slow"] = job["status"] == "running" and time.time() - (job["last_progress_at"] or job["started_at"] or job["created_at"]) > 300
-        return job
+        result, _ = read_jobs(store, "jobs.job_id=?", (job_id,))
+        if not result:
+            raise KeyError(job_id)
+        return result[0]
 
     @app.post("/api/jobs/{job_id}/{action}")
     def control(job_id: str, action: str):
-        job = detail(job_id)
-        if action not in job["allowed_actions"]:
+        job = store.job(job_id)
+        if action not in allowed_actions(job["status"]):
             raise HTTPException(409, "Action is not allowed in this state")
         if action == "pause":
             store.pause(job_id, "operator", expected_status=job["status"])
             store.set_state("individual_start:" + job_id, False)
         elif action == "resume":
             check = readiness(store, {"status": "paused", "config": {"seeds": [job["seed"]]}, "git_sha": job["git_sha"], "image_digest": job["image_digest"]}, require_study=job["campaign_id"] is not None)
-            if not check["can_start"] or job["budget"]["blocked"]:
-                raise HTTPException(409, " ".join(check["reasons"]) or job["budget"]["detail"])
+            budget = budget_status(store, job_id)
+            if not check["can_start"] or budget["blocked"]:
+                raise HTTPException(409, " ".join(check["reasons"]) or budget["detail"])
             store.resume(job_id)
             if job["campaign_id"]:
                 store.set_state("individual_start:" + job_id, True)
@@ -313,12 +305,19 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         else:
             result = {**rows[0], "config": json.loads(rows[0]["config_json"]), "cells": store.rows("SELECT cells.*,jobs.status AS job_status FROM cells LEFT JOIN jobs ON cells.job_id=jobs.job_id WHERE cells.campaign_id=? ORDER BY cells.execution_rank", (campaign_id,)), "amendments": store.rows("SELECT * FROM campaign_amendments WHERE campaign_id=?", (campaign_id,))}
         result["display_name"] = result["config"].get("study_label") or campaign_id
-        # One consistent campaign ledger read serves every cell and readiness in this response.
-        budgets = campaign_budget_statuses(store, campaign_id) if rows else {}
+        games = {}
+        ids = tuple(cell["job_id"] for cell in result["cells"] if cell["job_id"])
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            current, _ = read_jobs(store, f"jobs.job_id IN ({marks})", ids)
+            games = {job["job_id"]: job for job in current}
         for cell in result["cells"]:
             cell["models_by_seat"] = json.loads(cell["seat_order_json"])
-            cell["game"] = job_detail(cell["job_id"], budgets) if cell["job_id"] else None
+            cell["game"] = games[cell["job_id"]] if cell["job_id"] else None
+            if cell["game"]:
+                cell["job_status"] = cell["game"]["status"]
             cell["allowed_actions"] = cell["game"]["allowed_actions"] if cell["game"] else (["start"] if cell["status"] != "cancelled" and result["status"] not in {"done", "cancelled"} else [])
+        budgets = {key: job["budget"] for key, job in games.items()}
         result["readiness"] = readiness(store, result, budgets=budgets)
         result["allowed_actions"] = [] if result["status"] in {"draft", "done", "cancelled"} else ["run", "pause", "cancel"]
         result["exports"] = export_entries(campaign_id)
@@ -434,8 +433,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             jobs_view = recent_job_cards()
             campaigns_view = [campaign_card(row) for row in recent_campaigns]
         else:
-            jobs_view = [detail(row["job_id"]) for row in store.rows(
-                "SELECT job_id FROM jobs WHERE archived=0 ORDER BY created_at DESC,job_id DESC LIMIT 6")]
+            jobs_view, _ = read_jobs(store, "archived=0 ORDER BY jobs.created_at DESC,jobs.job_id DESC LIMIT 6")
             campaigns_view = [campaign(row["campaign_id"]) for row in recent_campaigns]
         return {"totals": totals, "activity": activity,
                 "recent_jobs": jobs_view, "recent_campaigns": campaigns_view,

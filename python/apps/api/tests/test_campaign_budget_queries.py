@@ -10,9 +10,6 @@ from monopoly_arena.job_store import encode
 
 from test_campaign_setup import prepare, save
 
-CAMPAIGN_SCAN = "FROM calls JOIN jobs"
-
-
 @contextmanager
 def traced(store):
     statements: list[str] = []
@@ -50,30 +47,32 @@ def capped_campaign(setup_client):
     return client, store, saved["campaign_id"], path, jobs
 
 
-def test_many_cell_campaign_reads_campaign_ledger_once(capped_campaign):
+def test_campaign_and_job_pages_share_budget_and_include_off_page_spend(capped_campaign):
     client, store, campaign_id, path, jobs = capped_campaign
-    with traced(store) as statements:
-        view = client.get(path).json()
-    # Previously every cell plus readiness re-read the campaign ledger (21 scans here).
-    assert sum(CAMPAIGN_SCAN in sql for sql in statements) == 1
-    assert sum(" FROM calls" in sql for sql in statements) == len(jobs) + 1
-    games = {cell["job_id"]: cell["game"] for cell in view["cells"]}
-    assert set(games) == set(jobs)
-    for job_id, game in games.items():
-        assert game["budget"] == budget_status(store, job_id)
-        assert game["budget"]["scopes"] == [{"scope": "campaign", "limit": 100.0, "known_total": pytest.approx(0.6),
-                                              "unaccounted_calls": 0, "in_flight_calls": 0}]
-    assert view["readiness"] == readiness(store, view) and view["readiness"]["can_start"]
+    # A previous execution still counts toward the campaign even when it is
+    # archived and no cell points at it. Insert after the first costs.
+    import json
 
+    config = json.loads(store.job(jobs[-1])["config_json"])
+    config.update(run_id="earlier-run")
+    previous = store.create_job(config, kind="campaign", key="earlier", campaign_id=campaign_id)
+    store.execute("UPDATE jobs SET archived=1 WHERE job_id=?", (previous["job_id"],))
+    add_call(store, previous["job_id"], "previous", 0.25)
+    expected = {job: budget_status(store, job) for job in jobs}
+    for url in [path, "/api/jobs", f"/api/jobs?campaign={campaign_id}"]:
+        with traced(store) as statements:
+            response = client.get(url).raise_for_status().json()
+        games = [c["game"] for c in response["cells"]] if "cells" in response else response["jobs"]
+        assert {job["job_id"]: job["budget"] for job in games} == expected
+        assert all(job["cost"]["known_total"] == pytest.approx(0.03) for job in games)
+        assert games[0]["budget"]["scopes"][0]["known_total"] == pytest.approx(0.85)
+        if "cells" in response:
+            assert response["readiness"] == readiness(store, response) and response["readiness"]["can_start"]
+        assert sum("FROM calls" in sql for sql in statements) == 1
+        assert len(statements) < len(jobs), "query count should not scale with the number of games"
 
-def test_missing_settled_cost_still_blocks_every_cell_and_fresh_checks(capped_campaign):
-    client, store, campaign_id, path, jobs = capped_campaign
-    assert not client.get(path).json()["cells"][0]["game"]["budget"]["blocked"]
-    add_call(store, jobs[-1], "missing", None, "missing")
-    with traced(store) as statements:
-        view = client.get(path).json()
-    assert sum(CAMPAIGN_SCAN in sql for sql in statements) == 1
-    # No zero charge is inferred and no response cache hides the new ledger row.
+    add_call(store, previous["job_id"], "missing", None, "missing")
+    view = client.get(path).json()
     assert {cell["game"]["budget"]["reason"] for cell in view["cells"]} == {"budget_unknown"}
     assert not view["readiness"]["can_start"]
     assert any("missing or unknown cost" in reason for reason in view["readiness"]["reasons"])
@@ -81,15 +80,6 @@ def test_missing_settled_cost_still_blocks_every_cell_and_fresh_checks(capped_ca
         check_budget(store, jobs[0])
     assert exc.value.reason == "budget_unknown"
     assert client.post(path + "/run", json={}).status_code == 409
-
-
-def test_campaign_filtered_jobs_share_one_budget_read(capped_campaign):
-    client, store, campaign_id, _, jobs = capped_campaign
-    with traced(store) as statements:
-        response = client.get("/api/jobs", params={"campaign": campaign_id})
-    assert response.status_code == 200
-    assert sum(CAMPAIGN_SCAN in sql for sql in statements) == 1
-    assert {job["job_id"] for job in response.json()["jobs"]} == set(jobs)
 
 
 def test_batched_statuses_match_single_job_reads(setup_client):

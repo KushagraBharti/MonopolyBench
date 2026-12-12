@@ -33,9 +33,15 @@ def test_dashboard_counts_all_rows_and_separates_sections(setup_client):
     assert view["totals"] == {"games": 51, "tests": 3, "campaigns": 1, "exports": 0}
     assert view["activity"]["queued"] == 58
     assert len(view["recent_jobs"]) == 6 and len(view["recent_campaigns"]) == 1
-    assert len(client.get("/api/jobs?kind=single").json()["jobs"]) == 50
+    page = client.get("/api/jobs?kind=single").json()
+    assert len(page["jobs"]) == page["next_cursor"] == 50
+    last = client.get("/api/jobs?kind=single&cursor=50").json()
+    assert len(last["jobs"]) == 1 and last["next_cursor"] is None
+    assert len({job["run_id"] for job in page["jobs"] + last["jobs"]}) == 51
+    store.execute("UPDATE jobs SET archived=1 WHERE job_id=?", (last["jobs"][0]["job_id"],))
+    assert client.get("/api/jobs?kind=single").json()["next_cursor"] is None
     assert {job["kind"] for job in client.get("/api/jobs?kind=smoke").json()["jobs"]} == {"smoke"}
-    assert len(client.get("/api/jobs?kind=single&archived=true").json()["jobs"]) == 1
+    assert len(client.get("/api/jobs?kind=single&archived=true").json()["jobs"]) == 2
     assert not store.rows("SELECT * FROM calls")
 
 
