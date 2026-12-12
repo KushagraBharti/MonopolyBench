@@ -29,7 +29,6 @@ from monopoly_api.micro import (
 from monopoly_api.run_manager import RunManager
 from monopoly_api.settings import load_settings
 from monopoly_arena import OpenRouterClient, build_player_configs
-from monopoly_arena.player_config import EXPECTED_PLAYER_COUNT
 
 app = FastAPI(title="Monopoly LLM Benchmark API")
 # Only this explicit subset of read routes is mounted under cloud authentication.
@@ -75,11 +74,11 @@ class PlayerSpec(BaseModel):
 
 
 class StartRunRequest(BaseModel):
-    seed: int | None = None
+    seed: int | None = Field(None, strict=True)
     players: list[PlayerSpec] | None = None
-    max_turns: int | None = None
-    max_trade_exchanges: int | None = None
-    max_auction_actions: int | None = None
+    max_turns: int | None = Field(None, ge=1, strict=True)
+    max_trade_exchanges: int | None = Field(None, ge=1, strict=True)
+    max_auction_actions: int | None = Field(None, ge=1, strict=True)
 
 
 class RecoverRunRequest(BaseModel):
@@ -114,26 +113,18 @@ class ReviewQueueItemRequest(BaseModel):
 @app.post("/run/start")
 async def run_start(body: StartRunRequest) -> dict:
     seed = body.seed if body.seed is not None else generate_run_seed()
-    requested_players = [player.model_dump(exclude_none=True) for player in body.players] if body.players else None
+    requested_players = [player.model_dump(exclude_none=True) for player in body.players] if body.players is not None else None
     try:
         players = build_player_configs(
             requested_players=requested_players,
             config_path=settings.players_config_path,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if len(players) != EXPECTED_PLAYER_COUNT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Exactly {EXPECTED_PLAYER_COUNT} players are required for LLM runs.",
-        )
-    try:
         run_id = await run_manager.start_run(
             seed=seed,
             players=players,
-            max_turns=max(1, int(body.max_turns or 200)),
-            max_trade_exchanges=max(1, int(body.max_trade_exchanges or 20)),
-            max_auction_actions=max(1, int(body.max_auction_actions or 200)),
+            max_turns=body.max_turns or 200,
+            max_trade_exchanges=body.max_trade_exchanges or 20,
+            max_auction_actions=body.max_auction_actions or 200,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

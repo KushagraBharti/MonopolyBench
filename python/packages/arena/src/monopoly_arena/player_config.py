@@ -109,16 +109,14 @@ def _normalize_player_entry(
     name = entry.get("name") or player_id
     model_id = entry.get("openrouter_model_id") or default_model_id
     system_prompt = entry.get("system_prompt") or default_system_prompt
-    reasoning = _normalize_reasoning(entry.get("reasoning"))
-    provider = _normalize_provider(entry.get("provider") or default_provider_for_model(model_id))
     return PlayerConfig(
         player_id=player_id,
         name=name,
         openrouter_model_id=model_id,
         model_display_name=derive_model_display_name(model_id),
         system_prompt=system_prompt,
-        reasoning=reasoning,
-        provider=provider,
+        reasoning=entry.get("reasoning"),
+        provider=entry.get("provider") or default_provider_for_model(model_id),
     )
 
 
@@ -135,7 +133,7 @@ def load_player_config_file(path: Path) -> list[dict[str, Any]]:
         players = data
     if not isinstance(players, list):
         return []
-    return [entry for entry in players if isinstance(entry, dict)]
+    return players if all(isinstance(entry, dict) for entry in players) else []
 
 
 def build_player_configs(
@@ -170,14 +168,7 @@ def build_player_configs(
                     merged.pop("provider", None)
                 merged.update(override)
             merged_entries.append(merged)
-        return [
-            _normalize_player_entry(
-                entry,
-                default_model_id=default_model_id,
-                default_system_prompt=default_system_prompt,
-            )
-            for entry in merged_entries
-        ]
+        file_entries = merged_entries
 
     return [
         _normalize_player_entry(
@@ -200,17 +191,15 @@ def build_single_player_config(
 ) -> PlayerConfig:
     default_model_id = os.getenv("OPENROUTER_MODEL", "openai/gpt-5.4-mini")
     default_system_prompt = DEFAULT_SYSTEM_PROMPT
-    normalized_reasoning = normalize_reasoning(reasoning)
     model_id = openrouter_model_id or default_model_id
-    normalized_provider = normalize_provider(provider or default_provider_for_model(model_id))
     return PlayerConfig(
         player_id=player_id,
         name=name,
         openrouter_model_id=model_id,
         model_display_name=derive_model_display_name(model_id),
         system_prompt=system_prompt or default_system_prompt,
-        reasoning=normalized_reasoning,
-        provider=normalized_provider,
+        reasoning=reasoning,
+        provider=provider or default_provider_for_model(model_id),
     )
 
 
@@ -220,11 +209,15 @@ def _validate_player_entries(entries: list[dict[str, Any]], *, source: str) -> N
     seen: set[str] = set()
     for entry in entries:
         player_id = entry.get("player_id")
-        if not player_id:
+        if not isinstance(player_id, str) or not player_id.strip():
             raise ValueError(f"{source} contains a player without player_id.")
         if player_id in seen:
             raise ValueError(f"{source} contains duplicate player_id '{player_id}'.")
         seen.add(player_id)
+        for field in ("openrouter_model_id", "system_prompt", "name"):
+            value = entry.get(field)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{source} player '{player_id}' requires a nonempty {field}.")
         _validate_reasoning(entry.get("reasoning"), source=source, player_id=player_id)
         _validate_provider(entry.get("provider"), source=source, player_id=player_id)
 
@@ -243,7 +236,7 @@ def _validate_reasoning(reasoning: Any, *, source: str, player_id: str) -> None:
             f"token budget controls are not allowed: {', '.join(extra_keys)}."
         )
     effort = reasoning.get("effort")
-    if effort not in ALLOWED_REASONING_EFFORT:
+    if not isinstance(effort, str) or effort not in ALLOWED_REASONING_EFFORT:
         raise ValueError(
             f"{source} player '{player_id}' reasoning.effort must be one of: "
             f"{', '.join(sorted(ALLOWED_REASONING_EFFORT))}."
@@ -273,34 +266,12 @@ def _validate_provider(provider: Any, *, source: str, player_id: str) -> None:
             raise ValueError(f"{source} player '{player_id}' provider.{key} must be a boolean.")
 
 
-def _normalize_reasoning(reasoning: Any) -> dict[str, Any] | None:
-    if reasoning is None:
-        return None
-    if not isinstance(reasoning, dict):
-        raise ValueError("Player reasoning must be an object.")
-    if "effort" not in reasoning:
-        raise ValueError("Player reasoning.effort is required.")
-    extra_keys = sorted(str(key) for key in reasoning if key not in ALLOWED_REASONING_KEYS)
-    if extra_keys:
-        raise ValueError(
-            "Player reasoning supports effort only; token budget controls are not allowed: "
-            + ", ".join(extra_keys)
-            + "."
-        )
-    effort = reasoning.get("effort")
-    if effort not in ALLOWED_REASONING_EFFORT:
-        raise ValueError(
-            "Player reasoning.effort must be one of: "
-            f"{', '.join(sorted(ALLOWED_REASONING_EFFORT))}."
-        )
-    return {"effort": effort}
-
-
 def normalize_reasoning(reasoning: Any) -> dict[str, Any] | None:
-    return _normalize_reasoning(reasoning)
+    _validate_reasoning(reasoning, source="Player config", player_id="unknown")
+    return {"effort": reasoning["effort"]} if reasoning is not None else None
 
 
-def _normalize_provider(provider: Any) -> dict[str, Any] | None:
+def normalize_provider(provider: Any) -> dict[str, Any] | None:
     if provider is None:
         return None
     _validate_provider(provider, source="Player config", player_id="unknown")
@@ -314,10 +285,6 @@ def _normalize_provider(provider: Any) -> dict[str, Any] | None:
         if value is not None:
             payload[key] = value
     return payload
-
-
-def normalize_provider(provider: Any) -> dict[str, Any] | None:
-    return _normalize_provider(provider)
 
 
 def default_provider_for_model(model_id: str) -> dict[str, Any] | None:
