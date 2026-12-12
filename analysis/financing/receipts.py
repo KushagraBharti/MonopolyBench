@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from statistics import median
 
-from monopoly_arena.financing import OUTPUT_CAP, request_bytes
+from monopoly_arena.financing import OUTPUT_CAP, generation_failed, request_bytes
 
 from .trial.funding import HISTORICAL_USD, decode, money, require
 
@@ -43,6 +43,7 @@ class Archive:
                 "Unsettled HTTP attempt")
         raw = row["body_utf8"].encode()
         reply = decode(raw)
+        require(not generation_failed(reply), "Provider error in archived HTTP 200")
         self.add(reply["id"])
         usage = reply["usage"]
         byok = usage["is_byok"]

@@ -87,7 +87,9 @@ def check_routes(config):
 
 def check_endpoint(route, raw):
     """Enforce a floor on the operator reserve, independent of requested output."""
-    data = decode(raw)["data"]
+    listing = decode(raw)
+    require(isinstance(listing, dict) and listing.get("error") is None, "Price lookup reported an error")
+    data = listing["data"]
     require(data["id"] == route["model"], "Wrong model in endpoint listing")
     # A base provider slug also matches its regional and variant suffixes.
     prefix = route["endpoint"] + "/"
@@ -169,6 +171,7 @@ def interpret(route, menu, status, data, error, seen):
     reserve = money(route["reserve_usd"])
     if status is None:
         return Result("missing_receipt", None, None, reserve)
+    action, outcome = (None, "transport") if error or status != 200 else parse_choice(data, menu)
     usage = None
     try:
         usage = data["usage"]
@@ -180,12 +183,12 @@ def interpret(route, menu, status, data, error, seen):
         generation = data["id"]
         require(isinstance(generation, str) and generation.strip(), "Missing generation")
     except (ValueError, KeyError, TypeError, RecursionError):
-        return Result("transport" if error or status != 200 else "unverified", None, None,
+        return Result("transport" if outcome == "transport" else "unverified", None, None,
                       unresolved(usage, reserve))
     if generation in seen:
         return Result("duplicate_generation", None, None, max(reserve, charge))
     seen.add(generation)
-    if error or status != 200 or data.get("error"):
+    if outcome == "transport":
         return Result("transport", None, None, max(reserve, charge), generation)
     if (data.get("provider") != route["provider"] or data.get("model") != route["model"]
             or byok != route["byok"]):
@@ -196,5 +199,4 @@ def interpret(route, menu, status, data, error, seen):
         return Result("byok_credit_charge", None, None, max(reserve, charge), generation)
     if charge > reserve:
         return Result("over_reserve", None, charge, Decimal(0), generation)
-    action, outcome = parse_choice(data, menu)
     return Result(outcome, action, charge, Decimal(0), generation)
