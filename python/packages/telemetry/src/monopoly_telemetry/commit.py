@@ -27,6 +27,7 @@ class Recovery:
     actions: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     repairs: list[tuple[Path, dict[str, Any]]] = field(default_factory=list)
+    pending_started: bool = False
 
     def apply(self) -> None:
         for path, row in self.repairs:
@@ -140,6 +141,7 @@ def prepare_recovery(files: RunFiles, on_decision: Callable[[dict[str, Any]], No
                     and (files.run_dir / "operator_stop.json").exists()):
                 raise ValueError("Pending decision is not the last recorded event")
         validate_decisions(requests, result.actions, decisions)
+        result.pending_started = bool(decisions and decisions[-1]["phase"] == "decision_started")
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ValueError(f"Malformed committed journal: {exc}") from exc
     return result

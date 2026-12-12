@@ -69,6 +69,7 @@ class LlmRunner:
         resume_actions: list[dict[str, Any]] | None = None,
         resume_events: list[dict[str, Any]] | None = None,
         resume_at_boundary: bool = False,  # Compatibility only. Both journals now stop at the recorded step.
+        resume_started: bool | None = None,
     ) -> None:
         self.run_id = run_id
         if len(players) != EXPECTED_PLAYER_COUNT:
@@ -132,6 +133,12 @@ class LlmRunner:
                 self._prompt_memory.update(event)
         else:
             self._write_static_run_artifacts()
+        self._resume_started = resume_started
+        self._guard_turn = self._engine.state.turn_index
+        self._turn_decisions = sum(
+            row["type"] == "LLM_DECISION_RESPONSE" and row["turn_index"] == self._guard_turn
+            for row in resume_events or ()
+        )
 
     def request_stop(self, reason: str = "STOPPED") -> None:
         if not isinstance(reason, str) or not reason.strip() or reason in {"TURN_LIMIT", "BANKRUPTCY"}:
@@ -300,25 +307,12 @@ class LlmRunner:
         self,
         on_decision: DecisionCallback | None = None,
     ) -> AsyncIterable[dict[str, Any]]:
-        recovered_start_exists = (
-            self._recovered_pending_decision_id is not None
-            and self._run_files is not None
-            and any(row.get("phase") == "decision_started"
-                    and row.get("decision_id") == self._recovered_pending_decision_id
-                    for row in iter_jsonl_strict(self._run_files.decisions_path))
-        )
-
         async def write_decision(entry: dict[str, Any]) -> None:
-            if (recovered_start_exists and entry.get("phase") == "decision_started"
-                    and entry.get("decision_id") == self._recovered_pending_decision_id):
-                return
             if on_decision is not None:
                 await on_decision(entry)
             elif self._run_files is not None:
                 self._run_files.write_decision(entry)
 
-        decisions_this_turn = 0
-        last_turn = -1
         while True:
             await self._await_resume()
             if self._stop_reason is not None and not self._engine.is_game_over():
@@ -339,12 +333,6 @@ class LlmRunner:
                 await self._await_resume()
                 if self._stop_reason is not None:
                     continue
-                if decision["turn_index"] != last_turn:
-                    decisions_this_turn = 0
-                    last_turn = decision["turn_index"]
-                decisions_this_turn += 1
-                if decisions_this_turn > MAX_DECISIONS_PER_TURN:
-                    raise RuntimeError(f"No-progress guard: more than {MAX_DECISIONS_PER_TURN} decisions in one turn; run is incomplete")
                 try:
                     outcome = await self._resolve_decision(decision, write_decision)
                 except DecisionStopped:
@@ -377,6 +365,22 @@ class LlmRunner:
         decision: dict[str, Any],
         log_writer: DecisionCallback | None,
     ) -> DecisionOutcome:
+        if decision["turn_index"] != self._guard_turn:
+            self._guard_turn, self._turn_decisions = decision["turn_index"], 0
+        if self._turn_decisions >= MAX_DECISIONS_PER_TURN:
+            raise RuntimeError(f"No-progress guard: more than {MAX_DECISIONS_PER_TURN} decisions in one turn; run is incomplete")
+        self._turn_decisions += 1
+
+        # Local recovery already validated the last row. Other callers need only
+        # check a pending menu, without retaining earlier prompts in memory.
+        if decision["decision_id"] == self._recovered_pending_decision_id:
+            if self._resume_started is None and self._run_files is not None:
+                self._resume_started = any(
+                    row.get("phase") == "decision_started" and row.get("decision_id") == decision["decision_id"]
+                    for row in iter_jsonl_strict(self._run_files.decisions_path)
+                )
+            if self._resume_started:
+                log_writer = None
         player_id = decision["player_id"]
         player_config = self._player_configs[player_id]
         baseline_id = self._baseline_strategies.get(player_id)

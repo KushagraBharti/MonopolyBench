@@ -100,6 +100,7 @@ class RunManager:
             runner = LlmRunner(
                 run_id=files.run_id, players=players, openrouter=client, run_files=files, event_delay_s=0,
                 resume_actions=plan.actions if plan else None, resume_events=plan.events if plan else None,
+                resume_started=plan.pending_started if plan else None,
                 **settings,
             )
             # Replay must agree before publishing repaired bytes or replacing the
