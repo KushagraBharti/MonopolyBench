@@ -42,6 +42,45 @@
         "run_kind": {"enum": ["single", "smoke", "campaign", null]}
       }
     },
+    "jobCard": {
+      "allOf": [{"$ref": "#/$defs/job"}, {
+        "type": "object",
+        "required": ["config", "snapshot", "snapshot_kind", "allowed_actions", "cost", "commit_seq",
+                     "campaign_id", "elapsed_seconds", "progress_age_seconds", "outcome", "pause_reason",
+                     "replay_status", "export_status", "recovered", "repaired", "slow"],
+        "properties": {
+          "config": {"type": "object", "required": ["seed", "players", "max_turns", "run_id", "git_sha"]},
+          "snapshot": {"type": ["object", "null"]},
+          "snapshot_kind": {"enum": ["initial_preview", "committed"]},
+          "commit_seq": {"type": "integer", "minimum": 0},
+          "allowed_actions": {"type": "array", "items": {"enum": ["resume", "pause", "cancel", "archive"]}},
+          "cost": {"type": "object", "required": ["known_total", "unknown_calls", "missing_calls"]},
+          "slow": {"type": "boolean"}, "recovered": {"type": "boolean"}, "repaired": {"type": "boolean"}
+        }
+      }]
+    },
+    "jobCards": {
+      "type": "object", "required": ["jobs", "next_cursor", "workspace"],
+      "properties": {
+        "jobs": {"type": "array", "maxItems": 50, "items": {"$ref": "#/$defs/jobCard"}},
+        "next_cursor": {"type": ["integer", "null"], "minimum": 0},
+        "workspace": {"type": "object", "required": ["account_stop", "demo"], "properties": {
+          "account_stop": {"type": "boolean"}, "demo": {"type": "boolean"}
+        }}
+      }
+    },
+    "campaignDetailCards": {
+      "type": "object", "required": ["campaign_id", "display_name", "status", "cells", "config", "exports", "readiness"],
+      "properties": {
+        "campaign_id": {"type": "string"}, "display_name": {"type": "string"}, "status": {"type": "string"},
+        "config": {"type": "object"}, "readiness": {"$ref": "#/$defs/campaignReadiness"},
+        "exports": {"type": "array", "items": {"$ref": "#/$defs/exportEntry"}},
+        "cells": {"type": "array", "items": {
+          "type": "object", "required": ["cell_index", "seed", "execution_rank", "job_id", "game", "allowed_actions", "models_by_seat"],
+          "properties": {"game": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/jobCard"}]}}
+        }}
+      }
+    },
     "campaignCard": {
       "type": "object", "additionalProperties": false,
       "required": ["campaign_id", "display_name", "status", "cells"],

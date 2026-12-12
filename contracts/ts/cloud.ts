@@ -81,6 +81,14 @@ export interface CloudStatus {
   demo: boolean; account_stop: unknown; drain?: boolean; free_disk: number; active_workers: number
   cost: { known_total: number }; preflight: CloudPreflightState | null
 }
+/** GET /api/jobs?view=cards. Older servers return the same page without workspace. */
+export interface JobCards {
+  jobs: CloudJob[]
+  next_cursor: number | null
+  workspace: { demo: boolean; account_stop: boolean }
+}
+/** GET /api/campaigns/{id}?view=cards keeps the research references and omits their embedded files. */
+export type CampaignDetailCards = CloudCampaign
 /** GET /api/dashboard. Totals and activity are counted over all rows; recent lists are short samples. */
 export interface CloudDashboard {
   totals: { games: number; campaigns: number; tests: number; exports: number }

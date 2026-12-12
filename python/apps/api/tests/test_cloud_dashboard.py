@@ -35,6 +35,20 @@ def test_dashboard_counts_all_rows_and_separates_sections(setup_client):
     assert len(view["recent_jobs"]) == 6 and len(view["recent_campaigns"]) == 1
     page = client.get("/api/jobs?kind=single").json()
     assert len(page["jobs"]) == page["next_cursor"] == 50
+    url = "/api/jobs?kind=single&view=cards"
+    packed = client.get(url, headers={"Accept-Encoding": "gzip"})
+    assert packed.headers["content-encoding"] == "gzip" and packed.headers["cache-control"] == "no-store"
+    cards = packed.json()
+    validate(cards, "jobCards")
+    assert cards["next_cursor"] == page["next_cursor"]
+    assert cards["workspace"] == {"demo": False, "account_stop": False}
+    for card, job in zip(cards["jobs"], page["jobs"], strict=True):
+        assert card["config"]["players"] == job["config"]["players"]
+        assert all(card[key] == job[key] for key in ("job_id", "snapshot", "allowed_actions", "cost", "status"))
+    store.set_state("account_stop", {"reason": "paused"})
+    uncompressed = client.get(url, headers={"Accept-Encoding": "gzip;q=0, identity"})
+    assert "content-encoding" not in uncompressed.headers
+    assert uncompressed.json()["workspace"]["account_stop"]
     last = client.get("/api/jobs?kind=single&cursor=50").json()
     assert len(last["jobs"]) == 1 and last["next_cursor"] is None
     assert len({job["run_id"] for job in page["jobs"] + last["jobs"]}) == 51
@@ -122,4 +136,14 @@ def test_cards_match_full_views_without_loading_games_or_ledgers(setup_client):
         assert cell["cell_index"] == detail["cell_index"]
     store.pause(job["job_id"], "operator")
     assert client.get("/api/dashboard?view=cards").json()["activity"]["paused"] == 1
-    assert client.get(path).json()["cells"][0]["game"]["snapshot"]
+    full_campaign = client.get(path).json()
+    detail_cards = client.get(path + "?view=cards").json()
+    validate(detail_cards, "campaignDetailCards")
+    assert "config_json" not in detail_cards and "config_json" in full_campaign
+    assert detail_cards["readiness"] == full_campaign["readiness"]
+    for name, entry in full_campaign["config"]["research_freeze"].items():
+        assert detail_cards["config"]["research_freeze"][name] == {k: v for k, v in entry.items() if k != "content"}
+    for card, original in zip(detail_cards["cells"], full_campaign["cells"], strict=True):
+        assert card["game"]["snapshot"] == original["game"]["snapshot"]
+        assert card["allowed_actions"] == original["allowed_actions"]
+        assert card["models_by_seat"] == original["models_by_seat"]

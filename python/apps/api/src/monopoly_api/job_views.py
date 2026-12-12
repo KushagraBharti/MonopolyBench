@@ -30,6 +30,22 @@ def _preview(config: dict[str, Any]) -> dict[str, Any]:
     ).get_snapshot()
 
 
+def job_card(job: dict[str, Any]) -> dict[str, Any]:
+    """Keep the authoritative board and settings used by list and campaign cards."""
+    card = {key: job[key] for key in (
+        "job_id", "run_id", "kind", "status", "campaign_id", "cell_index", "commit_seq", "created_at",
+        "started_at", "last_progress_at", "ended_at", "outcome", "elapsed_seconds", "progress_age_seconds",
+        "rerun_of_job_id", "pause_reason", "replay_status", "export_status", "allowed_actions", "cost",
+        "slow", "snapshot_kind", "snapshot",
+    )}
+    card["recovered"] = bool(job["recovered"])
+    card["repaired"] = bool(job["repaired"])
+    card["config"] = {key: job["config"][key] for key in (
+        "players", "run_id", "seed", "max_turns", "git_sha", "cost_budget",
+    ) if key in job["config"]}
+    return card
+
+
 def read_jobs(
     store: JobStore, where: str, params: tuple = (), *, page_size: int | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:

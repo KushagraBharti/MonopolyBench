@@ -138,8 +138,10 @@
 .cb-segmented a { padding: 7px 14px; font-weight: 600; font-size: 14px; text-decoration: none; }
 .cb-segmented a + a { border-left: 2px solid var(--ink); }
 .cb-segmented a[aria-current=page] { background: var(--yellow); }
-.cb-search .cb-input { width: min(320px, 100%); }
-.cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 22px; margin: 20px 0; }
+.cb-segmented a:focus-visible { outline-offset: -3px; }
+.cb-search { width: min(320px, 100%); }
+.cb-search .cb-input { margin-top: 0; padding-block: 7px; }
+.cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 22px; margin: 20px 0; }
 .cb-card { background: var(--card); border: 2px solid var(--ink); border-radius: 6px; box-shadow: 4px 4px 0 var(--ink); padding: 16px; }
 .cb-card > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .cb-card h2 { font-size: 17px; font-weight: 800; line-height: 1.25; margin-top: 4px; overflow-wrap: anywhere; }
@@ -220,16 +222,6 @@
 /* Game setup review */
 .cb-test-row { display: grid; gap: 4px; margin: 12px 0; padding: 12px; background: var(--card); border: 2px solid var(--ink); border-radius: 4px; }
 
-/* Game detail */
-.cb-game-head { margin-bottom: 8px; }
-.cb-game-status { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 8px 0; }
-.cloud-tabs { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
-.cloud-live { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); gap: 24px; margin: 20px 0; }
-.cloud-live > * { min-height: 0; min-width: 0; }
-.cloud-live [data-board-root] { width: 100%; aspect-ratio: 1; align-self: start; }
-.cloud-feed-panels { height: min(60vh, 600px); grid-auto-rows: minmax(0, 1fr); overflow: hidden; }
-.cloud-decisions { height: 75vh; min-height: 500px; max-height: 1000px; overflow: hidden; }
-
 /* Start choices, single-game setup, campaign game cards */
 .cb-lede { color: var(--muted); max-width: 64ch; margin: 8px 0 28px; }
 .cb-optional { font-weight: 400; color: var(--muted); }
@@ -251,10 +243,6 @@
 .cb-cell h3 small { font-weight: 600; color: var(--muted); font-size: 13px; }
 .cb-cell .cloud-actions { margin-bottom: 0; }
 .cb-confirm-danger { background: #fff0f2; }
-.cb-game-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.cb-game-controls .cloud-actions { margin: 10px 0; }
-.cloud-placeholder-large { height: min(60vh, 520px); margin: 20px 0; text-align: center; padding: 16px; }
-
 /* Login */
 .cloud-login { display: grid; place-items: center; min-height: 100vh; background: var(--felt); color: var(--ink); font-family: Inter, system-ui, sans-serif; }
 .cloud-login form { display: grid; gap: 12px; padding: 36px; border: 2px solid var(--ink); background: var(--card); box-shadow: 6px 6px 0 var(--ink); width: min(380px, 90vw); }
@@ -264,7 +252,6 @@
 .cloud-login [role=alert] { color: #a1001c; }
 
 @media (max-width: 1023px) {
-  .cloud-decisions > div > .grid { grid-template-rows: minmax(160px, 1fr) minmax(0, 2fr); }
   .cb-wizard-grid { grid-template-columns: 1fr; gap: 32px; }
   .cb-deed { position: static; max-width: 420px; }
 }
@@ -277,13 +264,13 @@
   .cb-logout { margin-top: 0; }
   .cloud-shell main { padding: 22px 16px 48px; }
   .cloud-shell h1 { font-size: 26px; }
-  .cloud-live { grid-template-columns: 1fr; }
-  .cloud-feed-panels { height: 800px; }
   .cb-control { grid-template-columns: 1fr; padding: 18px; }
   .cb-control-actions { padding-left: 0; border-left: 0; padding-top: 18px; border-top: 2px solid var(--rule); }
   .cb-roster, .cb-seat-picks { grid-template-columns: 1fr; }
   .cb-rotation td > span:not(.cb-token) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .cb-search, .cb-search .cb-input { width: 100%; }
+  .cb-search { width: 100%; }
+  .cb-segmented { width: 100%; }
+  .cb-segmented a { flex: 1 1 auto; text-align: center; padding-inline: 1.25vw; font-size: 13px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cb-btn { transition: none; }

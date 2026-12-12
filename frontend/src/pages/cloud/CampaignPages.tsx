@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob } from '@/net/jobs'
-import type { CampaignCards } from '@contracts/cloud'
-import { Board } from '@/components/board/Board'
+import type { CampaignCards, CampaignDetailCards } from '@contracts/cloud'
+import { BoardThumbnail } from '@/components/board/BoardThumbnail'
 import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
 import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, money, needsConnectionCheck, newestFirst, playerModels, settingsLine, usePoll, waitingText, when } from './cloudUi'
 
@@ -55,7 +55,7 @@ function CampaignCard({ campaign }: { campaign: CampaignCards['campaigns'][numbe
 
 function CampaignDetailPage({ id }: { id: string }) {
   const path = `/campaigns/${encodeURIComponent(id)}`
-  const { data, error, refresh, replace } = usePoll<CloudCampaign>(path)
+  const { data, error, refresh, replace } = usePoll<CampaignDetailCards>(`${path}?view=cards`)
   const [actionError, setActionError] = useState('')
   const [busy, setBusy] = useState('')
   const [confirming, setConfirming] = useState<'' | 'run' | 'cancel'>('')
@@ -74,8 +74,12 @@ function CampaignDetailPage({ id }: { id: string }) {
       if (action === 'export') {
         if (result?.export_id) setExportId(result.export_id)
         else setExportError('The server didn’t return a snapshot to download. Try again.')
-      } else if (Array.isArray(result?.cells)) replace(result)
-      refresh()
+        refresh()
+      } else if (Array.isArray(result?.cells)) {
+        replace(result)
+      } else {
+        refresh()
+      }
     } catch (e) {
       if (action === 'export') setExportError(errorText(e))
       else setActionError(errorText(e))
@@ -261,7 +265,10 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
     try {
       if (action === 'start') {
         const campaign = await cloudRequest<CloudCampaign>(`${campaignPath}/cells/${cell.cell_index}/start`, {})
-        if (Array.isArray(campaign?.cells)) onCampaign(campaign)
+        if (Array.isArray(campaign?.cells)) {
+          onCampaign(campaign)
+          return
+        }
       } else if (jobId) {
         await cloudRequest<CloudJob>(`/jobs/${jobId}/${action}`, {})
       }
@@ -277,7 +284,7 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
   return <article className="cb-card cb-cell" aria-labelledby={`cell-${cell.cell_index}`}>
     <header><h3 id={`cell-${cell.cell_index}`}>Game {number}{board ? <small> · Board {board}</small> : null}</h3><StatusPill label={statusLabel} tone={statusTone} /></header>
     {watchHref ? <a className="cb-job-board" href={watchHref} tabIndex={-1} aria-hidden="true">
-      {game?.snapshot ? <div className="cloud-thumbnail"><Board spaces={game.snapshot.board} players={game.snapshot.players} activePlayerId={game.status === 'running' || game.status === 'paused' ? game.snapshot.active_player_id : null} phase={game.snapshot.phase} playerModels={playerModels(game.config)} /></div>
+      {game?.snapshot ? <BoardThumbnail snapshot={game.snapshot} active={game.status === 'running' || game.status === 'paused'} playerModels={playerModels(game.config)} />
         : <div className="cloud-placeholder">{waitingText(game?.status ?? cell.job_status)}</div>}
     </a> : <div className="cloud-placeholder" aria-hidden="true">Not started</div>}
     {cell.models_by_seat ? <SeatTokens models={cell.models_by_seat} labelled /> : null}

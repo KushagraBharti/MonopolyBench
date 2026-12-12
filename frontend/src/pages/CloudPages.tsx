@@ -1,7 +1,8 @@
 import { useState, type FormEvent, type ReactNode } from 'react'
 import { CLOUD_API, cloudRequest, type CloudJob, type CloudCampaign, type CloudStatus } from '@/net/jobs'
+import type { JobCards } from '@contracts/cloud'
 import { JobControls } from './cloud/JobControls'
-import { Board } from '@/components/board/Board'
+import { BoardThumbnail } from '@/components/board/BoardThumbnail'
 import { Facts, Notice, SeatTokens, Shell, StatusPill } from './cloud/CloudShell'
 import { campaignName, downloadWait, duration, errorText, jobStatus, jobTitle, modelInfo, playerModels, retryEligibleGames, settingsLine, usePoll, waitingText } from './cloud/cloudUi'
 import './cloud.css'
@@ -26,7 +27,7 @@ function JobCard({ job, campaignNames, onChanged }: { job: CloudJob; campaignNam
   return <article className="cb-card cb-job">
     <header><StatusPill label={label} tone={tone} />{turn != null ? <span className="cb-meta">Turn {turn}</span> : null}</header>
     <a className="cb-job-board" href={`/games/${job.job_id}`} tabIndex={-1} aria-hidden="true">
-      {job.snapshot ? <div className="cloud-thumbnail"><Board spaces={job.snapshot.board} players={job.snapshot.players} activePlayerId={job.status === 'running' || job.status === 'paused' ? job.snapshot.active_player_id : null} phase={job.snapshot.phase} playerModels={playerModels(job.config)} /></div> : <div className="cloud-placeholder">{waitingText(job.status)}</div>}
+      {job.snapshot ? <BoardThumbnail snapshot={job.snapshot} active={job.status === 'running' || job.status === 'paused'} playerModels={playerModels(job.config)} /> : <div className="cloud-placeholder">{waitingText(job.status)}</div>}
     </a>
     <h2><a href={`/games/${job.job_id}`}>{jobTitle(job)}</a></h2>
     {job.campaign_id ? <p className="cb-meta"><a href={`/campaigns/${encodeURIComponent(job.campaign_id)}`}>{campaignNames.get(job.campaign_id) ?? 'Open campaign'}</a></p> : null}
@@ -94,8 +95,13 @@ export function JobListPage({ kind }: { kind: ListKind }) {
   if (activeFilter) query.set('status', activeFilter)
   if (archived) query.set('archived', 'true')
   query.set('kind', kind); query.set('search', search); query.set('cursor', String(cursor))
-  const { data, error, refresh } = usePoll<{ jobs: CloudJob[]; next_cursor: number | null }>(`/jobs?${query}`)
-  const { data: status, refresh: refreshStatus } = usePoll<CloudStatus>('/status')
+  query.set('view', 'cards')
+  const { data, error, refresh } = usePoll<JobCards>(`/jobs?${query}`, search ? 180 : 0)
+  const [showWorkspace, setShowWorkspace] = useState(false)
+  // Older servers omit workspace. Keep the account-stop banner available during rollback.
+  const { data: details, error: statusError, refresh: refreshStatus } = usePoll<CloudStatus>(
+    showWorkspace || (data && !data.workspace) ? '/status' : null)
+  const status = data?.workspace ?? details
   const { data: campaigns } = usePoll<Pick<CloudCampaign, 'campaign_id' | 'display_name'>[]>(
     data?.jobs.some(job => job.campaign_id) ? '/campaigns?summary=true' : null)
   const campaignNames = new Map((campaigns ?? []).map(c => [c.campaign_id, campaignName(c)]))
@@ -123,10 +129,12 @@ export function JobListPage({ kind }: { kind: ListKind }) {
         {!search && !archived && !activeFilter ? <><p>{copy.emptyText}</p><a className="cb-btn cb-btn-primary" href={copy.newHref}>{copy.newLabel}</a></> : null}
       </div> : null}
       {cursor > 0 || data?.next_cursor != null ? <div className="cb-actions"><button className="cb-btn cb-btn-ghost" disabled={cursor === 0} onClick={() => setCursor(Math.max(0, cursor - 50))}>Previous</button><button className="cb-btn cb-btn-ghost" disabled={data?.next_cursor == null} onClick={() => setCursor(data?.next_cursor ?? 0)}>Next</button></div> : null}
-      {status ? <details className="cb-disclosure cb-disclosure-small">
+      <details className="cb-disclosure cb-disclosure-small" onToggle={e => setShowWorkspace(e.currentTarget.open)}>
         <summary>Workspace details</summary>
-        <Facts rows={[['Playing now', status.active_workers], ['Recorded spend, all runs', `$${status.cost.known_total.toFixed(2)}`], ['Free disk', `${(status.free_disk / 1e9).toFixed(1)} GB`], ['New games', status.drain ? 'Paused for maintenance' : 'Accepted']]} />
-      </details> : null}
+        {statusError ? <p className="cb-error" role="alert">{statusError}</p> : details
+          ? <Facts rows={[['Playing now', details.active_workers], ['Recorded spend, all runs', `$${details.cost.known_total.toFixed(2)}`], ['Free disk', `${(details.free_disk / 1e9).toFixed(1)} GB`], ['New games', details.drain ? 'Paused for maintenance' : 'Accepted']]} />
+          : <p role="status">Loading workspace details…</p>}
+      </details>
     </div>
   </Shell>
 }

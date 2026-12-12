@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from pathlib import Path
@@ -25,8 +26,18 @@ from monopoly_telemetry.inventory import safe_path
 from .auth import Auth, COOKIE, SESSION_SECONDS
 from .live import live, LiveHub
 from .cloud_readers import CloudReaders
-from .job_views import allowed_actions, read_jobs
+from .job_views import allowed_actions, job_card, read_jobs
 from .paths import resolve_repo_root
+
+
+def _card_page(request: Request, data: dict) -> Response:
+    """Compress only the opt-in, read-only board pages. Never cache a session response."""
+    response = JSONResponse(data, headers={"Vary": "Accept-Encoding"})
+    encodings = request.headers.get("accept-encoding", "").lower().split(",")
+    if len(response.body) > 1024 and any(value.strip() == "gzip" for value in encodings):
+        return Response(gzip.compress(response.body, compresslevel=3, mtime=0), media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return response
 
 
 class Login(BaseModel):
@@ -123,8 +134,8 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         }
 
     @app.get("/api/jobs")
-    def jobs(status: str | None = None, kind: str | None = None, campaign: str | None = None,
-             search: str = "", cursor: int = 0, archived: bool = False):
+    def jobs(request: Request, status: str | None = None, kind: str | None = None, campaign: str | None = None,
+             search: str = "", cursor: int = 0, archived: bool = False, view: str = ""):
         cursor = max(0, cursor)
         pattern = f"%{search}%"
         rows, more = read_jobs(store, """(? IS NULL OR status=?) AND (? IS NULL OR kind=?)
@@ -132,7 +143,11 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             ORDER BY jobs.created_at DESC,jobs.job_id LIMIT 51 OFFSET ?""",
             (status, status, kind, kind, campaign, campaign, int(archived), pattern, pattern, pattern, cursor),
             page_size=50)
-        return {"jobs": rows, "next_cursor": cursor + 50 if more else None}
+        next_cursor = cursor + 50 if more else None
+        if view == "cards":
+            return _card_page(request, {"jobs": [job_card(row) for row in rows], "next_cursor": next_cursor,
+                "workspace": {"demo": mock_demo(), "account_stop": bool(store.state("account_stop"))}})
+        return {"jobs": rows, "next_cursor": next_cursor}
 
     @app.get("/api/jobs/{job_id}")
     def detail(job_id: str):
@@ -295,6 +310,20 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         return campaign(create_campaign(store, body.preparation_id, body.idempotency_key))
 
     @app.get("/api/campaigns/{campaign_id}")
+    def campaign_page(campaign_id: str, request: Request, view: str = ""):
+        result = campaign(campaign_id)
+        if view != "cards":
+            return result
+        result.pop("config_json", None)
+        result.pop("amendments", None)
+        for entry in (result["config"].get("research_freeze") or {}).values():
+            entry.pop("content", None)
+        for cell in result["cells"]:
+            cell.pop("seat_order_json", None)
+            if cell["game"]:
+                cell["game"] = job_card(cell["game"])
+        return _card_page(request, result)
+
     def campaign(campaign_id: str):
         rows = store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))
         if not rows:

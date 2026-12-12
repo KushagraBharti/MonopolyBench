@@ -14,32 +14,49 @@ export async function retryEligibleGames(): Promise<string> {
 }
 
 /** Polls a cloud endpoint. `replace` accepts a mutation response and discards older in-flight polls. */
-export function usePoll<T>(path: string | null) {
-  const [data, setData] = useState<T | null>(null)
-  const [error, setError] = useState('')
+export function usePoll<T>(path: string | null, delay = 0) {
+  const [page, setPage] = useState<{ path: string | null; data: T | null; error: string }>()
   const [nonce, setNonce] = useState(0)
   const generation = useRef(0)
   useEffect(() => {
     if (!path) return
-    let active = true
+    const controller = new AbortController()
+    const { signal } = controller
     let timer: ReturnType<typeof setTimeout>
+    let loading = false
     const load = async () => {
+      if (loading || document.hidden) return
+      loading = true
       const gen = generation.current
       try {
-        const value = await cloudRequest<T>(path)
-        if (active && gen === generation.current) { setData(value); setError('') }
+        const data = await cloudRequest<T>(path, undefined, signal)
+        if (!signal.aborted && gen === generation.current) setPage({ path, data, error: '' })
       } catch (e) {
-        if (active && gen === generation.current) setError(errorText(e))
+        if (!signal.aborted && gen === generation.current) {
+          setPage(old => ({ path, data: old?.path === path ? old.data : null, error: errorText(e) }))
+        }
       } finally {
-        if (active) timer = setTimeout(load, 5000)
+        loading = false
+        if (!signal.aborted && !document.hidden) timer = setTimeout(load, 5000)
       }
     }
-    void load()
-    return () => { active = false; clearTimeout(timer) }
-  }, [path, nonce])
+    const onVisibility = () => {
+      clearTimeout(timer)
+      if (!document.hidden) void load()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    if (delay) timer = setTimeout(load, delay)
+    else void load()
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [path, delay, nonce])
   const refresh = useCallback(() => { generation.current += 1; setNonce(n => n + 1) }, [])
-  const replace = useCallback((value: T) => { generation.current += 1; setData(value); setError('') }, [])
-  return { data, error, refresh, replace }
+  const replace = useCallback((data: T) => { generation.current += 1; setPage({ path, data, error: '' }) }, [path])
+  const current = page?.path === path ? page : null
+  return { data: current?.data ?? null, error: current?.error ?? '', refresh, replace }
 }
 
 export function errorText(e: unknown) {
