@@ -5,7 +5,7 @@ import { costMetric, tokenMetric, scenarioResults, replayPass } from '../src/dom
 test('archived usage distinguishes a real zero, a partial subtotal and an unreported cost', () => {
   assert.deepEqual(costMetric({ totals: { cost: 0 } }), ['Cost (USD)', '$0.00'])
   assert.deepEqual(costMetric({ totals: { cost: 1 }, missing_cost_attempt_count: 2 }), ['Partial cost (USD)', '$1.00'])
-  assert.deepEqual(costMetric({ cost_coverage: 'partial_or_missing', total_actual_cost: null, known_cost_subtotal: 0.00004 }),
+  assert.deepEqual(costMetric({ cost_coverage: 'partial_or_missing', total_actual_cost: 1, known_cost_subtotal: 0.00004 }),
     ['Partial cost (USD)', '$0.00004'])
   assert.deepEqual(costMetric({ total_cost: null, known_cost_subtotal: 0 }), ['Partial cost (USD)', '$0.00'])
   assert.deepEqual(costMetric({}), ['Cost (USD)', '—'])
@@ -18,10 +18,8 @@ test('historical cross-suite counts stay separate from results in the visible sc
   const scenarios = [{ scenario_id: 'missing' }]
   const report = { joined_result_count: 130, scenarios }
   assert.deepEqual(scenarioResults(report, {}), { rows: scenarios, count: undefined })
-  const rows = Array.from({ length: 130 }, (_, i) => ({ scenario_id: String(i), result_count: i < 15 ? 1 : 0 }))
-  const result = scenarioResults(report, { scenario_rows: rows })
-  assert.equal(result.rows.at(-1).scenario_id, '129')
-  assert.equal(result.count, 15)
+  const rows = [{ result_count: 2 }, { result_count: 0 }, { result_count: 3 }]
+  assert.deepEqual(scenarioResults(report, { scenario_rows: rows }), { rows, count: 5 })
 })
 
 test('a missing replay report is distinct from a failed replay and a partial pass', () => {

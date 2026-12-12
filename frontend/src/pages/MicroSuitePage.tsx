@@ -1,5 +1,5 @@
 import { useDeferredValue, useMemo, useRef, useState } from 'react'
-import { MicroHeader, ModelFields } from './MicroControls'
+import { AttemptStatus, Leaderboard, MicroHeader, ModelFields, ScoreBadge } from './MicroControls'
 import { CATEGORY_ORDER, formatLabel, initialModel, MICRO_PROMPT_CONDITION } from './microSetup'
 import { LoadState } from '@/components/ui/LoadState'
 import { getApiBaseUrl, readOnlyCloud } from '@/net/ws'
@@ -66,6 +66,7 @@ export const MicroSuitePage = () => {
     ? filteredScenarios[0]?.scenario_id ?? null
     : filteredScenarios.find(item => item.scenario_id === chosenScenario)?.scenario_id ?? null
 
+  const filteredOut = catalog.data && chosenScenario && !stale && !selectedScenarioId
   const chooseScenario = (id: string) => {
     const url = new URL(window.location.href)
     url.hash = ''
@@ -151,7 +152,7 @@ export const MicroSuitePage = () => {
               <ModelFields value={setup} onChange={setSetup} disabled={!!active} />
               <div className="mt-3 space-y-2">
                 <div className="rounded-[4px] bg-neo-bg px-3 py-2 text-xs font-bold" role="status">
-                  {scenarioLoading ? 'Loading scenario…' : scenario?.title ?? 'Choose a scenario below.'}
+                  {scenarioLoading || catalog.loading ? 'Loading scenario…' : scenario?.title ?? 'Choose a scenario below.'}
                   {reasons && <p className="mt-1 text-red-800">Quarantined · {reasons.join(' ')}</p>}
                 </div>
                 <NeoButton type="button" className="w-full justify-center text-[11px]"
@@ -193,15 +194,27 @@ export const MicroSuitePage = () => {
             <NeoCard id="catalog" className={cn('p-3 xl:block', !browsing && 'hidden')}>
               <div className="mb-2 flex items-center justify-between gap-2">
                 <label htmlFor="micro-search" className="text-xs font-black uppercase tracking-wide">Catalog</label>
-                <NeoBadge variant="info">{filteredScenarios.length}</NeoBadge>
+                {catalog.data && <NeoBadge variant="info" role="status">
+                  {filteredScenarios.length} of {catalog.data.scenarios.length}
+                </NeoBadge>}
               </div>
               <input
                 id="micro-search"
+                type="search"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder="Search scenarios"
                 className="micro-search"
               />
+              {(search || selectedCategory !== 'ALL' || eligibleOnly) && <div className="mt-1 flex items-center justify-end gap-3 text-xs">
+                {filteredOut && <span role="status">Selected scenario outside filters.</span>}
+                <button type="button" className="min-h-9 shrink-0 font-bold underline underline-offset-2" onClick={() => {
+                  setSearch('')
+                  setSelectedCategory('ALL')
+                  setEligibleOnly(false)
+                  document.getElementById('micro-search')?.focus()
+                }}>Clear filters</button>
+              </div>}
               <div className="mt-3 flex flex-wrap gap-2">
                 {filters.map((category) => (
                   <button
@@ -249,9 +262,9 @@ export const MicroSuitePage = () => {
                     ) : null}
                   </button>
                 ))}
-                {!filteredScenarios.length && (
+                {!catalog.error && !filteredScenarios.length && (
                   <div className="rounded-[3px] border border-black/15 bg-neo-bg px-3 py-3 text-[11px] text-gray-500">
-                    {catalog.loading ? 'Loading catalog…' : 'No scenarios match the current filter.'}
+                    {catalog.loading ? 'Loading catalog…' : catalog.data?.scenarios.length ? 'No scenarios match the current filter.' : 'No scenarios in this catalog.'}
                   </div>
                 )}
               </div>
@@ -262,6 +275,8 @@ export const MicroSuitePage = () => {
         <main id="board" className="min-w-0 p-3 xl:max-h-dvh xl:overflow-y-auto xl:p-4 brutal-scroll">
           <div className="mx-auto flex max-w-[72rem] flex-col gap-3">
             <Board
+              key={selectedScenarioId}
+              inspectable={!!snapshot}
               label={scenario ? `Fixture board at turn ${scenario.decision_point.turn_index}` : 'Fixture board'}
               spaces={snapshot?.board ?? []}
               players={snapshot?.players ?? []}
@@ -281,7 +296,7 @@ export const MicroSuitePage = () => {
                   <h1 className="-rotate-3 border-2 border-black bg-white px-[2.3cqw] py-[3cqw] text-[clamp(12px,3.4cqw,27px)] font-black uppercase leading-[1.08] text-balance shadow-neo">
                     {scenario?.title ?? (scenarioLoading || catalog.loading ? 'Loading scenario…' : 'Choose a scenario')}
                   </h1>
-                  {run && <NeoBadge variant="success">{formatLabel(run.outcome.action.action)} · {run.score.label}</NeoBadge>}
+                  {run && <ScoreBadge label={run.score.label} action={run.outcome.action.action} />}
                 </div>
               }
             />
@@ -370,7 +385,7 @@ export const MicroSuitePage = () => {
 
           {!readOnlyCloud && <><NeoCard id="latest-run" className="scroll-mt-3 p-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-500">Latest Result</div>
+              <div className="text-[10px] font-black uppercase tracking-widest text-gray-600">Latest Result</div>
               {typeof effort === 'string' ? (
                 <NeoBadge variant="warning">{effort}</NeoBadge>
               ) : null}
@@ -407,21 +422,17 @@ export const MicroSuitePage = () => {
                   </div>
                 </div>
 
-                <div>
-                  <NeoBadge variant={run.outcome.retry_used ? 'warning' : 'success'}>
-                    {run.outcome.retry_used ? 'Retry Used' : 'First Pass'}
-                  </NeoBadge>
-                </div>
+                <AttemptStatus outcome={run.outcome} />
 
                 <div>
-                  <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Public Message</div>
+                  <div className="text-[10px] font-black uppercase tracking-widest text-gray-600">Public Message</div>
                   <div className="mt-1 rounded-[3px] border border-black/10 bg-white p-2.5 leading-relaxed text-gray-700">
                     {run.outcome.action.public_message || <span className="text-gray-400 italic">No public message.</span>}
                   </div>
                 </div>
 
                 <div>
-                  <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Private Thought</div>
+                  <div className="text-[10px] font-black uppercase tracking-widest text-gray-600">Private Thought</div>
                   <div className="mt-1 rounded-[3px] border border-black/10 bg-neo-bg/70 p-2.5 leading-relaxed text-gray-700">
                     {run.outcome.action.private_thought || <span className="text-gray-400 italic">No private thought.</span>}
                   </div>
@@ -429,7 +440,7 @@ export const MicroSuitePage = () => {
 
                 {attemptErrors.length ? (
                   <div>
-                    <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Validation Notes</div>
+                    <div className="text-[10px] font-black uppercase tracking-widest text-gray-600">Validation Notes</div>
                     <div className="mt-1 space-y-1">
                       {attemptErrors.map((entry, index) => (
                         <div key={`${entry}-${index}`} className="rounded-[3px] border border-neo-pink/40 bg-neo-pink/8 px-2.5 py-2 text-[10px] text-gray-700">
@@ -442,7 +453,7 @@ export const MicroSuitePage = () => {
 
                 {run.score.breakdown.length ? (
                   <div>
-                    <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Score Breakdown</div>
+                    <div className="text-[10px] font-black uppercase tracking-widest text-gray-600">Score Breakdown</div>
                     <div className="mt-1 space-y-1">
                       {run.score.breakdown.map((entry) => (
                         <div key={entry.criterion_id} className="rounded-[3px] border border-black/10 bg-white px-2.5 py-2">
@@ -460,7 +471,7 @@ export const MicroSuitePage = () => {
                 <LoadState {...savedReview} label="saved review" />
                 {review ? (
                   <div>
-                    <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Artifacts</div>
+                    <div className="text-[10px] font-black uppercase tracking-widest text-gray-600">Artifacts</div>
                     <div className="mt-1 rounded-[3px] border border-black/10 bg-neo-bg/70 p-2.5 space-y-1 font-mono text-[10px] text-gray-700">
                       <div>result: {review.result_path}</div>
                       <div>summary: {review.summary_path}</div>
@@ -482,30 +493,7 @@ export const MicroSuitePage = () => {
               {batchId ? <NeoBadge variant="info">{batchId}</NeoBadge> : null}
             </div>
             <BatchFailures leaderboard={leaderboard} />
-            {leaderboard?.rows.length ? (
-              <div className="mt-3 space-y-2">
-                {leaderboard.rows.map((row) => (
-                  <div key={row.model} className="rounded-[3px] border border-black/10 bg-neo-bg/70 p-2.5 text-[11px]">
-                    <div className="flex justify-between gap-2 font-mono">
-                      <span className="truncate">{row.model}</span>
-                      <span>{row.average_score}</span>
-                    </div>
-                    <div className="mt-1 grid grid-cols-4 gap-1 text-[9px] uppercase text-gray-500">
-                      <span>{row.scenario_count} cases</span>
-                      <span>retry {row.retry_rate}</span>
-                      <span>bad {row.invalid_rate}</span>
-                    </div>
-                    <div className="mt-2 flex flex-wrap gap-1">
-                      {Object.entries(row.category_scores).map(([category, score]) => (
-                        <NeoBadge key={category} variant="neutral" className="bg-white">
-                          {formatLabel(category)} {score}
-                        </NeoBadge>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : leaderboard ? null : (
+            {leaderboard ? <Leaderboard {...leaderboard} /> : (
               <div className="mt-3 rounded-[3px] border border-dashed border-black/20 bg-neo-bg/60 p-3 text-[11px] text-gray-500 leading-relaxed">
                 Run a category or suite batch to compare model scores by category.
               </div>

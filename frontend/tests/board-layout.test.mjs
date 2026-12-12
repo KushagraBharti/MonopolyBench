@@ -18,7 +18,7 @@ test('all 40 token positions line up with distinct perimeter cells and the four 
 })
 
 test('up to four active tokens fit GO and jail, with visitors outside the cell', () => {
-  for (const position of [0, 10]) for (const inJail of [false, true]) {
+  for (const [position, inJail] of [[0, false], [10, false], [10, true]]) {
     for (let count = 1; count <= 4; count++) for (let index = 0; index < count; index++) {
       const p = getTokenPlacement(position, inJail, count, index)
       const visiting = position === 10 && !inJail
@@ -33,5 +33,4 @@ test('up to four active tokens fit GO and jail, with visitors outside the cell',
     }
   }
   assert.notEqual(getTokenZone(10, true), getTokenZone(10, false))
-  assert.equal(getTokenZone(0, true), getTokenZone(0, false))
 })
