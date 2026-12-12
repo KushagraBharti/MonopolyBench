@@ -95,8 +95,10 @@ def _make_saved_game(saved: Path) -> Path:
                emitted_event_ids=[proposal])
     write_jsonl(run / "decisions.jsonl", [start, start, end])
     write_jsonl(run / "usage_attempts.jsonl", [
-        dict(header, call_id="c0", attempt_index=0, cost=0, latency_ms=0, input_tokens=0, prompt_tokens=9),
+        dict(header, call_id="c0", attempt_index=0, cost=0.50, latency_ms=0, input_tokens=0, prompt_tokens=9,
+             gateway_charge=0.10, upstream_inference_cost=0.40, raw_usage={"is_byok": True}),
         dict(header, call_id="c1", attempt_index=1, cost=1.25, latency_ms=10, input_tokens=12,
+             gateway_charge=0, upstream_inference_cost=1.25, raw_usage={"is_byok": False},
              requested_model_id="alternate", fallback_model_used=True),
         dict(header, call_id="unused", attempt_index=1, cost=None, applied=False),
     ])
@@ -150,7 +152,10 @@ def _check_archive(saved: Path, out: Path) -> None:
     counter, = [e for e in _csv(tables / "events.csv") if e["event_type"] == "TRADE_COUNTERED"]
     assert counter["player_id"] == "B"
     a, *_ = _csv(tables / "model_usage.csv")
-    assert (a["cost"], a["known_cost_subtotal"], a["missing_cost_calls"]) == ("", "1.25", "1")
+    assert (a["cost"], a["known_cost_subtotal"], a["missing_cost_calls"]) == ("", "1.75", "1")
+    assert (a["credit_plus_byok"], a["known_credit_plus_byok_subtotal"], a["missing_credit_plus_byok_calls"]) == (
+        "", "0.5", "1")
+    assert [c["credit_plus_byok"] for c in _csv(tables / "per_call_usage.csv")] == ["0.5", "0.0", ""]
     assert (a["fallback_model_calls"], a["fallback_model_cost"], a["retry_attempts"]) == ("1", "1.25", "1")
     assert (a["input_tokens"], a["known_input_tokens_subtotal"], a["unlinked_calls"]) == ("", "12", "1")
     states = [s for s in _csv(tables / "state_by_turn_player.csv") if s["player_id"] == "A"]
@@ -184,7 +189,13 @@ def _check_archive(saved: Path, out: Path) -> None:
         module.export_archive(saved, bad, plots=False)
     marker.unlink()
     calls = saved / "run/usage_attempts.jsonl"
-    calls.write_bytes(calls.read_bytes().replace(b"unused", b"c1"))
+    ledger = calls.read_bytes()
+    rows = [json.loads(line) for line in ledger.splitlines()]
+    rows[-1]["player_id"] = "B"  # only the interrupted call conflicts with the seat
+    write_jsonl(calls, rows)
+    with pytest.raises(ValueError, match="does not match"):
+        module.export_archive(saved, bad, plots=False)
+    calls.write_bytes(ledger.replace(b"unused", b"c1"))
     with pytest.raises(ValueError, match="repeated usage call"):
         module.export_archive(saved, bad, plots=False)
     assert not bad.exists()

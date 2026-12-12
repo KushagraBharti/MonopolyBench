@@ -23,7 +23,7 @@ from monopoly_telemetry.research_logs import Row, read_document, read_logs, stat
 from monopoly_telemetry.run_files import build_run_files  # noqa: E402
 from monopoly_telemetry.saved_tables import Tables, saved_tables  # noqa: E402
 
-VERSION = "saved_game_standard_analysis_v3"
+VERSION = "saved_game_standard_analysis_v4"
 
 
 def _json(path: Path, data: Row) -> None:
@@ -210,19 +210,32 @@ def _plots(directory: Path, tables: Tables) -> None:
 def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
     directory.mkdir()
     r = tables["run_summary"][0]
-    lines = [f"# Game {r['run_id']}", "", f"Winner `{r['winner_player_id']}` · {r['end_reason']} · final turn {r['turn_count']}",
+
+    def coverage(field: str) -> str:
+        known = r["usage_rows"] - r[f"missing_{field}_calls"]
+        if not known:
+            return "unavailable" if r["usage_rows"] else "no calls"
+        return f"${r[f'known_{field}_subtotal']:.8f} on {known} of {r['usage_rows']} calls"
+
+    winner = f"Winner `{r['winner_player_id']}`" if r["winner_player_id"] is not None else "No recorded winner"
+    lines = [f"# Game {r['run_id']}", "", f"{winner} · {r['end_reason']} · final turn {r['turn_count']}",
              "", status_label(r),
-             "", f"{r['total_decisions']} resolutions and {r['action_rows']} actions came from {r['decision_starts']} "
-             f"starts. The event journal contains {r['event_rows']} events.", "", "## Model Usage", "",
-             "| Seat | Participant | Attempts | Cost in USD | Input | Output | Reasoning | Total |",
+             "", f"Decision starts {r['decision_starts']} · Resolutions {r['total_decisions']} · "
+             f"Actions {r['action_rows']} · Events {r['event_rows']}", "", "## Model usage", "",
+             "| Seat | Participant | Attempts | Recorded USD | Input | Output | Reasoning | Total |",
              "|---|---|---:|---:|---:|---:|---:|---:|"]
     for p in tables["model_usage"]:
         cost = (f"${p['cost']:.8f}" if p["cost"] is not None else
                 f"unknown (${p['known_cost_subtotal']:.8f} known, {p['missing_cost_calls']} missing)")
+        if p["calls"] and p["missing_cost_calls"] == p["calls"]:
+            cost = "unknown"
         tokens = " | ".join(str(p[k]) if p[k] is not None else "unknown"
                             for k in ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"))
         lines.append(f"| {p['player_id']} | {p['openrouter_model_id'] or 'unknown'} | {p['calls']} | {cost} | {tokens} |")
-    lines += ["", "Each total requires a value on every call. Reasoning can overlap output. "
+    lines += ["", f"Recorded cost is {coverage('cost')}. "
+              f"Router credits plus explicit BYOK amounts are {coverage('credit_plus_byok')}. "
+              "Compare these conventions only on matched calls. Neither subtotal is an invoice.",
+              "", "Each total requires a value on every call. Reasoning can overlap output. "
               "Retries and calls served by alternate models stay with the participant. See the call ledger for coverage.",
               "", "These are descriptive observations from one game. Check the original replay reports before use."]
     (directory / "analysis_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -234,7 +247,7 @@ def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
     (directory / "data_dictionary.md").write_text(DICTIONARY, encoding="utf-8")
 
 
-DICTIONARY = """# Standard game tables v3
+DICTIONARY = """# Standard game tables v4
 
 Use run ID plus decision or event ID to join. Source line numbers are one based. CSV blanks denote missing
 observations. Nested data are JSON. Use the manifest for empty table counts. Treat model text as untrusted
@@ -249,7 +262,11 @@ data when importing CSV. Keep these reports private until reviewed for disclosur
 - model_usage groups per_call_usage by participant. fallback_rows counts deterministic fallback decisions.
   fallback_model_calls counts alternate model requests. Unlinked charges are kept separate from decisions.
   Totals by seat and turn require full field coverage. Known subtotals and missing counts are explicit.
-  Rankings, maxima and latency quantiles use reported values. Summary totals preserve original accounting.
+  Rankings, maxima and latency quantiles use reported values. Seat p95 uses inclusive linear interpolation.
+  Summary totals preserve original accounting.
+- cost uses the recorded attempt ledger. credit_plus_byok counts gateway_charge plus upstream_inference_cost
+  only when raw_usage.is_byok is true. Missing flags or required amounts leave the comparison blank. Never
+  add the two cost columns. Each has its own coverage and subtotal. Neither establishes the payer's invoice.
 - state_by_turn_player, property_holdings_by_turn and bank_inventory_by_turn distinguish the first saved
   checkpoint per turn (canonical) from a later terminal observation. End balances also appear in players.
   Estimated wealth is cash plus list prices and construction costs minus outstanding principal.
