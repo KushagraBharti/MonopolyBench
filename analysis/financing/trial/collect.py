@@ -16,7 +16,7 @@ from . import ledger
 from .design import MAX_STEPS, display
 from .funding import HISTORICAL_USD, check_routes, interpret, money, price_limit, require, unique_object
 from .game import Position
-from .prepare import ROOT, checksum, digest, encode, private_root, publish, reviewed_pilot, verify
+from .prepare import ROOT, checksum, digest, encode, private_root, publish, reviewed_pilot, staged_directory, verify
 
 
 @dataclass
@@ -137,6 +137,7 @@ def starting_cost(folder, config, accepted, opening=None):
 
 def freeze(folder, config, ceiling, accepted=None, opening=None):
     folder = private_root(folder)
+    require(not (folder / "analysis").exists(), "Already graded. Restore the original ledger for inspection.")
     check_routes(config)
     design, design_sha = verify(folder)
     require(design["record"]["accepted_pilot"] == accepted, "Pilot approval does not match the draw")
@@ -147,12 +148,12 @@ def freeze(folder, config, ceiling, accepted=None, opening=None):
     require(prior + max(money(r["reserve_usd"]) for r in config["routes"]) <= money(ceiling),
             "Cumulative ceiling cannot cover one full reservation on each route in turn")
     destination = folder / "collection"
-    destination.mkdir(mode=0o700, exist_ok=False)
     plan = {"schema": "financing-collection/v3", "design_sha256": design_sha, "config": config, "prior_usd": str(prior),
             "ceiling_usd": str(ceiling), "pilot_sha256": accepted, "httpx": httpx.__version__,
             "frozen_utc": ledger.utc()}
-    identity = publish(destination / "plan.json", plan)
-    ledger.initialize(destination / "ledger.sqlite", identity)
+    with staged_directory(destination) as stage:
+        identity = publish(stage / "plan.json", plan)
+        ledger.initialize(stage / "ledger.sqlite", identity, destination)
     return identity
 
 

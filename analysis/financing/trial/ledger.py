@@ -15,7 +15,7 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
-def initialize(path, plan_sha):
+def initialize(path, plan_sha, destination):
     # The containing directory was created exclusively. Never silently create a
     # replacement database after interrupted collection or missing evidence.
     with path.open("xb"):
@@ -42,7 +42,7 @@ def initialize(path, plan_sha):
             );
             CREATE TABLE closure (id INTEGER PRIMARY KEY CHECK (id = 1), reason TEXT, closed TEXT, replay TEXT);
         """)
-        db.execute("INSERT INTO opening VALUES (?, ?)", (plan_sha, str(path.resolve().parent)))
+        db.execute("INSERT INTO opening VALUES (?, ?)", (plan_sha, str(destination.resolve())))
 
 
 @contextmanager

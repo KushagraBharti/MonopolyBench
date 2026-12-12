@@ -120,6 +120,16 @@ class Collection(unittest.TestCase):
             check_routes(dict(CONFIG, routes=[dict(SOL, reserve_usd=7.20)]))
         with fixture_folder() as (folder, _), self.assertRaisesRegex(ValueError, "Reconcile"):
             collect.freeze(folder, CONFIG, "100")
+        # No approved location can contain half a plan after an interrupted freeze.
+        with fixture_folder() as (folder, design_id):
+            with patch.object(ledger, "initialize", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                collect.freeze(folder, CONFIG, "100", opening="8.37")
+            self.assertFalse((folder / "collection").exists())
+            plan = collect.freeze(folder, CONFIG, "100", opening="8.37")
+            self.assertEqual(collect.operate(folder, "status")["plan_sha256"], plan)
+            self.assertEqual(prepare.verify(folder)[1], design_id)
+            with self.assertRaises(FileExistsError):
+                collect.freeze(folder, CONFIG, "100", opening="8.37")
         self.assertEqual(interpret(dict(SOL, byok=False), [], 200, prepare.encode(dict(
             answer(4), usage={"is_byok": False, "cost": 0, "cost_details": {"upstream_inference_cost": 2}})),
             None, set()).charge, 0)
