@@ -5,7 +5,8 @@ import pytest
 from monopoly_telemetry import build_summary, build_usage_report, init_run_files, write_usage_artifacts
 from monopoly_telemetry.commit import repair_committed_tails, write_commit
 from monopoly_telemetry.scorecard import _rank_players
-from monopoly_telemetry.usage import _decision_usage_rows, _aggregate_usage, _cost_report
+from monopoly_telemetry.experiment import build_review_cost_aggregate
+from monopoly_telemetry.writer_jsonl import read_jsonl_strict
 
 
 def test_net_worth_ranks_tie_independently_of_winner_and_cash():
@@ -81,24 +82,94 @@ def test_missing_interior_commit_record_is_not_appended_out_of_order(tmp_path, j
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("costs", [[2.0, None], [None, 2.0], [0.0, 2.0]])
-@pytest.mark.parametrize("same_decision", [False, True])
-def test_unknown_cost_propagates_through_decision_player_model_and_run(costs, same_decision):
-    attempts = [{"decision_id": "d" if same_decision else f"d{i}", "player_id": "p", "openrouter_model_id": "m",
-                 "cost": cost, "accounting_status": "actual_openrouter_usage"} for i, cost in enumerate(costs)]
-    decisions = _decision_usage_rows(attempts)
-    report = _aggregate_usage("cost", attempts, decisions)
-    expected = None if None in costs else sum(costs)
-    assert report["totals"]["cost"] == expected
-    assert report["by_player"]["p"]["cost"] == expected
-    assert report["by_model"]["m"]["cost"] == expected
-    assert report["known_cost_subtotal"] == sum(cost for cost in costs if cost is not None)
-    cost_report = _cost_report(report)
-    assert cost_report["total_actual_cost"] == expected
-    assert cost_report["known_cost_subtotal"] == report["known_cost_subtotal"]
-    assert cost_report["missing_cost_attempt_count"] == costs.count(None)
-    if same_decision:
-        assert decisions[0]["cost"] == expected
+def test_partial_bill_propagates_through_every_usage_artifact(tmp_path):
+    files = init_run_files(tmp_path, "spend")
+
+    def record(player, decision, costs):
+        files.write_decision({
+            "phase": "decision_resolved", "run_id": files.run_id, "turn_index": 1,
+            "decision_id": decision, "decision_type": "JAIL_DECISION",
+            "player_id": player, "openrouter_model_id": f"model/{player}",
+            "attempts": [{"raw_response": {"usage": {"prompt_tokens": 5, "cost": cost}}} for cost in costs],
+        })
+
+    record("a", "d1", [0.0, 2.0])
+    record("a", "d2", [0.5])
+    assert build_summary(files)["token_usage"]["total_cost"] == 2.5
+    record("b", "d3", [2.0, None])  # Missing retry charge.
+    record("c", "d4", [None, 2.0])  # Only the retry charge is known.
+    record("d", "d5", [None])
+    record("d", "d6", [2.0])  # A later decision must not erase the missing bill.
+    record("e", "d7", [2.0])
+    record("e", "d8", [None])
+    report = write_usage_artifacts(files)
+    costs = json.loads(files.cost_report_path.read_bytes())
+    summary = build_summary(files)["token_usage"]
+    batch = build_review_cost_aggregate(batch_id="test", batch_type="full_game", entries=[
+        {"run_id": files.run_id, "run_dir": str(files.run_dir), "status": "completed"},
+    ])
+    decisions = read_jsonl_strict(files.usage_decisions_path)
+    assert [row["cost"] for row in decisions] == [2.0, 0.5, None, None, None, 2.0, 2.0, None]
+    assert costs["total_actual_cost"] is summary["total_cost"] is report["totals"]["cost"] is None
+    assert costs["known_cost_subtotal"] == summary["known_cost_subtotal"] == report["known_cost_subtotal"] == 10.5
+    assert costs["missing_cost_attempt_count"] == report["missing_cost_attempt_count"] == 4
+    for artifact in (report, costs, batch):
+        for namespace, prefix in (("by_player", ""), ("by_model", "model/")):
+            groups = artifact[namespace]
+            assert groups[prefix + "a"]["cost"] == 2.5
+            for player in ("b", "c", "d", "e"):
+                assert groups[prefix + player]["cost"] is None
+                assert groups[prefix + player]["known_cost_subtotal"] == 2.0
+    for group in (batch["totals"], batch["by_run"]["spend"], batch["by_turn"][0],
+                  batch["by_decision_type"]["JAIL_DECISION"]):
+        assert group["cost"] is None and group["known_cost_subtotal"] == 10.5
+        assert group["missing_cost_attempt_count"] == 4
+    assert batch["review_cost_aggregate_version"] == "review_cost_aggregate_v2"
+
+
+def test_batch_billing_uses_only_the_matching_run_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "usage_attempts.jsonl").write_text('{"cost":9000}\n')
+    entries = [{"run_id": "missing", "status": "failed"}]
+    for run_id, cost in (("first", 1.0), ("second", 2.0)):
+        files = init_run_files(tmp_path, run_id)
+        files.write_decision({"phase": "decision_resolved", "run_id": run_id, "decision_id": "fixture",
+                              "attempts": [{"raw_response": {"usage": {"cost": cost}}}]})
+        write_usage_artifacts(files)
+        entries.append({"run_id": run_id, "run_dir": str(files.run_dir), "status": "completed"})
+    batch = build_review_cost_aggregate(batch_id="test", batch_type="micro_suite", entries=entries)
+    assert batch["call_count"] == 2
+    queue = batch["manual_review_queue"]
+    assert [item["run_id"] for item in queue if item["queue_item_type"] == "failed_run"] == ["missing"]
+    for item in queue:
+        if item["queue_item_type"] == "high_cost_call":
+            assert item["decision_usage"]["run_id"] == item["run_id"]
+            assert item["decision_usage"]["cost"] == item["cost"]
+    assert batch["totals"]["cost"] is None and batch["totals"]["known_cost_subtotal"] == 3
+    assert batch["missing_usage_ledger_count"] == 1
+
+
+def test_reported_zero_has_priority_over_generation_and_aliases(tmp_path):
+    files = init_run_files(tmp_path, "zero")
+    usage = {
+        "prompt_tokens": 0, "completion_tokens": 0, "cost": 0,
+        "native_tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "prompt_tokens_details": {"cached_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 0, "reasoning": 3},
+        "native_prompt_tokens": 4, "native_completion_tokens": 5, "native_total_tokens": 9,
+        "cache_read_tokens": 6, "cache_write_tokens": 7, "cached_tokens": 8,
+    }
+    files.write_decision({"phase": "decision_resolved", "decision_id": "fixture", "attempts": [
+        {"raw_response": {"usage": usage, "openrouter_generation": {"status": "ok", "data": {
+            "total_cost": 2, "native_tokens_reasoning": 9, "native_tokens_cached": 10,
+        }}}},
+    ]})
+    report = write_usage_artifacts(files)
+    row, = read_jsonl_strict(files.usage_attempts_path)
+    assert row["raw_usage"] == usage
+    for field in ("cost", "native_prompt_tokens", "native_completion_tokens", "native_total_tokens",
+                  "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_write_tokens"):
+        assert row[field] == report["totals"][field] == 0, field
 
 
 @pytest.mark.parametrize("journal", ["actions", "decisions"])
@@ -122,24 +193,7 @@ def test_unknown_record_rejects_repair_before_any_bytes_change(tmp_path, journal
     assert {path: path.read_bytes() for path in paths} == before
 
 
-@pytest.mark.parametrize("second_cost", [0.3, None])
-def test_summary_total_cost_is_unknown_when_any_call_cost_is_missing(tmp_path, second_cost):
-    from monopoly_telemetry import build_summary
-    files = init_run_files(tmp_path, "spend")
-    usage = [{"cost": 0.2, "prompt_tokens": 5, "completion_tokens": 1},
-             {"prompt_tokens": 5, "completion_tokens": 1} if second_cost is None else
-             {"cost": second_cost, "prompt_tokens": 5, "completion_tokens": 1}]
-    for i, row in enumerate(usage):
-        files.write_decision({"phase": "decision_resolved", "decision_id": str(i),
-                              "attempts": [{"raw_response": {"usage": row}}]})
-    token_usage = build_summary(files)["token_usage"]
-    assert token_usage is not None
-    assert token_usage["known_cost_subtotal"] == 0.2 + (second_cost or 0)
-    assert token_usage["total_cost"] == (None if second_cost is None else round(0.2 + second_cost, 6))
-
-
 def test_hidden_files_are_not_cost_or_commit_evidence(tmp_path):
-    from monopoly_telemetry.usage import build_usage_report
     files = init_run_files(tmp_path, "hidden-evidence")
     (files.run_dir / "calls").mkdir()
     (files.run_dir / "calls" / ".extra.json").write_text(json.dumps({
@@ -150,19 +204,6 @@ def test_hidden_files_are_not_cost_or_commit_evidence(tmp_path):
     assert build_usage_report(files)["attempt_count"] == 0
     repair_committed_tails(files)  # The interrupted temporary is ignored, not parsed as a commit.
     assert not files.events_path.exists()
-
-
-def test_model_and_player_groups_keep_known_spend_beside_unknown_cost():
-    attempts = [
-        {"run_id": "r", "decision_id": "d1", "attempt_index": 0, "player_id": "p1", "openrouter_model_id": "m",
-         "cost": 1.25, "accounting_status": "actual_openrouter_usage"},
-        {"run_id": "r", "decision_id": "d2", "attempt_index": 0, "player_id": "p1", "openrouter_model_id": "m",
-         "cost": None, "accounting_status": "missing_openrouter_usage"},
-    ]
-    report = _aggregate_usage("r", attempts, _decision_usage_rows(attempts))
-    for group in (report["by_model"]["m"], report["by_player"]["p1"]):
-        assert group["cost"] is None and group["known_cost_subtotal"] == 1.25
-    assert report["known_cost_subtotal"] == 1.25 and report["totals"]["cost"] is None
 
 
 @pytest.mark.parametrize("usage,generation,expected", [

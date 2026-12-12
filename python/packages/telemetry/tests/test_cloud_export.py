@@ -1,8 +1,10 @@
+import json
 import zipfile
 
 import pytest
 
-from monopoly_telemetry.execution_cost import call_cost
+from monopoly_telemetry.execution_cost import call_cost, execution_cost_report
+from monopoly_telemetry.usage import _normalize_usage
 from monopoly_telemetry.export import package_zip, unpack_verified
 from monopoly_telemetry.inventory import write_inventory, verify_inventory, tree_hash
 from monopoly_telemetry.writer_jsonl import read_jsonl_strict, write_jsonl
@@ -25,6 +27,7 @@ def test_byok_cost_keeps_missing_unknown_and_zero_distinct():
 def test_malformed_cost_is_missing_without_breaking_the_decision(usage):
     cost = call_cost(usage)
     assert cost["cost_status"] == "missing" and cost["total_cost"] is None
+    assert _normalize_usage(usage, {})["cost"] is None
 
 
 def test_package_round_trip_and_tamper_detection(tmp_path):
@@ -80,21 +83,30 @@ def test_live_readers_may_skip_only_an_unterminated_tail(tmp_path):
             read_jsonl_strict(path, allow_partial_tail=live)
 
 
-@pytest.mark.parametrize("usage", [{"prompt_tokens": 100, "completion_tokens": None}, {"prompt_tokens": None, "completion_tokens": None},
-                                   {"prompt_tokens": "lots", "completion_tokens": "?"}, None, []])
-def test_cost_estimates_tolerate_missing_token_counts(tmp_path, usage):
-    import json
-    from monopoly_telemetry.execution_cost import execution_cost_report
-    (tmp_path / "calls").mkdir()
+def test_estimated_cost_uses_reported_counts_before_heuristics(tmp_path):
+    calls = tmp_path / "calls"
+    calls.mkdir()
     (tmp_path / "pricing_start.json").write_text(json.dumps({"response_json": {"data": [
         {"id": "test/model", "pricing": {"prompt": "0.000001", "completion": None}}, "not-an-entry"]}}))
-    (tmp_path / "calls" / "c1.intent.json").write_text(json.dumps({"payload": {"model": "test/model"}, "payload_raw": "x" * 800}))
-    (tmp_path / "calls" / "c1.response.json").write_text(json.dumps({"response_json": {"usage": usage}}))
-    report = execution_cost_report(tmp_path, [{"call_id": "c1", "cost_status": "missing", "total_cost": None}])
-    row = report["call_details"][0]
-    reported = isinstance(usage, dict) and usage.get("prompt_tokens") == 100
-    tokens = 100 if reported else 200  # Without a count: 800 characters / 4.
-    assert row["estimated_input_tokens"] == tokens
-    assert row["estimated_cost"] == pytest.approx(tokens * 0.000001)
-    assert row["estimate_source"] == ("reported_tokens_start_catalog" if reported else "characters_div_four_input_only_start_catalog")
-    assert report["known_total"] == 0 and report["missing_calls"] == 1
+    usages = [
+        {"prompt_tokens": 100, "completion_tokens": None},
+        {"prompt_tokens": 0},
+        {"prompt_tokens": None},
+        {"prompt_tokens": "lots", "completion_tokens": "?"},
+        None,
+        [],
+    ]
+    records = []
+    for index, usage in enumerate(usages):
+        intent = {"payload": {"model": "test/model"}, "payload_raw": "x" * 800}
+        (calls / f"{index}.intent.json").write_text(json.dumps(intent))
+        (calls / f"{index}.response.json").write_text(json.dumps({"response_json": {"usage": usage}}))
+        records.append({"call_id": str(index), "cost_status": "missing", "total_cost": None})
+    report = execution_cost_report(tmp_path, records)
+    rows = report["call_details"]
+    assert [row["estimated_input_tokens"] for row in rows] == [100, 0, 200, 200, 200, 200]
+    assert [row["estimate_source"] for row in rows] == (
+        ["reported_tokens_start_catalog"] * 2 + ["characters_div_four_input_only_start_catalog"] * 4
+    )
+    assert report["estimated_unaccounted_cost"] == pytest.approx(900 * 0.000001)
+    assert report["known_total"] == 0 and report["missing_calls"] == len(records)

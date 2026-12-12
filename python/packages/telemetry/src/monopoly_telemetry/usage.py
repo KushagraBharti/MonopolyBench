@@ -1,14 +1,31 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Any
 
+from .execution_cost import call_cost, first_number, token_count
 from .run_files import RunFiles, evidence_paths
 from .writer_jsonl import read_jsonl_strict, write_jsonl
 
 
 USAGE_ACCOUNTING_VERSION = "usage_accounting_v3"
+USAGE_FIELDS = (
+    "prompt_tokens",
+    "input_tokens",
+    "completion_tokens",
+    "output_tokens",
+    "total_tokens",
+    "native_prompt_tokens",
+    "native_completion_tokens",
+    "native_total_tokens",
+    "reasoning_tokens",
+    "cached_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "cost",
+    "latency_ms",
+)
+
 # Why a configured fallback model served an attempt. Response conditions come from the
 # arena's versioned refusal-recovery policy; accounting only describes them.
 FALLBACK_TRIGGERS = {"fallback_without_private_thought": "explicit_provider_refusal_after_same_model_retry"}
@@ -25,7 +42,6 @@ def _usage_for_decisions(
 def build_usage_report(run_files: RunFiles, *, byok_aware: bool = False) -> dict[str, Any]:
     report, _, _ = _usage_for_decisions(run_files, read_jsonl_strict(run_files.decisions_path))
     if byok_aware:
-        # Usage v2 already adds BYOK upstream inference cost and keeps unknown cost null.
         report["source"] = "openrouter_and_byok_actuals"
     return report
 
@@ -112,23 +128,9 @@ def _attempt_usage_rows(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]
                     "generation_id": raw.get("id"),
                     "finish_reason": _finish_reason(raw),
                     "accounting_status": "actual_openrouter_usage" if normalized["usage_seen"] else "missing_openrouter_usage",
-                    "accounting_source": normalized["accounting_source"],
-                    "prompt_tokens": normalized["prompt_tokens"],
+                    **{key: value for key, value in normalized.items() if key != "usage_seen"},
                     "input_tokens": normalized["prompt_tokens"],
-                    "completion_tokens": normalized["completion_tokens"],
                     "output_tokens": normalized["completion_tokens"],
-                    "total_tokens": normalized["total_tokens"],
-                    "native_prompt_tokens": normalized["native_prompt_tokens"],
-                    "native_completion_tokens": normalized["native_completion_tokens"],
-                    "native_total_tokens": normalized["native_total_tokens"],
-                    "reasoning_tokens": normalized["reasoning_tokens"],
-                    "cached_tokens": normalized["cached_tokens"],
-                    "cache_read_tokens": normalized["cache_read_tokens"],
-                    "cache_write_tokens": normalized["cache_write_tokens"],
-                    "cost": normalized["cost"],
-                    "gateway_charge": normalized["gateway_charge"],
-                    "upstream_inference_cost": normalized["upstream_inference_cost"],
-                    "cost_status": normalized["cost_status"],
                     "raw_usage": usage,
                     "latency_ms": attempt.get("latency_ms"),
                     "retry_used": bool(decision.get("retry_used")),
@@ -164,20 +166,7 @@ def _decision_usage_rows(attempt_rows: list[dict[str, Any]]) -> list[dict[str, A
                 "fallback_models_used": sorted({str(row.get("requested_model_id")) for row in attempts
                                                 if row.get("fallback_model_used")}),
                 "accounting_status": _combined_status(attempts),
-                "prompt_tokens": _sum_optional(attempts, "prompt_tokens"),
-                "input_tokens": _sum_optional(attempts, "input_tokens"),
-                "completion_tokens": _sum_optional(attempts, "completion_tokens"),
-                "output_tokens": _sum_optional(attempts, "output_tokens"),
-                "total_tokens": _sum_optional(attempts, "total_tokens"),
-                "native_prompt_tokens": _sum_optional(attempts, "native_prompt_tokens"),
-                "native_completion_tokens": _sum_optional(attempts, "native_completion_tokens"),
-                "native_total_tokens": _sum_optional(attempts, "native_total_tokens"),
-                "reasoning_tokens": _sum_optional(attempts, "reasoning_tokens"),
-                "cached_tokens": _sum_optional(attempts, "cached_tokens"),
-                "cache_read_tokens": _sum_optional(attempts, "cache_read_tokens"),
-                "cache_write_tokens": _sum_optional(attempts, "cache_write_tokens"),
-                "cost": _sum_optional_float(attempts, "cost"),
-                "latency_ms": _sum_optional(attempts, "latency_ms"),
+                **_totals(attempts),
                 "retry_used": any(row.get("retry_used") for row in attempts),
                 "fallback_used": any(row.get("fallback_used") for row in attempts),
                 "fallback_reason": next((row.get("fallback_reason") for row in attempts if row.get("fallback_reason")), None),
@@ -191,31 +180,9 @@ def _aggregate_usage(
     attempt_rows: list[dict[str, Any]],
     decision_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    by_model: dict[str, dict[str, Any]] = {}
-    by_player: dict[str, dict[str, Any]] = {}
-    for row in decision_rows:
-        model_id = str(row.get("openrouter_model_id") or "unknown")
-        player_id = str(row.get("player_id") or "unknown")
-        _accumulate_group(by_model, model_id, row)
-        _accumulate_group(by_player, player_id, row)
-    # Known spend per group comes from attempts: a decision with one unknown call has no cost.
-    # Groups are participants, so fallback-model attempts stay under the seat that used them.
-    for target, key_of in ((by_model, _participant), (by_player, lambda row: str(row.get("player_id") or "unknown"))):
-        attempts_by_key: dict[str, list[dict[str, Any]]] = {}
-        for row in attempt_rows:
-            attempts_by_key.setdefault(key_of(row), []).append(row)
-        for key, rows in attempts_by_key.items():
-            group = target.setdefault(key, {"decision_count": 0, **_zero_totals()})
-            group["known_cost_subtotal"] = _known_subtotal(rows)
-            group["own_model"] = _attempt_breakdown([row for row in rows if not row.get("fallback_model_used")])
-            group["fallback_models"] = _fallback_breakdown(rows)
-        for group in target.values():
-            group.setdefault("known_cost_subtotal", 0.0)
-            group.setdefault("own_model", _attempt_breakdown([]))
-            group.setdefault("fallback_models", {})
+    costs = cost_totals(attempt_rows)
     totals = _totals(decision_rows)
-    if not attempt_rows:
-        totals["cost"] = 0.0  # No provider calls is known zero spending, not missing usage.
+    totals["cost"] = costs["cost"]
     return {
         "schema_version": "v1",
         "usage_accounting_version": USAGE_ACCOUNTING_VERSION,
@@ -225,13 +192,13 @@ def _aggregate_usage(
         "attempt_count": len(attempt_rows),
         "decision_count": len(decision_rows),
         "missing_usage_attempt_count": sum(1 for row in attempt_rows if row["accounting_status"] == "missing_openrouter_usage"),
-        "missing_cost_attempt_count": sum(row.get("cost") is None for row in attempt_rows),
-        "cost_coverage": "complete" if all(row.get("cost") is not None for row in attempt_rows) else "partial_or_missing",
-        "known_cost_subtotal": round(sum(float(row["cost"]) for row in attempt_rows if row.get("cost") is not None), 10),
+        "missing_cost_attempt_count": costs["missing_cost_attempt_count"],
+        "cost_coverage": "complete" if costs["cost"] is not None else "partial_or_missing",
+        "known_cost_subtotal": costs["known_cost_subtotal"],
         "fallback_attempt_count": sum(1 for row in attempt_rows if row.get("fallback_model_used")),
         "totals": totals,
-        "by_model": by_model,
-        "by_player": by_player,
+        "by_model": _usage_groups(attempt_rows, decision_rows, "openrouter_model_id"),
+        "by_player": _usage_groups(attempt_rows, decision_rows, "player_id"),
     }
 
 
@@ -239,8 +206,50 @@ def _participant(row: dict[str, Any]) -> str:
     return str(row.get("participant_model_id") or row.get("openrouter_model_id") or "unknown")
 
 
-def _known_subtotal(rows: list[dict[str, Any]]) -> float:
-    return round(sum(float(row["cost"]) for row in rows if isinstance(row.get("cost"), (int, float))), 10)
+def cost_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Only an empty ledger or a price for every call establishes the full cost."""
+    subtotal = 0.0
+    missing = 0
+    for row in rows:
+        value = first_number(row.get("cost"))
+        if value is None:
+            missing += 1
+        else:
+            subtotal += value
+    subtotal = round(subtotal, 10)
+    return {
+        "cost": None if missing else subtotal,
+        "known_cost_subtotal": subtotal,
+        "missing_cost_attempt_count": missing,
+    }
+
+
+def _usage_groups(
+    attempts: list[dict[str, Any]], decisions: list[dict[str, Any]], field: str,
+) -> dict[str, dict[str, Any]]:
+    # Fallback calls belong to the participant's seat. Sum spend directly from calls
+    # so a missing charge in a retry does not hide a known first-attempt charge.
+    by_decision: dict[str, list[dict[str, Any]]] = {}
+    by_attempt: dict[str, list[dict[str, Any]]] = {}
+    for row in decisions:
+        by_decision.setdefault(str(row.get(field) or "unknown"), []).append(row)
+    for row in attempts:
+        key = _participant(row) if field == "openrouter_model_id" else str(row.get(field) or "unknown")
+        by_attempt.setdefault(key, []).append(row)
+        by_decision.setdefault(key, [])
+    result = {}
+    for key, entries in by_decision.items():
+        calls = by_attempt.get(key, [])
+        costs = cost_totals(calls)
+        result[key] = {
+            "decision_count": len(entries),
+            **_totals(entries),
+            "cost": costs["cost"],
+            "known_cost_subtotal": costs["known_cost_subtotal"],
+            "own_model": _attempt_breakdown([row for row in calls if not row.get("fallback_model_used")]),
+            "fallback_models": _fallback_breakdown(calls),
+        }
+    return result
 
 
 def _attempt_breakdown(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -250,10 +259,7 @@ def _attempt_breakdown(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "completion_tokens": _sum_optional(rows, "completion_tokens"),
         "total_tokens": _sum_optional(rows, "total_tokens"),
         "reasoning_tokens": _sum_optional(rows, "reasoning_tokens"),
-        # Unknown stays unknown: one missing call cost leaves this cost null.
-        "cost": _sum_optional_float(rows, "cost") if rows else 0.0,
-        "known_cost_subtotal": _known_subtotal(rows),
-        "missing_cost_attempt_count": sum(1 for row in rows if row.get("cost") is None),
+        **cost_totals(rows),
     }
 
 
@@ -304,40 +310,13 @@ def _normalize_usage(usage: dict[str, Any], raw: dict[str, Any]) -> dict[str, An
     native = _dict(usage.get("native_tokens"))
     prompt_details = _dict(usage.get("prompt_tokens_details"))
     completion_details = _dict(usage.get("completion_tokens_details"))
-    cost = usage.get("cost")
-    if not isinstance(cost, (int, float)):
-        cost = raw.get("cost") if isinstance(raw.get("cost"), (int, float)) else raw.get("total_cost")
-    if not isinstance(cost, (int, float)) and isinstance(generation_data.get("total_cost"), (int, float)):
-        cost = generation_data["total_cost"]
-    prompt_tokens = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
-    total_tokens = usage.get("total_tokens")
-    if not isinstance(prompt_tokens, (int, float)):
-        prompt_tokens = generation_data.get("tokens_prompt")
-    if not isinstance(completion_tokens, (int, float)):
-        completion_tokens = generation_data.get("tokens_completion")
-    if not isinstance(total_tokens, (int, float)):
-        total_tokens = generation_data.get("total_tokens")
-    if (
-        not isinstance(total_tokens, (int, float))
-        and isinstance(prompt_tokens, (int, float))
-        and isinstance(completion_tokens, (int, float))
-    ):
-        total_tokens = int(prompt_tokens) + int(completion_tokens)
+    billing = call_cost(usage, raw=raw, generation=generation_data)
+    prompt = token_count(usage.get("prompt_tokens"), generation_data.get("tokens_prompt"))
+    completion = token_count(usage.get("completion_tokens"), generation_data.get("tokens_completion"))
+    total = token_count(usage.get("total_tokens"), generation_data.get("total_tokens"))
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
     accounting_source = "missing"
-    gateway_charge = float(cost) if isinstance(cost, (int, float)) else None
-    details = _dict(usage.get("cost_details"))
-    # An explicit null is missing evidence, so later sources may still supply the value.
-    upstream = next((value for value in (details.get("upstream_inference_cost"), generation_data.get("upstream_inference_cost"))
-                     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)), None)
-    byok = next((value for value in (usage.get("is_byok"), raw.get("is_byok"), generation_data.get("is_byok"))
-                 if isinstance(value, bool)), None)
-    # Upstream cost is already included for credit-billed calls. It is additive
-    # only with explicit BYOK evidence, or a zero gateway charge.
-    if isinstance(upstream, (int, float)) and (byok is True or gateway_charge == 0):
-        cost = gateway_charge + float(upstream) if gateway_charge is not None else None
-    elif byok is True:
-        cost = None  # A known gateway fee does not reveal the missing upstream bill.
     if usage and generation_data:
         accounting_source = "chat_completion_usage_with_generation_backfill"
     elif usage:
@@ -347,38 +326,33 @@ def _normalize_usage(usage: dict[str, Any], raw: dict[str, Any]) -> dict[str, An
     return {
         "usage_seen": bool(usage) or bool(generation_data),
         "accounting_source": accounting_source,
-        "prompt_tokens": _optional_int(prompt_tokens),
-        "completion_tokens": _optional_int(completion_tokens),
-        "total_tokens": _optional_int(total_tokens),
-        "native_prompt_tokens": _optional_int(
-            native.get("prompt_tokens") or usage.get("native_prompt_tokens") or generation_data.get("native_tokens_prompt")
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "native_prompt_tokens": token_count(
+            native.get("prompt_tokens"), usage.get("native_prompt_tokens"), generation_data.get("native_tokens_prompt"),
         ),
-        "native_completion_tokens": _optional_int(
-            native.get("completion_tokens")
-            or usage.get("native_completion_tokens")
-            or generation_data.get("native_tokens_completion")
+        "native_completion_tokens": token_count(
+            native.get("completion_tokens"), usage.get("native_completion_tokens"),
+            generation_data.get("native_tokens_completion"),
         ),
-        "native_total_tokens": _optional_int(
-            native.get("total_tokens") or usage.get("native_total_tokens") or _generation_native_total(generation_data)
+        "native_total_tokens": token_count(
+            native.get("total_tokens"), usage.get("native_total_tokens"), _generation_native_total(generation_data),
         ),
-        "reasoning_tokens": _optional_int(
-            completion_details.get("reasoning_tokens")
-            or completion_details.get("reasoning")
-            or usage.get("reasoning_tokens")
-            or generation_data.get("native_tokens_reasoning")
+        "reasoning_tokens": token_count(
+            completion_details.get("reasoning_tokens"), completion_details.get("reasoning"),
+            usage.get("reasoning_tokens"), generation_data.get("native_tokens_reasoning"),
         ),
-        "cached_tokens": _optional_int(
-            prompt_details.get("cached_tokens")
-            or prompt_details.get("cache_read_tokens")
-            or usage.get("cached_tokens")
-            or generation_data.get("native_tokens_cached")
+        "cached_tokens": token_count(
+            prompt_details.get("cached_tokens"), prompt_details.get("cache_read_tokens"),
+            usage.get("cached_tokens"), generation_data.get("native_tokens_cached"),
         ),
-        "cache_read_tokens": _optional_int(prompt_details.get("cache_read_tokens") or usage.get("cache_read_tokens")),
-        "cache_write_tokens": _optional_int(prompt_details.get("cache_write_tokens") or usage.get("cache_write_tokens")),
-        "cost": float(cost) if isinstance(cost, (int, float)) else None,
-        "gateway_charge": gateway_charge,
-        "upstream_inference_cost": upstream,
-        "cost_status": "known" if isinstance(cost, (int, float)) else "unknown",
+        "cache_read_tokens": token_count(prompt_details.get("cache_read_tokens"), usage.get("cache_read_tokens")),
+        "cache_write_tokens": token_count(prompt_details.get("cache_write_tokens"), usage.get("cache_write_tokens")),
+        "cost": float(billing["total_cost"]) if billing["total_cost"] is not None else None,
+        "gateway_charge": float(billing["usage_cost"]) if billing["usage_cost"] is not None else None,
+        "upstream_inference_cost": billing["upstream_cost"],
+        "cost_status": "known" if billing["total_cost"] is not None else "unknown",
     }
 
 
@@ -400,60 +374,14 @@ def _generation_data(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _generation_native_total(generation_data: dict[str, Any]) -> int | None:
-    prompt = generation_data.get("native_tokens_prompt")
-    completion = generation_data.get("native_tokens_completion")
-    if isinstance(prompt, (int, float)) and isinstance(completion, (int, float)):
-        return int(prompt) + int(completion)
-    return None
-
-
-def _accumulate_group(target: dict[str, dict[str, Any]], key: str, row: dict[str, Any]) -> None:
-    current = target.setdefault(key, {"decision_count": 0, **_zero_totals()})
-    current["decision_count"] += 1
-    for field in _numeric_fields():
-        value = row.get(field)
-        if field == "cost":
-            if not isinstance(value, (int, float)) or (current["decision_count"] > 1 and current[field] is None):
-                current[field] = None
-            else:
-                current[field] = (current[field] or 0) + value
-            continue
-        if isinstance(value, (int, float)):
-            current[field] = (current[field] or 0) + value
+    prompt = token_count(generation_data.get("native_tokens_prompt"))
+    completion = token_count(generation_data.get("native_tokens_completion"))
+    return prompt + completion if prompt is not None and completion is not None else None
 
 
 def _totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    totals = _zero_totals()
-    for row in rows:
-        for field in _numeric_fields():
-            value = row.get(field)
-            if isinstance(value, (int, float)):
-                totals[field] = (totals[field] or 0) + value
-    totals["cost"] = _sum_optional_float(rows, "cost")
-    return totals
-
-
-def _zero_totals() -> dict[str, Any]:
-    return {field: None for field in _numeric_fields()}
-
-
-def _numeric_fields() -> tuple[str, ...]:
-    return (
-        "prompt_tokens",
-        "input_tokens",
-        "completion_tokens",
-        "output_tokens",
-        "total_tokens",
-        "native_prompt_tokens",
-        "native_completion_tokens",
-        "native_total_tokens",
-        "reasoning_tokens",
-        "cached_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "cost",
-        "latency_ms",
-    )
+    return {field: cost_totals(rows)["cost"] if field == "cost" else _sum_optional(rows, field)
+            for field in USAGE_FIELDS}
 
 
 def _combined_status(rows: list[dict[str, Any]]) -> str:
@@ -466,27 +394,12 @@ def _combined_status(rows: list[dict[str, Any]]) -> str:
 
 
 def _sum_optional(rows: list[dict[str, Any]], field: str) -> int | None:
-    values: list[int] = []
+    total = None
     for row in rows:
         value = row.get(field)
-        if isinstance(value, int):
-            values.append(value)
-    return sum(values) if values else None
-
-
-def _sum_optional_float(rows: list[dict[str, Any]], field: str) -> float | None:
-    values: list[float] = []
-    for row in rows:
-        value = row.get(field)
-        if isinstance(value, (int, float)):
-            values.append(float(value))
-        else:
-            return None
-    return round(sum(values), 10) if values else None
-
-
-def _optional_int(value: Any) -> int | None:
-    return int(value) if isinstance(value, (int, float)) else None
+        if type(value) is int:
+            total = (total or 0) + value
+    return total
 
 
 def _dict(value: Any) -> dict[str, Any]:

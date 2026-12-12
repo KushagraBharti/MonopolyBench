@@ -6,14 +6,32 @@ import math
 from pathlib import Path
 
 
-def call_cost(usage: dict[str, Any] | None, *, unknown: bool = False) -> dict[str, Any]:
+def first_number(*values: Any) -> int | float | None:
+    """Use the first finite provider number, retaining zero and rejecting booleans."""
+    for value in values:
+        if type(value) is int or (type(value) is float and math.isfinite(value)):
+            return value
+    return None
+
+
+def call_cost(
+    usage: dict[str, Any] | None,
+    *,
+    unknown: bool = False,
+    raw: dict[str, Any] | None = None,
+    generation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     usage = usage if isinstance(usage, dict) else {}
-    def number(value: Any) -> int | float | None:
-        return value if type(value) in {int, float} and math.isfinite(value) else None
-    charge = number(usage.get("cost"))
+    raw = raw or {}
+    generation = generation or {}
+    charge = first_number(usage.get("cost"), raw.get("cost"), raw.get("total_cost"), generation.get("total_cost"))
     details = usage.get("cost_details")
-    upstream = number(details.get("upstream_inference_cost")) if isinstance(details, dict) else None
-    byok = usage.get("is_byok") if type(usage.get("is_byok")) is bool else None
+    upstream = first_number(
+        details.get("upstream_inference_cost") if isinstance(details, dict) else None,
+        generation.get("upstream_inference_cost"),
+    )
+    byok = next((source["is_byok"] for source in (usage, raw, generation)
+                 if isinstance(source.get("is_byok"), bool)), None)
     if charge is not None and upstream is not None and adds_upstream(charge, upstream, byok):
         total = charge + upstream
     elif charge is not None and byok is not True:
@@ -64,18 +82,22 @@ def execution_cost_report(directory: Path, calls: list[dict[str, Any]]) -> dict[
         if call.get("cost_status") != "known" and prompt_price is not None:
             # Character heuristic is deliberately labeled, never used as actual cost. Missing
             # or null token counts leave that part out of the estimate instead of failing export.
-            reported_input = _count(usage.get("prompt_tokens"))
-            estimated_tokens = reported_input if reported_input else (len(intent.get("payload_raw", ""))+3)//4
-            output = _count(usage.get("completion_tokens")) or 0
+            reported_input = token_count(usage.get("prompt_tokens"))
+            estimated_tokens = reported_input if reported_input is not None else (len(intent.get("payload_raw", ""))+3)//4
+            output = token_count(usage.get("completion_tokens")) or 0
             estimated = estimated_tokens * prompt_price + output * (_price(price.get("completion")) or 0.0)
-            source = "reported_tokens_start_catalog" if reported_input else "characters_div_four_input_only_start_catalog"
+            source = "reported_tokens_start_catalog" if reported_input is not None else "characters_div_four_input_only_start_catalog"
         rows.append({**call, "estimated_cost": estimated, "estimated_input_tokens": estimated_tokens, "estimate_source": source})
     return {**execution_cost(calls), "call_details": rows,
             "estimated_unaccounted_cost": sum(row["estimated_cost"] for row in rows if row["estimated_cost"] is not None)}
 
 
-def _count(value: Any) -> int | None:
-    return int(value) if type(value) in {int, float} and math.isfinite(value) and value >= 0 else None
+def token_count(*values: Any) -> int | None:
+    for value in values:
+        number = first_number(value)
+        if number is not None and number >= 0 and (isinstance(number, int) or number.is_integer()):
+            return int(number)
+    return None
 
 
 def _price(value: Any) -> float | None:
