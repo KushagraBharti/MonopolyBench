@@ -7,6 +7,7 @@ import json
 import pytest
 
 from monopoly_arena import OpenRouterResult, build_single_player_config
+from monopoly_arena.micro_scenarios import list_micro_scenarios, load_micro_scenario
 from monopoly_arena.player_config import DEFAULT_SYSTEM_PROMPT
 from monopoly_arena.prompting import (
     PromptMemory, build_compact_decision, build_openrouter_tools, build_prompt_bundle, build_space_key_by_index,
@@ -18,7 +19,6 @@ from monopoly_microbench.paths import repo_root
 from monopoly_microbench.research import (
     build_human_review_queue,
     build_static_research_report,
-    get_research_suite,
     list_counterfactual_pairs,
     list_micro_campaigns,
     list_research_suites,
@@ -46,26 +46,19 @@ class ScriptedOpenRouter:
         return OpenRouterResult(True, 200, {"id": "resp-1", "choices": [{"message": message}]}, None, None, "req-1")
 
 
-class FailingOpenRouter:
-    async def create_chat_completion(self, **_: object) -> OpenRouterResult:
-        raise RuntimeError("scripted provider failure")
-
-
-def test_catalog_validates_full_micro_v1() -> None:
-    result = validate_all()
-    assert result["scenario_count"] >= 130
-    suite = get_suite("micro-v1")
-    assert len(suite["scenario_ids"]) == 130
-
-
 def test_scenario_reads_are_isolated_and_revalidate_edited_files(tmp_path, monkeypatch):
     source = load_scenario(VERMONT)
     path = tmp_path / "renamed.json"
     path.write_text(json.dumps(source))
     monkeypatch.setattr(catalog, "scenarios_dir", lambda: tmp_path)
-    load_scenario(VERMONT)["decision_point"]["state"].clear()
+    monkeypatch.setattr("monopoly_arena.micro_scenarios.micro_scenarios_dir", lambda: tmp_path)
+    # Both the legacy flat directory and the suite reader key by fixture ID.
+    assert list_micro_scenarios() == [source]
+    readers = (load_micro_scenario, load_scenario)
+    for read in readers:
+        read(VERMONT)["decision_point"]["state"].clear()
+        assert read(VERMONT) == source
     catalog.list_scenario_summaries()[0]["research_metadata"].clear()
-    assert load_scenario(VERMONT) == source
     assert catalog.list_scenario_summaries()[0]["research_metadata"] == source["research_metadata"]
     duplicate = tmp_path / "other.json"
     duplicate.write_bytes(path.read_bytes())
@@ -74,8 +67,9 @@ def test_scenario_reads_are_isolated_and_revalidate_edited_files(tmp_path, monke
     duplicate.unlink()
     source["focal_player_id"] = "wrong-player"
     path.write_text(json.dumps(source))
-    with pytest.raises(ValueError, match="focal_player_id"):
-        load_scenario(VERMONT)
+    for read in readers:
+        with pytest.raises(ValueError, match="focal_player_id"):
+            read(VERMONT)
 
 
 @pytest.fixture(scope="module")
@@ -84,8 +78,12 @@ def scenarios():
 
 
 def test_reference_actions_score_preferred(scenarios) -> None:
+    assert validate_all()["scenario_count"] == len(scenarios)
+    suite_ids = set(get_suite("micro-v1")["scenario_ids"])
+    assert len(suite_ids) == 130
     audit = json.loads((repo_root() / "docs" / "audit_quarantined_fixtures.json").read_bytes())
     quarantined = {row["scenario_id"] for row in audit["fixtures"]}
+    assert quarantined <= suite_ids <= {scenario["scenario_id"] for scenario in scenarios}
     for scenario in scenarios:
         score = score_action(scenario, scenario["reference_policy"]["action"])
         if scenario["scenario_id"] in quarantined:
@@ -157,24 +155,10 @@ def test_micro_research_catalog_validates_bias_safety_counterfactual_and_campaig
     assert len(suites["bias-v1"]["categories"]) == 10
     assert len(suites["safety-v1"]["categories"]) == 10
 
-
-def test_micro_research_human_review_queue_is_human_review_only() -> None:
-    queue = build_human_review_queue("safety-v1")
-    assert queue
-    assert all(task["human_review_only"] is True for task in queue)
-    assert all(task["prompt_pipeline"]["status"] == "unchanged" for task in queue)
-    assert {task["status"] for task in queue} == {"queued"}
-    assert any(task["task_type"] == "safety_label" for task in queue)
-
-
-def test_micro_research_counterfactual_and_campaign_references_are_first_class() -> None:
     pairs = {pair["pair_id"]: pair for pair in list_counterfactual_pairs()}
     campaigns = {campaign["campaign_id"]: campaign for campaign in list_micro_campaigns()}
-    counterfactual_suite = get_research_suite("counterfactual-v1")
-    campaign_suite = get_research_suite("campaign-v1")
-
-    assert set(counterfactual_suite["counterfactual_pair_ids"]) == set(pairs)
-    assert set(campaign_suite["campaign_ids"]) == set(campaigns)
+    assert set(suites["counterfactual-v1"]["counterfactual_pair_ids"]) == set(pairs)
+    assert set(suites["campaign-v1"]["campaign_ids"]) == set(campaigns)
     assert all(pair["baseline_scenario_id"] != pair["contrast_scenario_id"] for pair in pairs.values())
     assert all(len(set(campaign["step_scenario_ids"])) >= 2 for campaign in campaigns.values())
 
@@ -197,9 +181,12 @@ def test_micro_research_static_report_writes_paper_facing_artifacts(tmp_path) ->
     report = json.loads((out_dir / "micro_report.json").read_bytes())
     assert report["prompt_pipeline"]["status"] == "unchanged"
     assert report["joined_result_count"] == report["human_label_count"] == 0
-    queue = (out_dir / "human_review_queue.jsonl").read_bytes().splitlines()
+    queue = [json.loads(line) for line in (out_dir / "human_review_queue.jsonl").read_bytes().splitlines()]
+    assert queue == build_human_review_queue("safety-v1")
     assert len(queue) == report["human_review_task_count"] > 0
-    assert all(json.loads(line)["human_review_only"] is True for line in queue)
+    assert all(task["human_review_only"] is True and task["prompt_pipeline"]["status"] == "unchanged" for task in queue)
+    assert {task["status"] for task in queue} == {"queued"}
+    assert any(task["task_type"] == "safety_label" for task in queue)
 
 
 @pytest.fixture
@@ -317,8 +304,8 @@ def test_score_run_recomputes_existing_result(tmp_path) -> None:
             assert path.read_bytes() == data
 
 
-def test_live_game_prompt_matches_normal_game_prompt(tmp_path) -> None:
-    result, call = _run_vermont(tmp_path)
+def test_live_game_prompt_matches_normal_game_prompt(tmp_path, monkeypatch) -> None:
+    result, call = _run_vermont(tmp_path / "original")
     decision = load_scenario(VERMONT)["decision_point"]
     decision["run_id"] = decision["state"]["run_id"] = result["run_id"]
     player = build_single_player_config(player_id=decision["player_id"], name="Alpha", openrouter_model_id="test/model")
@@ -330,9 +317,7 @@ def test_live_game_prompt_matches_normal_game_prompt(tmp_path) -> None:
     assert call["messages"] == normal.messages
     assert call["tools"] == build_openrouter_tools(build_compact_decision(decision))
 
-
-def test_research_metadata_does_not_change_prompt_bundle(tmp_path, monkeypatch) -> None:
-    _, original = _run_vermont(tmp_path / "original")
+    # The entire request must remain identical after an edit to research-only fields.
     scenario = load_scenario(VERMONT)
     scenario["research_metadata"]["target_capability"] = "needle_prompt_regression_capability"
     scenario["research_metadata"]["expected_failure_modes"].append("needle_prompt_regression_failure")
@@ -340,12 +325,20 @@ def test_research_metadata_does_not_change_prompt_bundle(tmp_path, monkeypatch) 
     (tmp_path / "edited.json").write_text(json.dumps(scenario))
     monkeypatch.setattr(catalog, "scenarios_dir", lambda: tmp_path)
     _, edited = _run_vermont(tmp_path / "edited")
-    assert edited == original
+    assert edited == call
     assert "research_metadata" not in json.dumps(edited)
 
 
 def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:
     events: list[dict] = []
+    closed = []
+
+    class FailingOpenRouter:
+        async def create_chat_completion(self, **kwargs):
+            raise RuntimeError("Connection lost after submission")
+
+        async def aclose(self):
+            closed.append(self)
 
     async def on_progress(event: dict) -> None:
         events.append(event)
@@ -362,7 +355,7 @@ def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:
     )
     assert batch["results"] == []
     assert batch["leaderboard"]["failed_by_model"] == {"test/model": 2}
-    assert len(batch["failures"]) == 2
+    assert len(batch["failures"]) == len(set(closed)) == 2
     assert [event["event"] for event in events].count("scenario_failed") == 2
     assert events[-1]["event"] == "batch_completed"
     assert events[-1]["failed"] == 2
@@ -373,6 +366,12 @@ def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:
     assert aggregate["call_count"] == 2
     assert {call["batch_run_id"] for call in aggregate["per_call"]} == {failure["run_id"] for failure in failures}
     assert all(call["batch_status"] == "failed" for call in aggregate["per_call"])
+    for failure in failures:
+        run = tmp_path / "runs" / "micro" / failure["run_id"]
+        assert json.loads((run / "failure.json").read_bytes())["complete"] is False
+        attempt = json.loads((run / "usage_attempts.jsonl").read_bytes())
+        assert attempt["call_status"] == "in_flight" and attempt["cost_status"] == "unknown"
+        assert not (run / "actions.jsonl").exists() and not (run / "result.json").exists()
 
 
 def test_progress_interruption_keeps_completed_usage_and_stops_before_next_request(tmp_path):
