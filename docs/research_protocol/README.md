@@ -19,6 +19,18 @@ The [verifier](../../scripts/research/legacy_evidence.py) checks the 662-file de
 - The two earlier qualitative review packages have 583 and 540 decisions respectively. Each decision ID must occur once in actions, resolutions, decision coverage and review packets. The verifier compares actor, turn, action and arguments. Only those fields are common across both packet formats. This checks attribution. It cannot establish the truth of a qualitative label. The separate R191 strict provenance discrepancy remains.
 - The eight development games remain distinct from the twenty railway games. One archived pre-resume prefix in frontier 172 shares the completed game's ID. It is never an extra independent game.
 
+## Check the offline seed exclusions
+
+The [offline cohort helper](../../scripts/research/draw_seed_cohort.py) still supports game-level design. It is independent of the financing task's portfolio sampler. To check existing receipts without selecting any new seeds, run
+
+```sh
+python3 -B scripts/research/draw_seed_cohort.py --audit
+```
+
+The v1 registry has 37 distinct seeds. The October exclusion lists add 38. The 116 tracked run configurations add five railway publication seeds and two fixture seeds. That is 82 distinct exclusions. The audit checks all nine stored counters from three receipts against the v1 SHA-256 calculation and registry order. The eight recycled publication entries are deliberate. The older pilot receipt reports only a count of prior exclusions, so it cannot establish exactly which seeds were then eligible.
+
+For a future approved game cohort, the helper retains `--cohort-id NAME --count N --output NEW_FILE` and optional `--entropy-hex HEX`. The v2 receipt records the exact inputs and entropy source. It rejects zero, repeated or previously exposed seeds and existing output files. Check out the complete repository first. It uses the Git index for file names and hashes working tree bytes, including the server exclusions when tracked. It has no live database access. Pass `--prior FILE` for **each** additional offline or private draw, including abandoned ones. Keep those receipts and coordinate server reservations separately. Publish the plan and an independent randomness commitment before examining any outcome. Neither a local timestamp nor a valid digest proves blinding, first use or protection against a parallel draw.
+
 ## Why the old commands were retired
 
 The [source index](archive.json) pins the last main revision and individual SHA-256 digests of 15 old program scripts and the one-off qualitative migration. They were removed from the active command surface. The current seed helper, production-shaped preflight, live campaign gates, raw records, reviewer templates and old reports remain separate. None of the following historical defects establishes that a published financing number changed.
