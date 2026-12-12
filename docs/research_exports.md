@@ -30,6 +30,40 @@ The [per-game analysis](../python/packages/telemetry/src/monopoly_telemetry/expa
 
 The archived twenty-game cohort has 944 `PROPERTY_PURCHASED` events. The event name alone cannot distinguish 475 direct purchases, 72 auction wins and 397 creditor receipts. The first stored balance happened to equal the opening balance in all 28 archived games. The fixture below covers a later first snapshot. These generic projection issues need separate evidence before attributing an error to a paper's independent calculation.
 
+## Standard analysis v2
+
+The [runbook](../analysis/analysis_automated.md) replaces the in-place refresh workflow. The CLI builds a fresh archive outside the input tree. The cloud finalizer already wraps its staging directory in a ZIP. It includes the analysis once. The standalone CLI still produces a separate analysis ZIP. Generated files and original evidence have different roles.
+
+The twenty railway `decision_type_counts.csv` files sum to 13,978. There are 6,989 resolutions, one for each applied move. All 6,989 historical resolution rows have blank action types and all 50,918 event rows have blank player IDs, including events with explicit actors. In v2 the applied choice comes from `final_action.action`, checked against `actions.jsonl`. Actor IDs come from `actor.player_id`. Engine events can have no actor. No private thought text is needed in these columns. Prior queue rows stay separate from regenerated findings.
+
+The first file for each turn is a checkpoint. In game 1, `state/turn_0216.json` records START_TURN and `turn_0216_snapshot_0001.json` records GAME_OVER. They differ on ownership. Tables record both with separate flags. Plots show canonical checkpoints only. In eight earlier games the terminal file itself is canonical. Final balances come from the summary and must agree with the cash ledger and terminal snapshot.
+
+Across all 28 saved games the 12,469 usage rows match recorded attempt identities. Of those, 1,604 lack both cost and total tokens. There are 144 rows flagged for deterministic fallback on 72 distinct decisions. These are field counts, independent of the new tables. Use `fallback_rows` for distinct fallback decisions in a seat and `fallback_model_calls` for calls to an alternate configured model. Every reported total requires complete coverage. Known subtotals and missing counts survive at both seat and turn level. The original summary can report a partial token subtotal. Do not add reasoning tokens to a provider's total.
+
+### Software measurements
+
+Seven repetitions after one warm-up per mode on an Apple M5 Pro, macOS 27.3, CPython 3.14.7. Alternating order, one fresh process per measurement. Values show the median and full range. Peak resident memory includes the worker interpreter. [Recorded samples](research_export_timings.jsonl) and [measurement code](../scripts/profile_saved_exports.py) are included. Reproduce from a checkout with history and the Python workspace dependencies.
+
+```sh
+mkdir -p output/mpl
+MPLCONFIGDIR="$PWD/output/mpl" python/.venv/bin/python -B scripts/profile_saved_exports.py --repeat 7 > output/export_timings.json
+```
+
+| Workload | Wall ms | Units/s | Peak MiB | Journal opens / bytes | Product bytes |
+|---|---:|---:|---:|---:|---:|
+| Padded data, two reads | 66.9 [60.1, 73.5] | 7,648 [6,967, 8,522] | 148.6 [148.3, 151.5] | 6 / 50,963,304 | 0 |
+| One read, retain full rows | 27.0 [23.3, 33.3] | 18,944 [15,364, 21,962] | 65.8 [65.7, 66.0] | 3 / 25,481,652 | 0 |
+| One read, compact, check and hash | 36.1 [30.3, 43.3] | 14,197 [11,837, 16,880] | 31.2 [31.0, 31.5] | 3 / 25,481,652 | 0 |
+| Staging hook at b96ba5e04 | 2,130 [2,052, 2,565] | 0.47 [0.39, 0.49] | 196.3 [196.2, 197.7] | 6 / 22,294 | 1,945,613 |
+| Staging hook v2 | 962 [765, 1,181] | 1.04 [0.85, 1.31] | 104.3 [103.5, 104.6] | 3 / 11,147 | 257,347 |
+| Local v2 tables with ZIP, no PNGs | 60 [54, 79] | 16.59 [12.69, 18.51] | 30.2 [29.9, 30.7] | 3 / 11,147 | 98,584 |
+
+The first three rows time loading 512 padded records after imports. The original loader column implements the two old read loops. The checksum compares every event and action plus the common resolution identity, actor, turn, emitted IDs and applied action. All 21 projections agree. The intermediate pass is fastest. Retaining the joins and SHA-256 checks costs about 9 ms at the medians and cuts peak memory by another 34.5 MiB. Halving reads of the three journals would avoid 397,070,011 logical input bytes for the twenty railway games and 200,801,989 for the eight earlier games, based on file lengths.
+
+The last three rows time one export of the same hand-written unit fixture including module imports. The full product intentionally changes the metrics, replaces 23 separate figures with three panels of related plots and omits the redundant nested ZIP. Together these changes reduced median time by 54.8% and staged output by 86.8%. The tables-only path still writes a local ZIP. Its much shorter time implicates plotting and imports as the main remaining cost for this small input. Larger games can have different bottlenecks.
+
+Input counts cover complete reads of the event, action and decision journals, excluding snapshots and other inputs. Product sizes are final logical file lengths before outer packaging. No inference, API, MCP, worker RPC or network traffic is required for these offline jobs. The worker rejects Python socket connections and datagram sends. No claims about physical disk traffic, provider latency or live download sizes follow from these measurements.
+
 ## Offline regression checks
 
 ```sh

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
-import csv
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -12,7 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from .board import Holdings, load_board_spec, normalize_space_key
-from .research_logs import ResearchLogs, Row, episodes, read_logs
+from .research_logs import ResearchLogs, Row, episodes, read_document, read_logs, write_csv
 from .summary import DEFAULT_STARTING_CASH
 
 EXPANDED_METRICS_VERSION = "expanded_game_metrics_v2"
@@ -26,9 +25,7 @@ def analyze_saved_game(saved_game_dir: Path, output_dir: Path | None = None) -> 
     if output.exists():
         raise FileExistsError(f"Choose a new --output-dir to preserve {output}")
     logs = read_logs(run)
-    raw_summary = (run / "summary.json").read_bytes()
-    logs.hashes["summary.json"] = sha256(raw_summary).hexdigest()
-    summary = json.loads(raw_summary)
+    summary = read_document(run, "summary.json", logs.hashes)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as directory:
         stage = Path(directory)
@@ -97,6 +94,7 @@ def write_metrics(logs: ResearchLogs, summary: Row, output: Path, *, source: str
     }
     result = {
         "schema_version": EXPANDED_METRICS_VERSION, "run_id": logs.run_id, "source_run_dir": source,
+        "observation": "terminal" if logs.events[-1]["type"] == "GAME_ENDED" else "partial",
         "source_sha256": logs.hashes,
         "board_canonical_sha256": sha256(json.dumps(board, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "counts": {
@@ -112,7 +110,7 @@ def write_metrics(logs: ResearchLogs, summary: Row, output: Path, *, source: str
     }
     output.mkdir(parents=True, exist_ok=True)
     for name, records in tables.items():
-        _write_csv(output / f"{name}.csv", records)
+        write_csv(output / f"{name}.csv", records)
     for name, doc in (("summary", result), ("semantic_metric_status", LIMITS)):
         (output / f"{name}.json").write_text(json.dumps(doc, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     (output / "metric_definitions.md").write_text(DEFINITIONS, encoding="utf-8")
@@ -509,7 +507,7 @@ def _decisions(logs: ResearchLogs) -> Iterator[Row]:
             "decision_id": d["decision_id"], "turn_index": d["turn_index"], "player_id": d["player_id"],
             "decision_type": d["decision_type"], "action": d["final_action"]["action"],
             "attempt_count": len(d["attempts"]),
-            "invalid_attempts": sum(a.get("outcome") != "valid" for a in d["attempts"]),
+            "invalid_attempts": sum(bool(a.get("validation_errors")) for a in d["attempts"]),
             "retry_used": bool(d.get("retry_used")), "fallback_used": bool(d.get("fallback_used")),
             "latency_ms": d.get("latency_ms"), "applied": d["applied"],
             "optimality_status": "NOT_SCORED_NO_ORACLE",
@@ -547,17 +545,6 @@ def _stdev(values: list[int]) -> float | None:
 
 def _ratio(numerator: int | None, denominator: int | None) -> float | None:
     return round(numerator / denominator, 6) if numerator is not None and denominator else None
-
-
-def _write_csv(path: Path, rows: list[Row]) -> None:
-    # Structured data stays structured until it crosses the CSV boundary.
-    fields = list(dict.fromkeys(key for row in rows for key in row))
-    with path.open("x", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({k: json.dumps(v, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                             if isinstance(v, (dict, list)) else v for k, v in row.items()})
 
 
 LIMITS: Row = {
