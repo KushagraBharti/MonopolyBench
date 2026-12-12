@@ -9,14 +9,9 @@ from .usage import build_usage_report, write_usage_artifacts
 from .writer_jsonl import append_jsonl
 
 
-def hello() -> str:
-    return "Hello from monopoly_telemetry!"
-
-
 __all__ = [
     "RunFiles",
     "append_jsonl",
-    "hello",
     "init_run_files",
     "build_run_files",
     "build_artifact_manifest",

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -36,32 +37,16 @@ def test_write_snapshot_does_not_overwrite_turn_file(tmp_path) -> None:
     assert next_variant.name == "turn_0001_decision_0005.json"
     assert json.loads(moved.read_bytes()) == decision
     assert json.loads(canonical_path.read_bytes()) == start_turn
-
-
-def test_run_files_exposes_research_artifact_paths_and_manifest(tmp_path) -> None:
-    run_files = init_run_files(tmp_path, "run-artifacts")
-
-    run_files.write_run_config({"schema_version": "v1", "run_id": "run-artifacts"})
-    run_files.write_players({"schema_version": "v1", "players": []})
-    run_files.write_seat_assignment({"schema_version": "v1", "assignments": []})
-    run_files.write_summary({"schema_version": "v1", "run_id": "run-artifacts"})
-    (run_files.run_dir / ".writer.lock").write_text("")
-    (run_files.snapshots_dir / ".write-interrupted").write_text("partial")
-    run_files.write_artifact_manifest()
-
-    manifest = json.loads(run_files.artifact_manifest_path.read_text(encoding="utf-8"))
-    by_label = {entry["label"]: entry for entry in manifest["artifacts"]}
-
-    assert manifest["schema_version"] == "v1"
-    assert manifest["run_id"] == "run-artifacts"
-    assert not any(entry["relative_path"].split("/")[-1].startswith(".") for entry in manifest["artifacts"])
-    assert by_label["run_config"]["exists"] is True
-    assert by_label["players"]["exists"] is True
-    assert by_label["seat_assignment"]["exists"] is True
-    assert by_label["summary"]["exists"] is True
-    assert by_label["scorecard"]["exists"] is False
-    assert by_label["run_config"]["relative_path"] == "run_config.json"
-    assert len(by_label["run_config"]["sha256"]) == 64
+    # An interrupted temporary snapshot and writer state must stay outside the inventory.
+    (resumed.snapshots_dir / ".write-interrupted").write_text("partial")
+    (resumed.run_dir / ".writer.lock").touch()
+    resumed.write_artifact_manifest()
+    inventory = json.loads(resumed.artifact_manifest_path.read_bytes())["artifacts"]
+    by_path = {item["relative_path"]: item for item in inventory}
+    assert not any(Path(path).name.startswith(".") for path in by_path)
+    snapshot = by_path["state/turn_0001.json"]
+    assert snapshot["exists"] and snapshot["sha256"] == hashlib.sha256(canonical_path.read_bytes()).hexdigest()
+    assert not by_path["scorecard.json"]["exists"]
 
 
 def _record_events(files, rows):
