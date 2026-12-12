@@ -66,7 +66,7 @@ function Replay({ view }: { view: ReplayView }) {
   }, [prior.data, saved])
   const labeled = useMemo(() => new Set([...(view.labeled_items ?? []), ...labels.map(l => l.queue_item_id)]), [view, labels])
   const [adding, setAdding] = useState(false)
-  const pendingQueue = useRef<{ decision: string; id: string } | null>(null)
+  const pendingQueue = useRef(new Map<string, string>())
   const [queueError, setQueueError] = useState('')
   const { step, item, finding } = selection
   const request = requestFor(view, step)
@@ -108,7 +108,10 @@ function Replay({ view }: { view: ReplayView }) {
     if (tab === 'Review' && item && panel.current) {
       panel.current.focus({ preventScroll: true })
       const section = panel.current.parentElement
-      if (section && section.getBoundingClientRect().top < 0) section.scrollIntoView({ block: 'start' })
+      if (section) {
+        const top = section.getBoundingClientRect().top
+        if (top < 0 || top > window.innerHeight / 2) section.scrollIntoView({ block: 'start' })
+      }
     }
   }, [tab, item, mode])
 
@@ -124,13 +127,18 @@ function Replay({ view }: { view: ReplayView }) {
     setAdding(true)
     setQueueError('')
     try {
-      if (pendingQueue.current?.decision !== decision) pendingQueue.current = { decision, id: 'review-' + crypto.randomUUID() }
-      const { queue_item } = await addReviewQueueItem(id, {
-        queue_item_id: pendingQueue.current.id,
+      const body = {
         decision_id: decision, event_seq: step?.event_seq, turn_index: request?.turn_index ?? step?.turn_index, player_id: player,
         model_id: finding?.model_id, reviewer_id: reviewer, suggested_labels: ['user_selected_decision'],
-      })
-      pendingQueue.current = null
+        finding_ids: finding?.finding_id && view.trace.includes(finding) ? [finding.finding_id] : [],
+        failure_ids: finding?.finding_id && view.failures.includes(finding) ? [finding.finding_id] : [],
+      }
+      // Retry an interrupted write with the same ID only for the same evidence.
+      const key = JSON.stringify(body)
+      const receipt = pendingQueue.current.get(key) ?? 'review-' + crypto.randomUUID()
+      pendingQueue.current.set(key, receipt)
+      const { queue_item } = await addReviewQueueItem(id, { ...body, queue_item_id: receipt })
+      pendingQueue.current.delete(key)
       setQueue(current => [queue_item, ...current])
       navigate(current => current.selection === selection && current.tab === 'Decision'
         ? { selection: { ...selection, item: queue_item }, tab: 'Review' }
@@ -154,11 +162,11 @@ function Replay({ view }: { view: ReplayView }) {
   return (
     <main className="grid min-h-dvh min-w-0 bg-neo-bg text-xs lg:h-dvh lg:grid-cols-[clamp(14rem,19vw,20rem)_1fr_clamp(23rem,31vw,32rem)] lg:grid-rows-[auto_minmax(0,1fr)]">
       <header className="min-w-0 border-b-2 border-black bg-white p-3 lg:border-r-2 lg:p-4">
-        <a className="sr-only focus:not-sr-only focus:underline" href={tab === 'Review' ? '#review-queue' : '#replay-panel'}>
-          {tab === 'Review' ? 'Skip to review queue' : 'Skip to replay details'}
-        </a>
         <div className="flex items-center justify-between gap-2">
           <a href="/" className="text-base font-black uppercase">Monopoly<span className="text-neo-pink">Bench</span></a>
+          <a className="ml-auto py-1 font-bold underline lg:sr-only focus:not-sr-only" href={tab === 'Review' ? '#review-queue' : '#replay-panel'}>
+            {tab === 'Review' ? 'Queue' : 'Details'} ↓
+          </a>
           <NeoBadge variant={status === 'passed' ? 'success' : status === 'failed' ? 'error' : 'neutral'}>{status}</NeoBadge>
         </div>
         <a href={'/runs/' + encodeURIComponent(id)} className="mt-1 block truncate font-mono text-[11px] text-gray-600 underline" title={id}>{id}</a>
@@ -395,7 +403,7 @@ function ReviewHistory({ labels }: { labels: ReviewLabel[] }) {
   )
 }
 
-type Draft = { labels: string; notes: string; receipt?: string; saving?: boolean; message?: string }
+type Draft = { labels: string; notes: string; receipt?: string; author?: string; saving?: boolean; message?: string }
 
 function LabelForm({ id, item, reviewer, setReviewer, onSaved, hasHistory }: {
   id: string; item?: ReviewQueueItem; reviewer: string; hasHistory: boolean
@@ -412,18 +420,19 @@ function LabelForm({ id, item, reviewer, setReviewer, onSaved, hasHistory }: {
   }
   async function save() {
     if (saving || !selected.length || !reviewer.trim()) return
-    const receipt = draft.receipt ?? 'review_label_' + crypto.randomUUID()
-    update({ labels, notes, receipt, saving: true })
+    const author = reviewer.trim()
+    const receipt = draft.author === author && draft.receipt ? draft.receipt : 'review_label_' + crypto.randomUUID()
+    update({ labels, notes, receipt, author, saving: true })
     try {
       const { summary, label } = await saveReviewLabel(id, {
-        label_id: receipt, reviewer_id: reviewer.trim(), queue_item_id: key,
+        label_id: receipt, reviewer_id: author, queue_item_id: key,
         selected_labels: selected, notes, evidence_references: item ? [{ queue_item_id: key }] : [],
       })
       onSaved(summary, label)
-      try { localStorage.setItem(reviewerKey, reviewer.trim()) } catch { /* Storage is optional. */ }
+      try { localStorage.setItem(reviewerKey, author) } catch { /* Storage is optional. */ }
       update({ labels: '', notes: '', message: 'Review label saved.' })
     } catch (err) {
-      update({ labels, notes, receipt, message: err instanceof Error ? err.message : 'Could not save. Check the run before retrying.' })
+      update({ labels, notes, receipt, author, message: err instanceof Error ? err.message : 'Could not save. Check the run before retrying.' })
     }
   }
   return (

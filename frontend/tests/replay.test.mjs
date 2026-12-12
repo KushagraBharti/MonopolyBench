@@ -37,9 +37,10 @@ test('a repeated legacy finding ID still opens the right queued evidence and dec
 test('a manual review reopens the emitted effect with its recorded request, even after a sparse replay reload', () => {
   const request = { step_index: 5, event_type: 'LLM_DECISION_REQUESTED', event_seq: 8, decision_id: 'd' }
   const cash = { step_index: 9, event_type: 'CASH_CHANGED', event_seq: 12, request_step: 5 }
-  const view = { steps: [request, cash], queue: [], failures: [], trace: [] }
-  const row = { origin: 'manual', queue_item_id: 'q', event_seq: 12, decision_id: 'd' }
-  assert.equal(locate(view, row).step, cash)
+  const finding = { finding_id: 't', event_seq_start: 12, summary: 'p3 paid $600' }
+  const view = { steps: [request, cash], queue: [], failures: [], trace: [{ ...finding, event_seq_start: 11 }, finding] }
+  const row = { origin: 'manual', queue_item_id: 'q', event_seq: 12, decision_id: 'd', finding_ids: ['t'] }
+  assert.deepEqual(locate(view, row), { step: cash, item: row, finding })
   assert.equal(requestFor(view, cash), request)
   assert.equal(selectedDecision({ step: cash }, request), 'd')
   const later = { ...row, queue_item_id: 'q2' }

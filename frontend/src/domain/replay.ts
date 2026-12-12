@@ -50,6 +50,8 @@ function linked(item: ReviewQueueItem, finding: TraceFinding) {
   if (!finding.finding_id || (item.turn_index != null && item.turn_index !== finding.turn_index)) return false
   if (item.player_id && finding.player_id && item.player_id !== finding.player_id) return false
   if (item.decision_id && finding.decision_id && item.decision_id !== finding.decision_id) return false
+  const seq = finding.event_seq ?? finding.event_seq_start
+  if (item.event_seq != null && seq != null && item.event_seq !== seq) return false
   return item.finding_ids?.includes(finding.finding_id) || item.failure_ids?.includes(finding.finding_id)
 }
 

@@ -47,8 +47,13 @@ export type {
   UsageReport,
 } from '@/net/contracts';
 
+// Archive data can change after any save. A same-origin host can also use
+// the same path for navigation (HTML) and the API (JSON).
+const readArchive = (path: string, signal?: AbortSignal) =>
+  fetch(getApiBaseUrl() + path, { signal, cache: 'no-store', headers: { Accept: 'application/json' } });
+
 export const apiGet = async <T>(path: string, signal?: AbortSignal): Promise<T> =>
-  readJson<T>(await fetch(`${getApiBaseUrl()}${path}`, { signal }));
+  readJson<T>(await readArchive(path, signal));
 
 const apiPost = async <T>(path: string, body: unknown): Promise<T> => {
   const res = await fetch(`${getApiBaseUrl()}${path}`, {
@@ -64,7 +69,7 @@ const runPath = (id: string) => `/runs/${encodeURIComponent(id)}`;
 // Older servers have only the individual artifact endpoints. Only absence is
 // optional. Surface denied, corrupt and interrupted reads to the reviewer.
 async function optional<T>(path: string, signal: AbortSignal) {
-  const res = await fetch(getApiBaseUrl() + path, { signal });
+  const res = await readArchive(path, signal);
   return res.status === 404 ? undefined : readJson<T>(res);
 }
 
@@ -128,6 +133,8 @@ export const addReviewQueueItem = (
     turn_index?: number | null;
     player_id?: string | null;
     model_id?: string | null;
+    finding_ids?: string[];
+    failure_ids?: string[];
     severity?: string | null;
     reason_for_review?: string | null;
     suggested_labels?: string[];
