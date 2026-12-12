@@ -7,12 +7,13 @@ import { LoadState } from '@/components/ui/LoadState'
 import { NeoBadge } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
 import { getPlayerColor } from '@/domain/monopoly/colors'
-import { checkpoint, decisionId, filterSteps, locate, modes, neighbors, type Mode, type Selection } from '@/domain/replay'
+import { checkpoint, filterSteps, locate, modes, neighbors, selectedDecision, type Mode, type Selection } from '@/domain/replay'
 import { addReviewQueueItem, fetchDiff, fetchReplayView, fetchRunSnapshot, saveReviewLabel } from '@/net/artifacts'
 import { useResource } from '@/net/useResource'
 import { readOnlyCloud } from '@/net/ws'
 
 const tabs = ['Timeline', 'Findings', 'Review', 'Decision', 'Diff'] as const
+type Tab = typeof tabs[number]
 const button = 'brutal-btn min-h-9 px-3 py-1 text-[11px]'
 const toggle = 'min-h-9 border border-black/25 rounded-[2px] text-[10px] font-black uppercase aria-pressed:bg-black aria-pressed:text-white hover:border-black'
 const row = 'flex w-full items-center justify-between gap-2 rounded-[2px] border border-black/20 p-2.5 text-left hover:border-black aria-pressed:border-black aria-pressed:bg-neo-yellow/30'
@@ -38,8 +39,13 @@ export function ReplayReviewPage() {
 
 function Replay({ view }: { view: ReplayView }) {
   const { run_id: id, steps, snapshots, report } = view
-  const [selection, select] = useState<Selection>({ step: steps[0], snapshot: !steps.length ? snapshots[0] : undefined })
-  const [tab, setTab] = useState<typeof tabs[number]>(/\/review\/?$/.test(location.pathname) ? 'Review' : 'Timeline')
+  const [{ selection, tab }, navigate] = useState<{ selection: Selection; tab: Tab }>({
+    selection: { step: steps[0], snapshot: !steps.length ? snapshots[0] : undefined },
+    tab: /\/review\/?$/.test(location.pathname) ? 'Review' : 'Timeline',
+  })
+  const select = useCallback((selection: Selection, tab?: Tab) => {
+    navigate(current => ({ selection, tab: tab ?? current.tab }))
+  }, [])
   const [mode, setMode] = useState<Mode>('All')
   const panel = useRef<HTMLDivElement>(null)
   const [queue, setQueue] = useState(view.queue)
@@ -50,12 +56,15 @@ function Replay({ view }: { view: ReplayView }) {
   const pendingQueue = useRef<{ decision: string; id: string } | null>(null)
   const [queueError, setQueueError] = useState('')
   const { step, item, finding } = selection
-  const decision = item?.decision_id ?? finding?.decision_id ?? decisionId(step)
+  const decision = selectedDecision(selection)
   const actor = step?.payload?.player_id ?? step?.actor?.player_id
-  const player = finding?.player_id ?? (typeof actor === 'string' ? actor : null)
+  const player = item?.player_id ?? finding?.player_id ?? (typeof actor === 'string' ? actor : null)
   const name = selection.snapshot ?? checkpoint(snapshots, step)
   const read = useCallback((key: string, signal: AbortSignal) => fetchRunSnapshot(id, key, signal), [id])
   const snapshot = useResource(name ?? null, read)
+  const board = snapshot.data ?? snapshot.previous?.data
+  const boardName = snapshot.previous?.key ?? name
+  const checkpointOnly = selection.snapshot || (board && board.turn_index !== step?.turn_index)
   const rows = useMemo(() => filterSteps(view, mode), [view, mode])
   const { prev, next, at } = neighbors(rows, step)
   const status = String(report.status ?? 'unverified')
@@ -73,7 +82,7 @@ function Replay({ view }: { view: ReplayView }) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [prev, next])
+  }, [prev, next, select])
 
   useEffect(() => {
     if (panel.current) panel.current.scrollTop = 0
@@ -92,8 +101,9 @@ function Replay({ view }: { view: ReplayView }) {
       })
       pendingQueue.current = null
       setQueue(current => [queue_item, ...current])
-      select(current => current === selection ? { ...selection, item: queue_item } : current)
-      setTab(current => current === 'Decision' ? 'Review' : current)
+      navigate(current => current.selection === selection && current.tab === 'Decision'
+        ? { selection: { ...selection, item: queue_item }, tab: 'Review' }
+        : current)
     } catch (err) {
       setQueueError(err instanceof Error ? err.message : 'Could not queue this decision.')
     } finally {
@@ -103,10 +113,11 @@ function Replay({ view }: { view: ReplayView }) {
 
   const replayLabel = (
     <div className="max-w-[90%] -rotate-6 text-center">
-      <div className="font-mono text-xs font-bold uppercase tracking-widest">Turn {step?.turn_index ?? '–'}</div>
+      <div className="font-mono text-xs font-bold uppercase tracking-widest">Turn {board?.turn_index ?? '–'}</div>
       <h1 className="my-1 text-[clamp(1.8rem,4.5vw,4.5rem)] leading-none font-black uppercase">Replay</h1>
-      <div className="inline-block border-2 border-black bg-neo-yellow px-3 py-1 text-[11px] font-black uppercase shadow-neo-sm">
-        {step ? 'Step #' + step.step_index : 'No event'}
+      <div role="status" className="inline-block border-2 border-black bg-neo-yellow px-3 py-1 text-[11px] font-black uppercase shadow-neo-sm">
+        {snapshot.loading ? 'Loading checkpoint…' : selection.snapshot ? 'Manual checkpoint'
+          : checkpointOnly ? 'Earlier checkpoint' : step ? 'Step #' + step.step_index : 'No event'}
       </div>
     </div>
   )
@@ -123,14 +134,15 @@ function Replay({ view }: { view: ReplayView }) {
         </div>
       </header>
 
-      <section className="flex min-w-0 items-center justify-center p-1 sm:p-3 lg:col-start-2 lg:row-span-2 lg:row-start-1">
-        {snapshot.data ? (
+      <section aria-busy={snapshot.loading} className="flex min-w-0 items-center justify-center p-1 sm:p-3 lg:col-start-2 lg:row-span-2 lg:row-start-1">
+        {board ? (
           <Board
-            className="aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] p-2 sm:p-3"
-            label={'Saved board ' + name} centerContent={replayLabel}
-            spaces={snapshot.data.board} players={snapshot.data.players}
-            activePlayerId={snapshot.data.active_player_id} phase={snapshot.data.phase}
-            highlightState={{ eventHighlight: typeof space === 'number' && !selection.snapshot ? [space] : null }}
+            className={cn('aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] p-2 sm:p-3',
+              snapshot.loading && 'pointer-events-none opacity-70')}
+            label={'Saved board ' + boardName} centerContent={replayLabel}
+            spaces={board.board} players={board.players}
+            activePlayerId={snapshot.loading ? null : board.active_player_id} phase={board.phase}
+            highlightState={{ eventHighlight: typeof space === 'number' && !checkpointOnly && !snapshot.loading ? [space] : null }}
           />
         ) : (
           <div className="grid aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] place-items-center">
@@ -159,8 +171,7 @@ function Replay({ view }: { view: ReplayView }) {
               const target = steps.find(s => s.step_index === input.valueAsNumber)
               if (target) {
                 setMode('All')
-                select({ step: target })
-                setTab('Timeline')
+                select({ step: target }, 'Timeline')
               } else {
                 input.setCustomValidity('There is no recorded event at that step.')
                 input.reportValidity()
@@ -183,7 +194,9 @@ function Replay({ view }: { view: ReplayView }) {
           </label>
           {selection.snapshot && step && <button className="underline" onClick={() => select({ ...selection, snapshot: undefined })}>Follow selected step</button>}
         </div>
-        <Seats snapshot={snapshot.data} />
+        <div aria-busy={snapshot.loading} className={snapshot.loading ? 'opacity-50' : undefined}>
+          <Seats snapshot={board} />
+        </div>
       </section>
 
       <section className="flex min-h-0 min-w-0 flex-col border-t-2 border-black bg-white lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:border-t-0 lg:border-l-2">
@@ -193,7 +206,7 @@ function Replay({ view }: { view: ReplayView }) {
             <span className="shrink-0 font-mono">#{step?.step_index ?? '–'}</span>
           </div>
           <div className="grid grid-cols-[1.1fr_1.1fr_1fr_1.1fr_.7fr] gap-1">
-            {tabs.map(t => <button key={t} className={cn(toggle, 'bg-white')} aria-pressed={tab === t} onClick={() => setTab(t)}>{t}</button>)}
+            {tabs.map(t => <button key={t} className={cn(toggle, 'bg-white')} aria-pressed={tab === t} onClick={() => select(selection, t)}>{t}</button>)}
           </div>
           {queueError && <p role="alert" className="mt-2">{queueError}</p>}
         </header>

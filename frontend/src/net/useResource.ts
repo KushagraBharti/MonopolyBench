@@ -19,6 +19,7 @@ export function useResource<T>(key: string | null, load: (key: string, signal: A
   const current = result?.key === key && result?.load === load && result.attempt === attempt ? result : undefined
   return {
     data: current?.data, error: current?.error, loading: key != null && !current,
+    previous: key != null && !current && result?.load === load && result.data ? { key: result.key, data: result.data } : undefined,
     retry: () => setAttempt(n => n + 1),
   }
 }

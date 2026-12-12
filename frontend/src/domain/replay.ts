@@ -14,6 +14,16 @@ export function decisionId(step?: Step) {
   return typeof id === 'string' ? id : undefined
 }
 
+export function selectedDecision({ item, finding, step }: Selection) {
+  const explicit = item?.decision_id ?? finding?.decision_id
+  if (explicit) return explicit
+  // A turn-only review can navigate to the first event as context. That
+  // event's decision is unrelated unless the finding actually links it.
+  const seq = finding?.event_seq ?? finding?.event_seq_start
+  if ((item || finding) && (seq == null || seq !== step?.event_seq)) return
+  return decisionId(step)
+}
+
 export function checkpoint(snapshots: string[], step?: Step) {
   if (step?.checkpoint) return step.checkpoint
   const turn = step?.turn_index

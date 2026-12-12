@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { checkpoint, filterSteps, locate, neighbors } from '../src/domain/replay.ts'
+import { checkpoint, filterSteps, locate, neighbors, selectedDecision } from '../src/domain/replay.ts'
 
 test('a repeated legacy finding ID still opens the right queued evidence and decision checkpoint', () => {
   const steps = [
@@ -18,6 +18,11 @@ test('a repeated legacy finding ID still opens the right queued evidence and dec
   assert.equal(locate(view, trace[0]).item, undefined)
   assert.equal(locate(view, trace[1]).item, item)
   assert.equal(locate(view, { decision_id: 'a' }).step, steps[1])
+  assert.equal(selectedDecision(locate(view, item)), 'b')
+  const turnOnly = locate(view, { queue_item_id: 'turn-only', turn_index: 2 })
+  assert.equal(turnOnly.step, steps[1])
+  assert.equal(selectedDecision(turnOnly), undefined)
+  assert.equal(selectedDecision(locate(view, { turn_index: 2, event_seq: 8 })), undefined)
   const names = ['turn_0000.json', 'turn_0002.json', 'turn_0002_decision_0001.json', 'turn_10000.json']
   assert.equal(checkpoint(names, steps[2]), names[2])
   assert.equal(checkpoint(names, { turn_index: 1 }), names[0])
