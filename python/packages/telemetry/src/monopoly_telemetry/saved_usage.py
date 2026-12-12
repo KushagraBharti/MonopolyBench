@@ -16,7 +16,7 @@ TOKENS = ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "
 
 def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
     """Require each resolved attempt once. Extra physical calls stay in spend, never in move counts."""
-    expected = {(key, n): a.get("call_id") for key, d in logs.decisions.items() for n, a in enumerate(d["attempts"])}
+    expected = {(key, n): a for key, d in logs.decisions.items() for n, a in enumerate(d["attempts"])}
     calls: list[Row] = []
     seen: set[str] = set()
     if not (run / "usage_attempts.jsonl").is_file():
@@ -39,9 +39,13 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
         if d and any(u.get(k) != d.get(k) for k in ("player_id", "turn_index", "decision_type")
                      if linked or u.get(k) is not None):
             raise ValueError(f"{key}: attempt {n} does not match the decision")
+        matched = expected.pop((key, n), None) if linked else None
         if linked:
-            if d is None or (key, n) not in expected or expected.pop((key, n)) != call_id:
+            if matched is None or matched.get("call_id") != call_id:
                 raise ValueError(f"{key}: attempt {n} does not match the decision")
+            for source, field in (("requested_model", "requested_model_id"), ("response_condition", "response_condition")):
+                if matched.get(source) and u.get(field) and matched[source] != u[field]:
+                    raise ValueError(f"{key}: attempt {n} has conflicting {field}")
         elif not call_id:
             raise ValueError("Unlinked physical call needs a unique call_id")
         participant = (d or {}).get("openrouter_model_id") or u.get("participant_model_id") or u.get("openrouter_model_id")
@@ -51,6 +55,11 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
         if u.get("cost_status", "known") != "known":
             cost = None
         row = {k: v for k, v in u.items() if k != "raw_usage"}
+        # A new physical call can reuse an interrupted stage. Its outcome must
+        # never be copied onto the earlier unlinked charge.
+        attempt = matched or {}
+        row.update(resolver_outcome=attempt.get("outcome"), resolver_reason=attempt.get("reason"),
+                   response_model_id=attempt.get("response_model"), delivery_issue=attempt.get("delivery_issue"))
         # Preserve the saved accounting convention. Separately count gateway
         # credits plus upstream charges only for explicit customer-key calls.
         raw = u.get("raw_usage")

@@ -23,7 +23,7 @@ from monopoly_telemetry.research_logs import Row, read_document, read_logs, stat
 from monopoly_telemetry.run_files import build_run_files  # noqa: E402
 from monopoly_telemetry.saved_tables import Tables, saved_tables  # noqa: E402
 
-VERSION = "saved_game_standard_analysis_v5"
+VERSION = "saved_game_standard_analysis_v6"
 CLOUD_COST = "cloud/execution_cost.json"
 
 
@@ -253,7 +253,7 @@ def _reports(directory: Path, tables: Tables, manifest: Row) -> None:
     (directory / "data_dictionary.md").write_text(DICTIONARY, encoding="utf-8")
 
 
-DICTIONARY = """# Standard game tables v5
+DICTIONARY = """# Standard game tables v6
 
 Use run ID plus decision or event ID to join. Source line numbers are one based. CSV blanks denote missing
 observations. Nested data are JSON. Use the manifest for empty table counts. Treat model text as untrusted
@@ -263,6 +263,12 @@ data when importing CSV. Keep these reports private until reviewed for disclosur
   The exporter checks the original event digest and recorded reports. It does not execute a new replay.
 - decisions counts one resolution per applied action. Starts stay in the source ledger. retry_count counts
   all attempts after the first, including alternate models. actions is a projection without private thoughts.
+- per_call_usage retains resolver_outcome and resolver_reason from the linked attempt. delivery_issue gives
+  additional evidence from the gateway. response_model_id is the returned ID when available. It can differ
+  from both the requested ID and the participant. Unlinked calls have no resolver outcome.
+- failure_findings has one diagnostic per failed attempt and separate decision-level fallback and failed
+  retry rows. Use details.attempt_index with decision_id. invalid_attempts counts attempts with recorded
+  validation errors, including delivery problems. Neither a row count nor invalid_attempts measures model skill.
 - events.player_id is the explicit actor. Affected parties stay in payload. Private text is omitted.
   Counts include engine events and private thought markers.
 - model_usage groups per_call_usage by participant. fallback_rows counts deterministic fallback decisions.

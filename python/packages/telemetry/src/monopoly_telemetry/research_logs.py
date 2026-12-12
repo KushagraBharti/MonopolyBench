@@ -149,6 +149,35 @@ def write_csv(path: Path, rows: list[Row]) -> None:
                              if isinstance(v, (dict, list)) else v for k, v in row.items()})
 
 
+def _delivery(attempt: Row, reply: Row) -> str | None:
+    """Preserve the gateway evidence before dropping large response bodies."""
+    choices = reply.get("choices")
+    for part in (reply, *choices) if isinstance(choices, list) else (reply,):
+        if not isinstance(part, dict):
+            continue
+        error = part.get("error")
+        if (error or isinstance(error, dict) or part.get("finish_reason") == "error"
+                or part.get("native_finish_reason") == "error"):
+            for key in ("finish_reason", "native_finish_reason"):
+                if isinstance(part.get(key), str):
+                    attempt[key] = part[key]
+            if isinstance(error, dict) and type(error.get("code")) in (int, str):
+                attempt["provider_error_code"] = error["code"]
+            return "provider_error"
+    if attempt.get("error_type") == "invalid_json":
+        return "unreadable_response"
+    status = attempt.get("openrouter_status_code")
+    if attempt.get("error_type") or attempt.get("outcome") == "infrastructure_failure" or (
+            type(status) is int and status >= 400):
+        return "request_failed"
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        failed = attempt.get("outcome") in ("malformed", "illogical") or attempt.get("validation_errors")
+        if choices[0].get("finish_reason") == "length" and failed:
+            attempt["finish_reason"] = "length"
+            return "response_truncated"
+    return None
+
+
 def _compact(decision: Row, review: bool) -> Row:
     # Prompt copies and raw generations dominate the log. Keep only the fields
     # needed after the current line has been validated and fingerprinted.
@@ -160,13 +189,16 @@ def _compact(decision: Row, review: bool) -> Row:
     for a in decision.get("attempts", []):
         if not isinstance(a, dict):
             raise ValueError(f"Invalid attempt in {row['decision_id']}")
-        keys = ["outcome", "reason", "validation_errors", "response_condition", "requested_model", "call_id"]
+        keys = ["outcome", "reason", "validation_errors", "response_condition", "requested_model", "call_id",
+                "error_type", "openrouter_status_code"]
         if review:
             keys += ["assistant_content", "parsed_tool_call", "parsed_tool_calls"]
         item = {k: a[k] for k in keys if k in a}
         raw = a.get("raw_response")
         if isinstance(raw, dict):
             item["response_model"] = raw.get("model")
+        if issue := _delivery(item, raw if isinstance(raw, dict) else {}):
+            item["delivery_issue"] = issue
         attempts.append(item)
     row["attempts"] = attempts
     return row

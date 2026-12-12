@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -325,6 +326,10 @@ def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
                            "type": kind, "actor": {"player_id": actor}, "payload": payload})
     files.write_decision({"phase": "decision_resolved", "run_id": files.run_id, "turn_index": 3,
                           "decision_id": "d1", "player_id": "p1", "emitted_event_ids": ["e2", "e3"],
+                          "applied": True, "attempts": [
+                              {"reason": "missing_tool_call", "validation_errors": ["No tool call", "Missing message"],
+                               "openrouter_status_code": 200, "raw_response": {"choices": [{"error": {"code": 502}}]}},
+                              {"outcome": "valid"}],
                           "final_action": {"action": "propose_trade", "public_message": "I believe you."}})
     files.write_decision({"phase": "decision_resolved", "run_id": files.run_id, "turn_index": 3,
                           "decision_id": "d2", "player_id": "p2", "emitted_event_ids": ["e4", "e5"],
@@ -334,20 +339,31 @@ def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
                                        {"validation_errors": ["Provider refused the response"]}]})
 
     files.replay_steps_path.touch()
+    manual = {"origin": "manual", "queue_item_id": "human-1", "reason_for_review": "check counter"}
+    files.review_queue_path.write_text(json.dumps(manual) + '\n{"origin":"trace_analyzer_v2"}\n')
     result = write_trace_failure_artifacts(files)
     findings = read_jsonl_strict(files.trace_findings_path) + read_jsonl_strict(files.failure_findings_path)
     assert len({f["finding_id"] for f in findings}) == len(findings)
     assert "repeated_auction_bidder" not in result["trace_summary"]["by_type"]
     assert result["trace_summary"]["by_type"]["large_rent_payment"] == 1
     assert result["failure_summary"]["by_type"] == {
-        "fallback_used": 1, "retry_failed": 1, "missing_tool_call": 1, "provider_refusal": 1,
+        "provider_error": 1, "fallback_used": 1, "retry_failed": 1, "missing_tool_call": 1, "provider_refusal": 1,
     }
+    error, = [f for f in findings if f["finding_type"] == "provider_error"]
+    assert error["details"]["provider_error_code"] == 502 and len(error["details"]["validation_errors"]) == 2
+    assert not error["supporting_action_ids"] and not error["supporting_event_ids"]
+    taxonomy = json.loads((Path(__file__).resolve().parents[4] / "contracts/taxonomy/failure_taxonomy.json").read_bytes())
+    assert taxonomy["failure_taxonomy_version"] == error["failure_taxonomy_version"]
+    assert set(result["failure_summary"]["by_type"]) <= {label["label_id"] for label in taxonomy["labels"]}
     flag, = read_jsonl_strict(files.behavioral_flags_path)
     assert flag["details"]["text_sources"] == [
         {"channel": "assistant_content", "attempt_index": 0, "tool_index": None, "keyword": "bluff"}]
     queue = read_jsonl_strict(files.review_queue_path)
     assert sum(r["reason_for_review"] == "fallback_used" for r in queue) == 1
-    assert all(r["artifact_paths"]["replay"] == "replay_steps.jsonl" for r in queue)
+    assert queue[-1] == manual
+    assert all(r["artifact_paths"]["replay"] == "replay_steps.jsonl" for r in queue[:-1])
+    write_trace_failure_artifacts(files)
+    assert queue == read_jsonl_strict(files.review_queue_path)
     a, b = read_jsonl_strict(files.negotiation_threads_path)
     assert a["thread_id"] == "e2" and a["events"][1]["player_id"] == "p2"
     assert [d["decision_id"] for d in a["decisions"]] == ["d1", "d2"]
