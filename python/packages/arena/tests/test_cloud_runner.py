@@ -745,19 +745,20 @@ def test_finalizer_skips_locked_oldest_job(tmp_path, monkeypatch):
 def test_shutdown_cancels_inflight_preflight(tmp_path, monkeypatch, delays):
     from monopoly_arena.supervisor import run_supervisor
     store, _, _ = setup_job(tmp_path, monkeypatch)
-    stopped = False
     cancelled = False
     async def stalled(_):
-        nonlocal stopped, cancelled
-        stopped = True
+        nonlocal cancelled
         try:
+            with store.admission() as batch:
+                store.request_drain()
+                assert store.control_pause(batch.db) == "drain"
             await asyncio.Event().wait()
         finally:
             cancelled = True
     monkeypatch.setattr("monopoly_arena.supervisor.preflight", stalled)
     monkeypatch.setattr("monopoly_arena.supervisor.Supervisor.tick", lambda self: None)
-    asyncio.run(asyncio.wait_for(run_supervisor(store, lambda: stopped), timeout=3))
-    assert cancelled
+    asyncio.run(asyncio.wait_for(run_supervisor(store), timeout=3))
+    assert cancelled and store.state("drain") is True
 
 
 def test_cloud_outage_pause_resumes_with_one_durable_call_owner(tmp_path, monkeypatch, delays):

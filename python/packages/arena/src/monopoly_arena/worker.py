@@ -165,7 +165,7 @@ def main() -> None:
     args = parser.parse_args()
     store = JobStore(data_root())
     job = store.job(args.job)
-    signal.signal(signal.SIGTERM, lambda *_: store.set_state("drain", True))
+    signal.signal(signal.SIGTERM, store.request_drain)
     try:
         with writer_lock(store.root / "runs" / job["run_id"] / ".writer.lock"):
             try:
