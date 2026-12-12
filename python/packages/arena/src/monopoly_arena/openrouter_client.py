@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 
+from monopoly_telemetry.execution_cost import generation_id_from_response
 from monopoly_telemetry.writer_jsonl import decode_json
 
 from .execution_policy import demo_enabled
@@ -131,6 +132,7 @@ class OpenRouterClient:
         }
         url = f"{self._base_url}/chat/completions"
         for attempt in range(self._max_retries + 1):
+            response: httpx.Response | None = None
             try:
                 async with self._client.stream("POST", url, headers=headers, content=payload_text) as response:
                     if self._stream_callback is not None and response.status_code < 400:
@@ -139,6 +141,12 @@ class OpenRouterClient:
                         await response.aread()
                         result = _json_result(response, payload_text)
             except httpx.RequestError as exc:
+                if response is not None:
+                    # Headers already acknowledged this POST. A lost body is an unknown charge.
+                    partial: dict[str, Any] = {}
+                    _include_generation_header(response, partial)
+                    return OpenRouterResult(False, response.status_code, partial or None,
+                                            str(exc), "network_error", _request_id(response), payload_text)
                 result = OpenRouterResult(False, None, None, str(exc), "network_error", None, payload_text)
 
             # A 200 with a provider error may have been billed. Never repeat it here.
@@ -188,6 +196,12 @@ def _request_id(response: httpx.Response) -> str | None:
     return response.headers.get("x-request-id") or response.headers.get("openrouter-request-id")
 
 
+def _include_generation_header(response: httpx.Response, body: dict[str, Any]) -> None:
+    generation = response.headers.get("x-generation-id")
+    if generation and generation_id_from_response(body) is None:
+        body["generation_id"] = generation
+
+
 def _provider_error(body: dict[str, Any]) -> str | None:
     """A valid tool can precede a provider failure, even on HTTP 200."""
     choices = body.get("choices")
@@ -213,6 +227,8 @@ def _json_result(response: httpx.Response, payload: str | None = None) -> OpenRo
         data = None
     if not isinstance(data, dict):
         data = None
+    elif payload is not None:
+        _include_generation_header(response, data)
 
     if status >= 400:
         error = response.text.strip() or f"HTTP {status}"
@@ -234,11 +250,34 @@ async def _stream_data(response: httpx.Response) -> AsyncIterator[str]:
         await response.aread()
         yield response.text
         return
-    async for line in response.aiter_lines():
-        if line.startswith("data:"):
-            data = line.removeprefix("data:").strip()
-            if data:
-                yield data
+    # SSE uses CR, LF or CRLF. Text splitlines also splits valid JSON strings at
+    # U+0085, U+2028 and U+2029. Frame bytes first, including split CRLF pairs.
+    pending = bytearray()
+    fields: list[bytes] = []
+    after_cr = False
+    first = True
+    async for block in response.aiter_bytes():
+        if after_cr:
+            block = block.removeprefix(b"\n")
+        after_cr = block.endswith(b"\r")
+        for part in block.splitlines(keepends=True):
+            if not part.endswith((b"\r", b"\n")):
+                pending.extend(part)
+                continue
+            line = part.rstrip(b"\r\n")
+            if pending:
+                line = bytes(pending) + line
+                pending.clear()
+            if first:
+                line = line.removeprefix(b"\xef\xbb\xbf")
+                first = False
+            if line.startswith(b"data:"):
+                fields.append(line[5:].removeprefix(b" "))
+            elif not line and fields:
+                data = b"\n".join(fields).strip()
+                fields.clear()
+                if data:
+                    yield data.decode("utf-8")
 
 
 async def _read_stream(
@@ -248,7 +287,6 @@ async def _read_stream(
 ) -> OpenRouterResult:
     stream = _StreamingCompletionAccumulator()
     raw_chunks: list[str] = []
-    status: int | None = response.status_code
     finished = False
     try:
         async for data in _stream_data(response):
@@ -265,12 +303,11 @@ async def _read_stream(
                 continue
             for event in stream.apply_chunk(chunk):
                 await callback(event)
-    except httpx.RequestError as exc:
-        if not raw_chunks:
-            status = None
+    except (httpx.RequestError, UnicodeDecodeError) as exc:
         stream.error = stream.error or str(exc)
 
     body = stream.to_response_json()
+    _include_generation_header(response, body)
     error = error_type = None
     if not finished or stream.error:
         error = stream.error or "OpenRouter stream interrupted"
@@ -281,7 +318,7 @@ async def _read_stream(
     if error:
         # Keep provider usage and the original chunks, never expose a partial action.
         del body["choices"]
-    return OpenRouterResult(error is None, status, body, error, error_type,
+    return OpenRouterResult(error is None, response.status_code, body, error, error_type,
                             _request_id(response) or body.get("id"), payload, "\n".join(raw_chunks))
 
 
