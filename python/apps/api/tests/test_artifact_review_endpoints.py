@@ -6,7 +6,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from monopoly_api.main import app, run_manager
+from monopoly_arena.schema_registry import schema_validator
 from monopoly_telemetry import append_jsonl, init_run_files
+
+
+def validate_view(definition, value):
+    schema_validator("archive.schema.json#/$defs/" + definition).validate(value)
 
 
 @pytest.fixture
@@ -112,134 +117,51 @@ def test_replay_links_legacy_and_flat_events_to_their_recorded_checkpoints(clien
     assert client.get(view).status_code == 409
 
 
-def test_batch_artifact_and_model_card_endpoints(tmp_path, client) -> None:
-    batch_dir = tmp_path / "batches" / "batch-api"
-    model_cards_dir = batch_dir / "model_cards"
-    model_cards_dir.mkdir(parents=True)
-    (batch_dir / "batch_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "v1",
-                "batch_manifest_version": "batch_manifest_v1",
-                "batch_id": "batch-api",
-                "run_count": 1,
-            },
-            separators=(",", ":"),
-        ),
-        encoding="utf-8",
-    )
-    (batch_dir / "batch_config.json").write_text('{"batch_id":"batch-api"}', encoding="utf-8")
-    (batch_dir / "leaderboard.json").write_text('{"rankings":[]}', encoding="utf-8")
-    (batch_dir / "results.jsonl").write_text('{"run_id":"run-1"}\n', encoding="utf-8")
-    (model_cards_dir / "openai_gpt-test.json").write_text(
-        '{"model_card_version":"model_card_v1","model_id":"openai/gpt-test"}',
-        encoding="utf-8",
-    )
-    (model_cards_dir / "openai_gpt-test.md").write_text(
-        "# openai/gpt-test\n\nPrivate thoughts: linked via replay/review artifacts, not quoted here\n",
-        encoding="utf-8",
-    )
+def test_batch_screen_preserves_missing_reports_and_keeps_full_rows_downloadable(tmp_path, client):
+    batch = tmp_path / "batches" / "batch-api"
+    cards = batch / "model_cards"
+    cards.mkdir(parents=True)
+    (batch / "batch_manifest.json").write_text('{"run_count":1}')
+    (batch / "results.jsonl").write_text('{"run_id":"run-1"}\n')
+    (batch / "cost_report.json").write_text('{"known_cost_subtotal":0,"by_model":{"x":{}},"by_run":[{}]}')
+    (cards / "model.json").write_text('{"model_id":"test/model"}')
+    (cards / "model.md").write_text("# Notes")
 
-    batches = client.get("/batches")
-    assert batches.status_code == 200
-    assert batches.json()["batches"][0]["batch_id"] == "batch-api"
-
-    detail = client.get("/batches/batch-api")
-    assert detail.status_code == 200
-    assert detail.json()["manifest"]["run_count"] == 1
-
-    artifacts = client.get("/batches/batch-api/artifacts")
-    assert artifacts.status_code == 200
-    assert artifacts.json()["model_cards"][0]["card_id"] == "openai_gpt-test"
-
-    results = client.get("/batches/batch-api/artifacts/results")
-    assert results.status_code == 200
-    assert results.json()["rows"][0]["run_id"] == "run-1"
-
-    card = client.get("/batches/batch-api/model_cards/openai_gpt-test")
-    assert card.status_code == 200
-    assert card.json()["json"]["model_card_version"] == "model_card_v1"
-    assert "Private thoughts: linked" in card.json()["markdown"]
+    base = "/batches/batch-api"
+    assert client.get("/batches").json()["batches"][0]["batch_id"] == "batch-api"
+    full = client.get(base).json()
+    screen = client.get(base + "?compact=true").json()
+    validate_view("batch", screen)
+    assert full.items() <= screen.items() and full["manifest"]["run_count"] == 1
+    assert client.get(base + "/artifacts").json().items() <= screen.items()
+    assert screen["cost_report"] == {"known_cost_subtotal": 0} and screen["token_report"] is None
+    assert client.get(base + "/artifacts/cost_report").json()["content"]["by_run"] == [{}]
+    assert client.get(base + "/artifacts/results").json()["rows"] == [{"run_id": "run-1"}]
+    card_id = screen["model_cards"][0]["card_id"]
+    card = client.get(base + "/model_cards/" + card_id).json()
+    assert card["json"]["model_id"] == "test/model" and card["markdown"] == "# Notes"
 
 
-def test_campaign_and_micro_research_artifact_endpoints(tmp_path, client) -> None:
-    campaign_dir = tmp_path / "campaigns" / "campaign-api"
-    campaign_dir.mkdir(parents=True)
-    (campaign_dir / "campaign_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "v1",
-                "campaign_id": "campaign-api",
-                "run_count": 2,
-                "completed_run_count": 1,
-                "execution_status": "partial",
-            }
-        ),
-        encoding="utf-8",
-    )
-    (campaign_dir / "campaign_config.json").write_text('{"campaign_id":"campaign-api"}', encoding="utf-8")
-    (campaign_dir / "leaderboard.json").write_text('{"rows":[]}', encoding="utf-8")
-    (campaign_dir / "statistics.json").write_text('{"status_counts":{"completed":1}}', encoding="utf-8")
-    (campaign_dir / "baseline_comparison.json").write_text('{"rows":[]}', encoding="utf-8")
-    (campaign_dir / "results.jsonl").write_text('{"run_id":"run-1"}\n', encoding="utf-8")
-    (campaign_dir / "paper_report.md").write_text("# Campaign Report\n", encoding="utf-8")
+def test_campaign_and_micro_reports_link_their_actual_tables_and_paper(tmp_path, client):
+    for folder, root, key, metadata, table, paper in [
+        ("campaigns", "campaigns", "campaign", "campaign_manifest", "results", "paper_report"),
+        ("micro_batches", "micro/research-reports", "report", "micro_report", "human_review_queue", "paper_summary"),
+    ]:
+        directory = tmp_path / folder / "study"
+        directory.mkdir(parents=True)
+        label = {"completed_run_count": 1} if key == "campaign" else {"suite_id": "safety-v1"}
+        (directory / f"{metadata}.json").write_text(json.dumps(label))
+        (directory / f"{table}.jsonl").write_text(json.dumps({"source": key}) + "\n")
+        (directory / f"{paper}.md").write_text("# " + key)
 
-    report_dir = tmp_path / "micro_batches" / "micro-research-api"
-    report_dir.mkdir(parents=True)
-    (report_dir / "micro_report.json").write_text(
-        '{"suite_id":"safety-v1","suite_family":"safety","scenario_count":1,"joined_result_count":1,"human_label_count":0}',
-        encoding="utf-8",
-    )
-    (report_dir / "category_breakdown.json").write_text('{"categories":[]}', encoding="utf-8")
-    (report_dir / "counterfactual_report.json").write_text('{"pairs":[]}', encoding="utf-8")
-    (report_dir / "safety_report.json").write_text('{"human_review_only":true}', encoding="utf-8")
-    (report_dir / "campaign_report.json").write_text('{"campaigns":[]}', encoding="utf-8")
-    (report_dir / "result_join.json").write_text('{"joined_result_count":1}', encoding="utf-8")
-    (report_dir / "label_summary.json").write_text('{"label_count":0}', encoding="utf-8")
-    (report_dir / "human_review_queue.jsonl").write_text('{"task_id":"task-1"}\n', encoding="utf-8")
-    (report_dir / "paper_summary.md").write_text("# Safety Report\n", encoding="utf-8")
-
-
-    campaigns = client.get("/campaigns")
-    assert campaigns.status_code == 200
-    assert campaigns.json()["campaigns"][0]["campaign_id"] == "campaign-api"
-
-    campaign = client.get("/campaigns/campaign-api")
-    assert campaign.status_code == 200
-    assert campaign.json()["manifest"]["completed_run_count"] == 1
-
-    campaign_artifacts = client.get("/campaigns/campaign-api/artifacts")
-    assert campaign_artifacts.status_code == 200
-    assert any(entry["name"] == "paper_report" for entry in campaign_artifacts.json()["artifacts"])
-
-    campaign_results = client.get("/campaigns/campaign-api/artifacts/results")
-    assert campaign_results.status_code == 200
-    assert campaign_results.json()["rows"][0]["run_id"] == "run-1"
-
-    paper = client.get("/campaigns/campaign-api/artifacts/paper_report")
-    assert paper.status_code == 200
-    assert paper.json()["kind"] == "markdown"
-    assert "Campaign Report" in paper.json()["text"]
-
-    reports = client.get("/micro/research-reports")
-    assert reports.status_code == 200
-    assert reports.json()["reports"][0]["report_id"] == "micro-research-api"
-
-    detail = client.get("/micro/research-reports/micro-research-api")
-    assert detail.status_code == 200
-    assert detail.json()["micro_report"]["suite_id"] == "safety-v1"
-
-    report_artifacts = client.get("/micro/research-reports/micro-research-api/artifacts")
-    assert report_artifacts.status_code == 200
-    assert any(entry["name"] == "paper_summary" for entry in report_artifacts.json()["artifacts"])
-
-    queue = client.get("/micro/research-reports/micro-research-api/artifacts/human_review_queue")
-    assert queue.status_code == 200
-    assert queue.json()["rows"][0]["task_id"] == "task-1"
-
-    paper_summary = client.get("/micro/research-reports/micro-research-api/artifacts/paper_summary")
-    assert paper_summary.status_code == 200
-    assert "Safety Report" in paper_summary.json()["text"]
+        name, = client.get("/" + root).json()[key + "s"]
+        base = "/" + root + "/" + name[key + "_id"]
+        assert client.get(base).json()["manifest" if key == "campaign" else metadata] == label
+        entries = client.get(base + "/artifacts").json()["artifacts"]
+        assert {r["name"] for r in entries if r["exists"]} >= {paper, table}
+        assert client.get(base + "/artifacts/" + table).json()["rows"] == [{"source": key}]
+        page = client.get(base + "/artifacts/" + paper).json()
+        assert page["kind"] == "markdown" and page["text"] == "# " + key
 
 
 def test_library_handles_partial_runs_multiple_seats_and_missing_costs_without_writes(client, tmp_path):
@@ -253,7 +175,16 @@ def test_library_handles_partial_runs_multiple_seats_and_missing_costs_without_w
     assert not (partial / "state").exists()
     player = {"player_id": "p1", "openrouter_model_id": "test/model", "winner": True}
     first = init_run_files(tmp_path, "first")
-    first.write_json_artifact(first.scorecard_path, {"players": [player, {**player, "player_id": "p2", "winner": False}]})
+    seats = [player, {**player, "player_id": "p2", "winner": False}]
+    card = {"players": seats, "decision_rows": [{"value": "x" * 1024}], "event_rows": []}
+    first.write_json_artifact(first.scorecard_path, card)
+    full = client.get("/runs/first")
+    assert full.headers["Content-Encoding"] == "gzip" and full.json()["scorecard"] == card
+    raw = client.get("/runs/first", headers={"Accept-Encoding": "gzip;q=0"})
+    assert "Content-Encoding" not in raw.headers and raw.json() == full.json()
+    screen = client.get("/runs/first?compact=true").json()
+    validate_view("run", screen)
+    assert screen["scorecard"] == {"players": seats}
     first.write_json_artifact(first.usage_path, {"by_model": {"test/model": {"cost": 0.5, "total_tokens": 10}}})
     second = init_run_files(tmp_path, "second")
     second.write_json_artifact(second.scorecard_players_path, [player])
@@ -264,6 +195,10 @@ def test_library_handles_partial_runs_multiple_seats_and_missing_costs_without_w
     model = client.get("/models/test__model").json()
     assert model["game_count"] == 2 and model["seat_count"] == 3 and model["win_rate"] == 2 / 3
     assert model["total_cost"] == 0.75 and model["total_tokens"] == 21
+    summary = client.get("/models/test%2Fmodel?compact=true").json()
+    validate_view("model", summary)
+    assert summary["runs"][0]["players"] == [{"player_id": "p1", "winner": True}, {"player_id": "p2", "winner": False}]
+    assert {k: summary[k] for k in model if k != "runs"} == {k: v for k, v in model.items() if k != "runs"}
     second.write_json_artifact(second.usage_path, {"by_model": {"test/model": {"cost": None, "known_cost_subtotal": 0.1}}})
     model = client.get("/models/test%2Fmodel").json()
     assert model["total_cost"] is None and model["known_cost_subtotal"] == 0.6

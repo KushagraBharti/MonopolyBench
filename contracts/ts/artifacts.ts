@@ -370,6 +370,7 @@ export interface BatchList {
 }
 
 export interface BatchDetail {
+  schema_version?: "v1";
   batch_id: string;
   batch_dir: string;
   manifest: Record<string, unknown>;
@@ -435,6 +436,7 @@ export interface RunList {
 }
 
 export interface RunDetail {
+  schema_version?: "v1";
   run_id: string;
   run_dir: string;
   summary: Record<string, unknown>;
@@ -451,6 +453,7 @@ export interface RunDetail {
 }
 
 export interface ModelDetail {
+  schema_version?: "v1";
   model_id: string;
   /** Unique games containing this model. */
   game_count: number;

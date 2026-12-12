@@ -127,7 +127,7 @@ class SavedRuns:
             })
         return {"runs": runs}
 
-    def get_model(self, model_id: str) -> dict[str, Any] | None:
+    def get_model(self, model_id: str, *, compact: bool = False) -> dict[str, Any] | None:
         target = model_id if "/" in model_id else model_id.replace("__", "/")
         runs = []
         seats = wins = tokens = 0
@@ -154,10 +154,14 @@ class SavedRuns:
                 known += subtotal
             if type(row.get("total_tokens")) is int:
                 tokens += row["total_tokens"]
+            if compact:
+                fields = ("player_id", "winner", "final_net_worth_estimate", "final_rank", "fallbacks_used")
+                players = [{key: p[key] for key in fields if key in p} for p in players]
             runs.append({"run_id": path.name, "players": players})
         if not runs:
             return None
         return {
+            **({"schema_version": "v1"} if compact else {}),
             "model_id": target, "game_count": len(runs), "seat_count": seats,
             "win_count": wins, "win_rate": wins / seats,
             "average_final_net_worth": sum(net) / len(net) if net else None,
@@ -197,7 +201,7 @@ class SavedRuns:
             })
         return {"reports": reports}
 
-    def detail(self, owner: Owner, name: str) -> dict[str, Any] | None:
+    def detail(self, owner: Owner, name: str, *, compact: bool = False) -> dict[str, Any] | None:
         path = self.directory(owner, name)
         if path is None:
             return None
@@ -216,6 +220,19 @@ class SavedRuns:
         for field in fields:
             stem = f"{owner}_{field}" if field in {"manifest", "config"} else field
             result[field] = _object(path / f"{stem}.json")
+        if compact:
+            result["schema_version"] = "v1"
+        if compact and owner == "run":
+            result["scorecard"].pop("decision_rows", None)
+            result["scorecard"].pop("event_rows", None)
+        if compact and owner == "batch":
+            result.update(self.artifacts(owner, name) or {})
+            for field in ("cost_report", "token_report", "replay_report", "trace_summary", "failure_summary"):
+                report = _object(path / f"{field}.json")
+                if field in {"cost_report", "token_report"}:
+                    report.pop("by_run", None)
+                    report.pop("by_model", None)
+                result[field] = report or None
         return result
 
     def artifacts(self, owner: Owner, name: str, artifact: str | None = None) -> dict[str, Any] | None:

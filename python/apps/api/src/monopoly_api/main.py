@@ -189,18 +189,18 @@ def _found(value: dict | None, name: str) -> dict:
 
 
 @reads.get("/runs")
-def runs_list() -> dict:
-    return run_manager.saved.list_runs()
+def runs_list(request: Request) -> Response:
+    return view_response(request, run_manager.saved.list_runs())
 
 
 @reads.get("/runs/{run_id}")
-def runs_detail(run_id: str) -> dict:
-    return _found(run_manager.saved.detail("run", run_id), "Run")
+def runs_detail(request: Request, run_id: str, compact: bool = False) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("run", run_id, compact=compact), "Run"))
 
 
 @reads.get("/models/{model_id:path}")
-def model_detail(model_id: str) -> dict:
-    return _found(run_manager.saved.get_model(model_id), "Model")
+def model_detail(request: Request, model_id: str, compact: bool = False) -> Response:
+    return view_response(request, _found(run_manager.saved.get_model(model_id, compact=compact), "Model"))
 
 
 @reads.get("/runs/{run_id}/replay-view")
@@ -216,8 +216,8 @@ def runs_replay_view(run_id: str, request: Request) -> Response:
 
 @reads.get("/runs/{run_id}/decisions")
 def runs_decisions(
-    run_id: str, limit: int | None = Query(None, ge=1, le=1000), cursor: int | None = Query(None, ge=0),
-) -> dict:
+    request: Request, run_id: str, limit: int | None = Query(None, ge=1, le=1000), cursor: int | None = Query(None, ge=0),
+) -> Response:
     page_size = limit if cursor is None else (limit or 50)
     take = page_size + 1 if cursor is not None and page_size else page_size
     decisions = run_manager.get_decisions_for_run(run_id, limit=take, offset=cursor or 0)
@@ -227,17 +227,17 @@ def runs_decisions(
     if cursor is not None and page_size:
         result["next_cursor"] = cursor + page_size if len(decisions) > page_size else None
         result["decisions"] = decisions[:page_size]
-    return result
+    return view_response(request, result)
 
 
 @reads.get("/runs/{run_id}/decisions/{decision_id}")
-def runs_decision_detail(run_id: str, decision_id: str) -> dict:
-    return _found(run_manager.get_decision_bundle_for_run(run_id, decision_id), "Decision")
+def runs_decision_detail(request: Request, run_id: str, decision_id: str) -> Response:
+    return view_response(request, _found(run_manager.get_decision_bundle_for_run(run_id, decision_id), "Decision"))
 
 
 @reads.get("/runs/{run_id}/artifacts")
-def runs_artifacts(run_id: str) -> dict:
-    return _found(run_manager.saved.artifacts("run", run_id), "Run")
+def runs_artifacts(request: Request, run_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("run", run_id), "Run"))
 
 
 @reads.get("/runs/{run_id}/artifacts/{artifact_name}")
@@ -246,8 +246,8 @@ def runs_artifact(request: Request, run_id: str, artifact_name: str) -> Response
 
 
 @reads.get("/runs/{run_id}/snapshots")
-def runs_snapshots(run_id: str) -> dict:
-    return _found(run_manager.saved.snapshots(run_id), "Run")
+def runs_snapshots(request: Request, run_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.snapshots(run_id), "Run"))
 
 
 @reads.get("/runs/{run_id}/snapshots/{snapshot_name}")
@@ -292,23 +292,23 @@ def batches_list() -> dict:
 
 
 @reads.get("/batches/{batch_id}")
-def batch_detail(batch_id: str) -> dict:
-    return _found(run_manager.saved.detail("batch", batch_id), "Batch")
+def batch_detail(request: Request, batch_id: str, compact: bool = False) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("batch", batch_id, compact=compact), "Batch"))
 
 
 @reads.get("/batches/{batch_id}/artifacts")
-def batch_artifacts(batch_id: str) -> dict:
-    return _found(run_manager.saved.artifacts("batch", batch_id), "Batch")
+def batch_artifacts(request: Request, batch_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("batch", batch_id), "Batch"))
 
 
 @reads.get("/batches/{batch_id}/artifacts/{artifact_name}")
-def batch_artifact(batch_id: str, artifact_name: str) -> dict:
-    return _found(run_manager.saved.artifacts("batch", batch_id, artifact_name), "Artifact")
+def batch_artifact(request: Request, batch_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("batch", batch_id, artifact_name), "Artifact"))
 
 
 @reads.get("/batches/{batch_id}/model_cards/{card_id}")
-def batch_model_card(batch_id: str, card_id: str) -> dict:
-    return _found(run_manager.saved.get_batch_model_card(batch_id, card_id), "Model card")
+def batch_model_card(request: Request, batch_id: str, card_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.get_batch_model_card(batch_id, card_id), "Model card"))
 
 
 @app.get("/campaigns")
@@ -317,18 +317,18 @@ def campaigns_list() -> dict:
 
 
 @app.get("/campaigns/{campaign_id}")
-def campaign_detail(campaign_id: str) -> dict:
-    return _found(run_manager.saved.detail("campaign", campaign_id), "Campaign")
+def campaign_detail(request: Request, campaign_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("campaign", campaign_id), "Campaign"))
 
 
 @app.get("/campaigns/{campaign_id}/artifacts")
-def campaign_artifacts(campaign_id: str) -> dict:
-    return _found(run_manager.saved.artifacts("campaign", campaign_id), "Campaign")
+def campaign_artifacts(request: Request, campaign_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("campaign", campaign_id), "Campaign"))
 
 
 @app.get("/campaigns/{campaign_id}/artifacts/{artifact_name}")
-def campaign_artifact(campaign_id: str, artifact_name: str) -> dict:
-    return _found(run_manager.saved.artifacts("campaign", campaign_id, artifact_name), "Artifact")
+def campaign_artifact(request: Request, campaign_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("campaign", campaign_id, artifact_name), "Artifact"))
 
 
 @reads.get("/micro/scenarios")
@@ -442,18 +442,18 @@ def micro_research_reports() -> dict:
 
 
 @reads.get("/micro/research-reports/{report_id}")
-def micro_research_report_detail(report_id: str) -> dict:
-    return _found(run_manager.saved.detail("report", report_id), "Micro research report")
+def micro_research_report_detail(request: Request, report_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("report", report_id), "Micro research report"))
 
 
 @reads.get("/micro/research-reports/{report_id}/artifacts")
-def micro_research_report_artifacts(report_id: str) -> dict:
-    return _found(run_manager.saved.artifacts("report", report_id), "Micro research report")
+def micro_research_report_artifacts(request: Request, report_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("report", report_id), "Micro research report"))
 
 
 @reads.get("/micro/research-reports/{report_id}/artifacts/{artifact_name}")
-def micro_research_report_artifact(report_id: str, artifact_name: str) -> dict:
-    return _found(run_manager.saved.artifacts("report", report_id, artifact_name), "Artifact")
+def micro_research_report_artifact(request: Request, report_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("report", report_id, artifact_name), "Artifact"))
 
 
 @app.websocket("/ws")
