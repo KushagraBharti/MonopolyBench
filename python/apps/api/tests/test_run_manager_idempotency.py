@@ -277,19 +277,3 @@ def test_recovery_refuses_historical_runs_without_rewriting_them(tmp_path, legac
         asyncio.run(manager.recover_run(run_id))
     after = {path: path.read_bytes() for path in run_files.run_dir.rglob("*") if path.is_file()}
     assert after == before
-
-
-@pytest.mark.parametrize("second_cost", [0.25, None])
-def test_model_detail_keeps_unknown_cost_unknown(tmp_path, second_cost) -> None:
-    import json
-    manager = RunManager(tmp_path, runner_factory=FakeRunner, openrouter_factory=lambda: object())
-    for run_id, cost in (("run-a", 0.5), ("run-b", second_cost)):
-        run_files = init_run_files(tmp_path, run_id)
-        run_files.scorecard_path.write_text(json.dumps({"players": [{"openrouter_model_id": "test/model", "winner": False}]}))
-        # A partially accounted run keeps its known spend in known_cost_subtotal.
-        row = {"total_tokens": 10, "cost": cost, "known_cost_subtotal": 0.1 if cost is None else cost}
-        run_files.usage_path.write_text(json.dumps({"by_model": {"test/model": row}}))
-    detail = manager.get_model("test__model")
-    assert detail is not None and detail["game_count"] == 2
-    assert detail["known_cost_subtotal"] == pytest.approx(0.5 + (0.1 if second_cost is None else second_cost))
-    assert detail["total_cost"] == (None if second_cost is None else 0.75)

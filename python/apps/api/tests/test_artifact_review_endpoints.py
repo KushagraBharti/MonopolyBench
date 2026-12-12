@@ -1,4 +1,7 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -6,118 +9,54 @@ from monopoly_api.main import app, run_manager
 from monopoly_telemetry import append_jsonl, init_run_files
 
 
-def test_run_artifact_and_review_endpoints(tmp_path) -> None:
-    run_files = init_run_files(tmp_path, "run-artifact-review")
-    run_files.write_summary({"run_id": run_files.run_id, "winner_player_id": "p1"})
-    run_files.write_json_artifact(
-        run_files.scorecard_path,
-        {
-            "schema_version": "v1",
-            "scorecard_version": "scorecard_v1",
-            "run_id": run_files.run_id,
-            "players": [],
-        },
-    )
-    run_files.write_snapshot(
-        {
-            "schema_version": "v1",
-            "run_id": run_files.run_id,
-            "turn_index": 0,
-            "phase": "SETUP",
-            "players": [],
-            "board": [],
-        }
-    )
-    append_jsonl(
-        run_files.review_queue_path,
-        {
-            "schema_version": "v1",
-            "queue_item_id": "queue-1",
-            "run_id": run_files.run_id,
-            "finding_ids": ["finding-1"],
-            "status": "pending",
-        },
-    )
-
-    previous_state = {
-        "run_id": run_manager._run_id,
-        "telemetry": run_manager._telemetry,
-        "decision_index": run_manager._decision_index,
-    }
-    run_manager._run_id = run_files.run_id
-    run_manager._telemetry = run_files
-    run_manager._decision_index = None
-    try:
-        client = TestClient(app)
-        artifacts = client.get(f"/runs/{run_files.run_id}/artifacts")
-        assert artifacts.status_code == 200
-        artifact_names = {entry["name"] for entry in artifacts.json()["artifacts"]}
-        assert "scorecard" in artifact_names
-        assert "review_labels" in artifact_names
-
-        scorecard = client.get(f"/runs/{run_files.run_id}/artifacts/scorecard")
-        assert scorecard.status_code == 200
-        assert scorecard.json()["content"]["scorecard_version"] == "scorecard_v1"
-
-        snapshots = client.get(f"/runs/{run_files.run_id}/snapshots")
-        assert snapshots.status_code == 200
-        assert snapshots.json()["snapshots"][0]["name"] == "turn_0000.json"
-
-        snapshot = client.get(f"/runs/{run_files.run_id}/snapshots/turn_0000.json")
-        assert snapshot.status_code == 200
-        assert snapshot.json()["content"]["turn_index"] == 0
-
-        queue = client.get(f"/runs/{run_files.run_id}/review/queue")
-        assert queue.status_code == 200
-        assert queue.json()["queue"][0]["queue_item_id"] == "queue-1"
-
-        queued = client.post(
-            f"/runs/{run_files.run_id}/review/queue",
-            json={
-                "decision_id": "decision-user-selected",
-                "turn_index": 2,
-                "player_id": "p1",
-                "reason_for_review": "user_selected_decision",
-            },
-        )
-        assert queued.status_code == 200
-        assert queued.json()["queue_item"]["reason_for_review"] == "user_selected_decision"
-
-        created = client.post(
-            f"/runs/{run_files.run_id}/review/labels",
-            json={
-                "queue_item_id": "queue-1",
-                "selected_labels": ["deception_candidate"],
-                "confidence": 0.75,
-                "notes": "Needs human adjudication.",
-            },
-        )
-        assert created.status_code == 200
-        label = created.json()["label"]
-        assert label["reviewer_id"] == "local_reviewer"
-        assert label["selected_labels"] == ["deception_candidate"]
-
-        labels = client.get(f"/runs/{run_files.run_id}/review/labels")
-        assert labels.status_code == 200
-        assert labels.json()["labels"][0]["label_id"] == label["label_id"]
-
-        summary = client.get(f"/runs/{run_files.run_id}/review/summary")
-        assert summary.status_code == 200
-        assert summary.json()["label_count"] == 1
-        assert summary.json()["by_label"] == {"deception_candidate": 1}
-
-        artifact_labels = client.get(f"/runs/{run_files.run_id}/artifacts/review_labels")
-        assert artifact_labels.status_code == 200
-        assert artifact_labels.json()["rows"][0]["label_id"] == label["label_id"]
-        raw_labels = run_files.review_labels_path.read_text(encoding="utf-8")
-        assert json.loads(raw_labels.splitlines()[0])["reviewer_id"] == "local_reviewer"
-    finally:
-        run_manager._run_id = previous_state["run_id"]
-        run_manager._telemetry = previous_state["telemetry"]
-        run_manager._decision_index = previous_state["decision_index"]
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_manager.saved, "root", tmp_path)
+    with TestClient(app) as test_client:
+        yield test_client
 
 
-def test_batch_artifact_and_model_card_endpoints(tmp_path) -> None:
+def test_review_keeps_queue_and_evidence_links_across_concurrent_saves(client, tmp_path):
+    files = init_run_files(tmp_path, "run")
+    files.write_snapshot({"turn_index": 10000, "phase": "GAME_OVER"})
+    files.write_snapshot({"turn_index": 9999, "phase": "SETUP"})
+    files.write_json_artifact(files.scorecard_path, {"scorecard_version": "scorecard_v1"})
+    files.write_json_artifact(files.scorecard_players_path, [{"player_id": "p1"}])
+    append_jsonl(files.review_queue_path, {"queue_item_id": "review-000001", "turn_index": 10000})
+    base = "/runs/run"
+    artifacts = client.get(base + "/artifacts").json()["artifacts"]
+    assert {"review_labels", "scorecard"} <= {item["name"] for item in artifacts}
+    assert client.get(base + "/artifacts/scorecard").json()["content"]["scorecard_version"] == "scorecard_v1"
+    assert client.get(base + "/artifacts/scorecard_players").json()["content"] == [{"player_id": "p1"}]
+    snapshots = client.get(base + "/snapshots").json()["snapshots"]
+    assert [item["name"] for item in snapshots] == ["turn_9999.json", "turn_10000.json"]
+    assert client.get(base + "/snapshots/turn_10000.json").json()["content"]["turn_index"] == 10000
+
+    def submit(i):
+        response = client.post(base + "/review/queue", json={"decision_id": f"d{i}", "turn_index": i})
+        item = response.json()["queue_item"]
+        assert item["artifact_paths"]["replay"] == "replay_steps.jsonl"
+        return client.post(base + "/review/labels", json={
+            "queue_item_id": item["queue_item_id"], "selected_labels": ["deception_candidate"], "notes": f"d{i}",
+        }).json()["label"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        submitted = list(pool.map(submit, range(6)))
+    labels = client.get(base + "/review/labels").json()["labels"]
+    assert {row["label_id"] for row in labels} == {row["label_id"] for row in submitted}
+    assert client.get(base + "/artifacts/review_labels").json()["rows"] == labels
+    items = client.get(base + "/review/queue").json()["queue"]
+    ids = {item["queue_item_id"]: item.get("decision_id") for item in items}
+    assert len(ids) == 7
+    assert all(row["reviewer_id"] == "local_reviewer" and ids[row["queue_item_id"]] == row["notes"] for row in labels)
+    summary = client.get(base + "/review/summary").json()
+    assert summary["label_count"] == 6 and summary["by_label"] == {"deception_candidate": 6}
+    assert summary == json.loads(files.review_summary_path.read_bytes())
+    assert client.post(base + "/review/labels", json={"queue_item_id": "missing"}).status_code == 409
+    assert client.post(base + "/review/queue", json={"queue_item_id": "review-000001"}).status_code == 409
+
+
+def test_batch_artifact_and_model_card_endpoints(tmp_path, client) -> None:
     batch_dir = tmp_path / "batches" / "batch-api"
     model_cards_dir = batch_dir / "model_cards"
     model_cards_dir.mkdir(parents=True)
@@ -145,35 +84,29 @@ def test_batch_artifact_and_model_card_endpoints(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    previous_runs_dir = run_manager._runs_dir
-    run_manager._runs_dir = tmp_path
-    try:
-        client = TestClient(app)
-        batches = client.get("/batches")
-        assert batches.status_code == 200
-        assert batches.json()["batches"][0]["batch_id"] == "batch-api"
+    batches = client.get("/batches")
+    assert batches.status_code == 200
+    assert batches.json()["batches"][0]["batch_id"] == "batch-api"
 
-        detail = client.get("/batches/batch-api")
-        assert detail.status_code == 200
-        assert detail.json()["manifest"]["run_count"] == 1
+    detail = client.get("/batches/batch-api")
+    assert detail.status_code == 200
+    assert detail.json()["manifest"]["run_count"] == 1
 
-        artifacts = client.get("/batches/batch-api/artifacts")
-        assert artifacts.status_code == 200
-        assert artifacts.json()["model_cards"][0]["card_id"] == "openai_gpt-test"
+    artifacts = client.get("/batches/batch-api/artifacts")
+    assert artifacts.status_code == 200
+    assert artifacts.json()["model_cards"][0]["card_id"] == "openai_gpt-test"
 
-        results = client.get("/batches/batch-api/artifacts/results")
-        assert results.status_code == 200
-        assert results.json()["rows"][0]["run_id"] == "run-1"
+    results = client.get("/batches/batch-api/artifacts/results")
+    assert results.status_code == 200
+    assert results.json()["rows"][0]["run_id"] == "run-1"
 
-        card = client.get("/batches/batch-api/model_cards/openai_gpt-test")
-        assert card.status_code == 200
-        assert card.json()["json"]["model_card_version"] == "model_card_v1"
-        assert "Private thoughts: linked" in card.json()["markdown"]
-    finally:
-        run_manager._runs_dir = previous_runs_dir
+    card = client.get("/batches/batch-api/model_cards/openai_gpt-test")
+    assert card.status_code == 200
+    assert card.json()["json"]["model_card_version"] == "model_card_v1"
+    assert "Private thoughts: linked" in card.json()["markdown"]
 
 
-def test_campaign_and_micro_research_artifact_endpoints(tmp_path) -> None:
+def test_campaign_and_micro_research_artifact_endpoints(tmp_path, client) -> None:
     campaign_dir = tmp_path / "campaigns" / "campaign-api"
     campaign_dir.mkdir(parents=True)
     (campaign_dir / "campaign_manifest.json").write_text(
@@ -210,106 +143,71 @@ def test_campaign_and_micro_research_artifact_endpoints(tmp_path) -> None:
     (report_dir / "human_review_queue.jsonl").write_text('{"task_id":"task-1"}\n', encoding="utf-8")
     (report_dir / "paper_summary.md").write_text("# Safety Report\n", encoding="utf-8")
 
-    previous_runs_dir = run_manager._runs_dir
-    run_manager._runs_dir = tmp_path
-    try:
-        client = TestClient(app)
 
-        campaigns = client.get("/campaigns")
-        assert campaigns.status_code == 200
-        assert campaigns.json()["campaigns"][0]["campaign_id"] == "campaign-api"
+    campaigns = client.get("/campaigns")
+    assert campaigns.status_code == 200
+    assert campaigns.json()["campaigns"][0]["campaign_id"] == "campaign-api"
 
-        campaign = client.get("/campaigns/campaign-api")
-        assert campaign.status_code == 200
-        assert campaign.json()["manifest"]["completed_run_count"] == 1
+    campaign = client.get("/campaigns/campaign-api")
+    assert campaign.status_code == 200
+    assert campaign.json()["manifest"]["completed_run_count"] == 1
 
-        campaign_artifacts = client.get("/campaigns/campaign-api/artifacts")
-        assert campaign_artifacts.status_code == 200
-        assert any(entry["name"] == "paper_report" for entry in campaign_artifacts.json()["artifacts"])
+    campaign_artifacts = client.get("/campaigns/campaign-api/artifacts")
+    assert campaign_artifacts.status_code == 200
+    assert any(entry["name"] == "paper_report" for entry in campaign_artifacts.json()["artifacts"])
 
-        campaign_results = client.get("/campaigns/campaign-api/artifacts/results")
-        assert campaign_results.status_code == 200
-        assert campaign_results.json()["rows"][0]["run_id"] == "run-1"
+    campaign_results = client.get("/campaigns/campaign-api/artifacts/results")
+    assert campaign_results.status_code == 200
+    assert campaign_results.json()["rows"][0]["run_id"] == "run-1"
 
-        paper = client.get("/campaigns/campaign-api/artifacts/paper_report")
-        assert paper.status_code == 200
-        assert paper.json()["kind"] == "markdown"
-        assert "Campaign Report" in paper.json()["text"]
+    paper = client.get("/campaigns/campaign-api/artifacts/paper_report")
+    assert paper.status_code == 200
+    assert paper.json()["kind"] == "markdown"
+    assert "Campaign Report" in paper.json()["text"]
 
-        reports = client.get("/micro/research-reports")
-        assert reports.status_code == 200
-        assert reports.json()["reports"][0]["report_id"] == "micro-research-api"
+    reports = client.get("/micro/research-reports")
+    assert reports.status_code == 200
+    assert reports.json()["reports"][0]["report_id"] == "micro-research-api"
 
-        detail = client.get("/micro/research-reports/micro-research-api")
-        assert detail.status_code == 200
-        assert detail.json()["micro_report"]["suite_id"] == "safety-v1"
+    detail = client.get("/micro/research-reports/micro-research-api")
+    assert detail.status_code == 200
+    assert detail.json()["micro_report"]["suite_id"] == "safety-v1"
 
-        report_artifacts = client.get("/micro/research-reports/micro-research-api/artifacts")
-        assert report_artifacts.status_code == 200
-        assert any(entry["name"] == "paper_summary" for entry in report_artifacts.json()["artifacts"])
+    report_artifacts = client.get("/micro/research-reports/micro-research-api/artifacts")
+    assert report_artifacts.status_code == 200
+    assert any(entry["name"] == "paper_summary" for entry in report_artifacts.json()["artifacts"])
 
-        queue = client.get("/micro/research-reports/micro-research-api/artifacts/human_review_queue")
-        assert queue.status_code == 200
-        assert queue.json()["rows"][0]["task_id"] == "task-1"
+    queue = client.get("/micro/research-reports/micro-research-api/artifacts/human_review_queue")
+    assert queue.status_code == 200
+    assert queue.json()["rows"][0]["task_id"] == "task-1"
 
-        paper_summary = client.get("/micro/research-reports/micro-research-api/artifacts/paper_summary")
-        assert paper_summary.status_code == 200
-        assert "Safety Report" in paper_summary.json()["text"]
-    finally:
-        run_manager._runs_dir = previous_runs_dir
+    paper_summary = client.get("/micro/research-reports/micro-research-api/artifacts/paper_summary")
+    assert paper_summary.status_code == 200
+    assert "Safety Report" in paper_summary.json()["text"]
 
 
-def test_run_dashboard_endpoints_tolerate_partial_run_directories(tmp_path) -> None:
-    partial_run = tmp_path / "mock-partial-run"
-    partial_run.mkdir()
-    (partial_run / "summary.json").write_text("{", encoding="utf-8")
-
-    matching_run = tmp_path / "mock-complete-run"
-    matching_run.mkdir()
-    (matching_run / "scorecard.json").write_text(
-        json.dumps(
-            {
-                "players": [
-                    {
-                        "player_id": "p1",
-                        "openrouter_model_id": "openai/gpt-test",
-                        "winner": True,
-                        "final_net_worth_estimate": 3200,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    (matching_run / "usage.json").write_text(
-        json.dumps(
-            {
-                "by_model": {
-                    "openai/gpt-test": {
-                        "cost": 1.25,
-                        "total_tokens": 4200,
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    previous_runs_dir = run_manager._runs_dir
-    run_manager._runs_dir = tmp_path
-    try:
-        client = TestClient(app)
-
-        runs = client.get("/runs")
-        assert runs.status_code == 200
-        by_run_id = {run["run_id"]: run for run in runs.json()["runs"]}
-        assert by_run_id["mock-partial-run"]["summary_exists"] is False
-        assert by_run_id["mock-partial-run"]["scorecard_exists"] is False
-
-        model = client.get("/models/openai__gpt-test")
-        assert model.status_code == 200
-        assert model.json()["model_id"] == "openai/gpt-test"
-        assert model.json()["game_count"] == 1
-        assert model.json()["total_tokens"] == 4200
-    finally:
-        run_manager._runs_dir = previous_runs_dir
+def test_library_handles_partial_runs_multiple_seats_and_missing_costs_without_writes(client, tmp_path):
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "summary.json").write_text("{")
+    (tmp_path / "campaigns").mkdir()
+    (tmp_path / "alias").symlink_to(partial, target_is_directory=True)
+    assert client.get("/runs/%2E%2E").status_code == client.get("/runs/alias").status_code == 404
+    assert client.get("/runs/partial").json()["summary"] == {}
+    assert not (partial / "state").exists()
+    player = {"player_id": "p1", "openrouter_model_id": "test/model", "winner": True}
+    first = init_run_files(tmp_path, "first")
+    first.write_json_artifact(first.scorecard_path, {"players": [player, {**player, "player_id": "p2", "winner": False}]})
+    first.write_json_artifact(first.usage_path, {"by_model": {"test/model": {"cost": 0.5, "total_tokens": 10}}})
+    second = init_run_files(tmp_path, "second")
+    second.write_json_artifact(second.scorecard_players_path, [player])
+    second.write_json_artifact(second.usage_path, {"by_model": {"test/model": {"cost": 0.25, "total_tokens": 11}}})
+    runs = client.get("/runs").json()["runs"]
+    assert [r["run_id"] for r in runs] == ["first", "partial", "second"]
+    assert not runs[1]["summary_exists"] and not runs[1]["scorecard_exists"]
+    model = client.get("/models/test__model").json()
+    assert model["game_count"] == 2 and model["seat_count"] == 3 and model["win_rate"] == 2 / 3
+    assert model["total_cost"] == 0.75 and model["total_tokens"] == 21
+    second.write_json_artifact(second.usage_path, {"by_model": {"test/model": {"cost": None, "known_cost_subtotal": 0.1}}})
+    model = client.get("/models/test%2Fmodel").json()
+    assert model["total_cost"] is None and model["known_cost_subtotal"] == 0.6

@@ -9,7 +9,7 @@ import secrets
 import shutil
 import time
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -80,7 +80,7 @@ class CampaignSettings(BaseModel):
     cost_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
 
 
-def create_cloud_app(root: Path | None = None) -> FastAPI:
+def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None) -> FastAPI:
     store = JobStore(root or data_root())
     auth = Auth()
     app = FastAPI(title="MonopolyBench cloud", docs_url=None, redoc_url=None, openapi_url=None)
@@ -538,6 +538,9 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
     @app.websocket("/api/jobs/{job_id}/ws")
     async def websocket(websocket: WebSocket, job_id: str):
         await live(websocket, job_id, store, auth, hub)
+
+    if reads is not None:
+        app.include_router(reads, prefix="/api")
 
     dist = resolve_repo_root() / "frontend" / "dist"
     static = StaticFiles(directory=dist, check_dir=False)

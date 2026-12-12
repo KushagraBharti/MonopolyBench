@@ -15,11 +15,15 @@ DEFAULT_REVIEWER_ID = "local_reviewer"
 
 
 def append_review_label(run_files: RunFiles, payload: dict[str, Any]) -> dict[str, Any]:
+    return save_review_label(run_files, payload)[0]
+
+
+def save_review_label(run_files: RunFiles, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     label = normalize_review_label(run_files, payload)
     append_jsonl(run_files.review_labels_path, label)
     summary = build_review_summary(run_files)
     run_files.write_json_artifact(run_files.review_summary_path, summary)
-    return label
+    return label, summary
 
 
 def normalize_review_label(run_files: RunFiles, payload: dict[str, Any]) -> dict[str, Any]:

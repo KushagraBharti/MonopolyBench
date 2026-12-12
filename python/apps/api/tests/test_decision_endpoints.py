@@ -10,7 +10,7 @@ from monopoly_telemetry import init_run_files
 
 def test_live_and_saved_decisions_preserve_order_attempts_and_resolution(tmp_path, monkeypatch) -> None:
     files = init_run_files(tmp_path, "run")
-    monkeypatch.setattr(run_manager, "_runs_dir", tmp_path)
+    monkeypatch.setattr(run_manager.saved, "root", tmp_path)
     files.write_decision({"decision_id": "a", "phase": "decision_started", "player_id": "p1"})
     files.write_decision({"decision_id": "b", "phase": "decision_started", "player_id": "p2"})
     files.write_decision({
@@ -53,7 +53,7 @@ def test_live_and_saved_decisions_preserve_order_attempts_and_resolution(tmp_pat
 
 def test_saved_history_follows_replacement_partial_tails_and_compact_prompt_files(tmp_path, monkeypatch):
     files = init_run_files(tmp_path, "replaced")
-    monkeypatch.setattr(run_manager, "_runs_dir", tmp_path)
+    monkeypatch.setattr(run_manager.saved, "root", tmp_path)
     client = TestClient(app)
     base = "/runs/replaced/decisions"
     row = {"decision_id": "a", "phase": "decision_started", "timestamp": "one\u2028two"}
