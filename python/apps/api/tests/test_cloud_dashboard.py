@@ -12,13 +12,14 @@ from test_campaign_setup import campaign_path, prepare, save, validate
 
 def test_dashboard_counts_all_rows_and_separates_sections(setup_client):
     client, store, _ = setup_client
-    for index in range(52):
-        job = store.create_job(run_config(index, f"single-{index}"), kind="single", key=f"s-{index}")
-        if index == 0:
-            store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (job["job_id"],))
-            assert client.post(f"/api/jobs/{job['job_id']}/archive").is_success
-    for index in range(3):
-        store.create_job(run_config(index, f"test-{index}", max_turns=5), kind="smoke", key=f"t-{index}")
+    with store.admission() as batch:
+        first = batch.create_job(run_config(0, "single-0"), kind="single", key="s-0")
+        for index in range(1, 52):
+            batch.create_job(run_config(index, f"single-{index}"), kind="single", key=f"s-{index}")
+        for index in range(3):
+            batch.create_job(run_config(index, f"test-{index}", max_turns=5), kind="smoke", key=f"t-{index}")
+    store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (first["job_id"],))
+    assert client.post(f"/api/jobs/{first['job_id']}/archive").is_success
     assert client.post(campaign_path(client) + "/run").is_success
     view = client.get("/api/dashboard").json()
     validate(view, "dashboard")
@@ -103,7 +104,19 @@ def test_cards_match_full_views_without_loading_games_or_ledgers(setup_client):
     frozen = client.get("/api/campaigns?view=cards").json()
     assert frozen["campaigns"][0]["readiness"] == saved["readiness"]
     assert frozen["preflight"]["passed"]
-    job = client.post(path + "/run", json={}).json()["cells"][0]["game"]
+    # Retrying Start in the compact UI must preserve the same queued jobs and previews.
+    started = client.post(path + "/run").raise_for_status().json()
+    repeated = client.post(path + "/run?view=cards").raise_for_status().json()
+    assert started["status"] == repeated["status"] == "running"
+    games = [cell["game"] for cell in started["cells"]]
+    assert [cell["job_id"] for cell in repeated["cells"]] == [game["job_id"] for game in games]
+    assert len({g["job_id"] for g in games}) == len(store.rows("SELECT job_id FROM jobs")) == 4
+    for game in games:
+        assert game["status"] == "queued" and game["allowed_actions"] == ["pause", "cancel"]
+        assert game["snapshot_kind"] == "initial_preview" and len(game["snapshot"]["board"]) == 40
+        assert len(game["snapshot"]["players"]) == 4
+    assert not store.rows("SELECT 1 FROM commits") and not store.rows("SELECT 1 FROM calls")
+    job = games[0]
     journal = Journal(store, job["job_id"], store.claim(job["job_id"]))
     with journal.transition("advance", snapshot={**job["snapshot"], "turn_index": 23}):
         pass

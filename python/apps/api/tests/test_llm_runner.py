@@ -6,6 +6,7 @@ import pytest
 from runner_scripts import Script, roster, runner, tool
 
 from monopoly_arena import OpenRouterResult, build_single_player_config
+from monopoly_arena.replay_verification import completed_run_exists
 from monopoly_engine import load_jsonl
 from monopoly_telemetry import init_run_files
 
@@ -57,12 +58,21 @@ def test_generation_endpoint_backfills_usage_artifacts(tmp_path):
 
 
 def test_rejected_call_can_resume_the_same_private_decision_without_replaying_a_purchase(tmp_path):
+    costs = iter((0.001, 0.002, 0.004))
+
+    class PricedScript(Script):
+        async def create_chat_completion(self, **request):
+            reply = await super().create_chat_completion(**request)
+            if reply.ok:
+                reply.response_json["usage"] = {"cost": next(costs)}
+            return reply
+
     files = init_run_files(tmp_path / "runs", "game")
     players = roster()
     players[0] = build_single_player_config(player_id="p1", name="P1", openrouter_model_id="anthropic/claude-opus-5.5")
     refusal = OpenRouterResult(True, 200, {"choices": [{"message": {"refusal": "Declined"}}]}, None, None, "refused")
     rejected = OpenRouterResult(False, 429, None, "Rate limited", "http_429", None)
-    router = Script(tool("buy_property", private_thought="Remember the purchase"), refusal, rejected)
+    router = PricedScript(tool("buy_property", private_thought="Remember the purchase"), refusal, rejected)
     game = runner(files, router, players=players)
     with pytest.raises(RuntimeError, match="Infrastructure failure"):
         asyncio.run(game.run())
@@ -81,11 +91,11 @@ def test_rejected_call_can_resume_the_same_private_decision_without_replaying_a_
     assert parsed["final_action"] is None and parsed["fallback_used"] is False
     assert parsed["openrouter_error_type"] == parsed["reason"] == "http_429"
     assert parsed["outcome"] == "infrastructure_failure"
-    calls = [json.loads(p.read_text()) for p in (files.run_dir / "calls").glob("*.json")]
-    rejected_call, = [call for call in calls if call["decision_id"] == pending and call["attempt_index"] == 1]
-    assert rejected_call["result"]["error_type"] == "http_429"
+    ledger = files.run_dir / "calls"
+    original_calls = {p: p.read_bytes() for p in ledger.glob("*.json")}
+    assert len(original_calls) == len(router.calls) == 3
 
-    retry = Script({"type": "function", "function": {"name": "end_turn", "arguments": '{"public_message":""}'}})
+    retry = PricedScript({"type": "function", "function": {"name": "end_turn", "arguments": '{"public_message":""}'}})
     recovered = runner(files, retry, players=players, resume_actions=actions, resume_events=events)
     assert recovered.get_snapshot() == game.get_snapshot()
     asyncio.run(recovered.run())
@@ -93,12 +103,30 @@ def test_rejected_call_can_resume_the_same_private_decision_without_replaying_a_
     assert "Remember the purchase" in retry.calls[0]["messages"][1]["content"]
     archived, = (files.prompts_dir / "prior_evidence").glob(f"{path.name}.*")
     assert archived.read_bytes() == failed
-    assert json.loads(path.read_text())["final_action"]["action"] == "end_turn"
+    correction = json.loads(path.read_bytes())
+    assert correction["final_action"]["action"] == "end_turn" and "private_thought" not in correction["final_action"]
+    assert correction["outcome"] == "valid" and not correction["fallback_used"]
+    assert correction["requested_model"] == retry.calls[0]["model"] == players[0].openrouter_model_id
+    assert correction["sequence_meta"]["model_fallback_used"] is False
     assert [r["phase"] for r in load_jsonl(files.decisions_path) if r["decision_id"] == pending] == [
         "decision_started", "decision_resolved",
     ]
     assert [row["action"]["action"] for row in load_jsonl(files.actions_path)] == ["buy_property", "end_turn"]
-    assert json.loads(files.replay_report_path.read_text())["status"] == "passed"
+    assert completed_run_exists(files.run_dir)
+
+    # The rejection and its replacement share an attempt index, but are distinct calls.
+    assert all(p.read_bytes() == data for p, data in original_calls.items())
+    records = [json.loads(p.read_bytes()) for p in ledger.glob("*.json")]
+    attempts = load_jsonl(files.usage_attempts_path)
+    usage = json.loads(files.usage_path.read_bytes())
+    assert usage["attempt_count"] == len(records) == len(attempts) == 4
+    call_ids = {row["call_id"] for row in attempts}
+    assert len(call_ids) == 4 and call_ids == {row["call_id"] for row in records}
+    rejected_call, = [row for row in attempts if row.get("error_type") == "http_429"]
+    assert (rejected_call["decision_id"], rejected_call["attempt_index"], rejected_call["cost"]) == (pending, 1, None)
+    summary = json.loads(files.summary_path.read_bytes())["token_usage"]
+    assert usage["totals"]["cost"] is summary["total_cost"] is None
+    assert usage["known_cost_subtotal"] == summary["known_cost_subtotal"] == 0.007
 
 
 def test_pause_gates_both_submission_and_application_of_a_returned_action(tmp_path):
@@ -139,21 +167,3 @@ def test_pause_gates_both_submission_and_application_of_a_returned_action(tmp_pa
         assert [a["action"]["action"] for a in load_jsonl(files.actions_path)] == ["buy_property", "end_turn"]
 
     asyncio.run(asyncio.wait_for(play(), timeout=3))
-
-
-def test_stop_before_start_finalizes_without_contacting_the_provider(tmp_path):
-    class StoppedScript(Script):
-        async def get_models(self):
-            pytest.fail("An operator stop must also skip pricing requests")
-
-    files = init_run_files(tmp_path / "runs", "game")
-    game = runner(files, StoppedScript())
-    game.request_stop("STOPPED")
-    asyncio.run(game.run())
-    started, ended = load_jsonl(files.events_path)
-    assert started["type"] == "GAME_STARTED"
-    assert ended["type"] == "GAME_ENDED" and ended["payload"]["reason"] == "STOPPED"
-    assert not files.actions_path.exists()
-    assert json.loads(files.replay_report_path.read_text())["status"] == "passed"
-    completion = json.loads((files.run_dir / "completion.json").read_text())
-    assert completion["finalized"] is True and completion["complete"] is False

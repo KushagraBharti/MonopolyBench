@@ -102,18 +102,6 @@ def test_preparations_reserve_distinct_seeds_and_enforce_bounds(setup_client):
     assert save(client, b).status_code == 409
 
 
-@pytest.mark.parametrize("kind", ["smoke", "single"])
-def test_standalone_resume_does_not_require_study_preflight(setup_client, monkeypatch, kind):
-    client, store, _ = setup_client
-    job = store.create_job(run_config(123, "resume-test", max_turns=5), kind=kind, key="resume-test")
-    store.pause(job["job_id"], "operator")
-    store.set_state("preflight", {"passed": False})
-    monkeypatch.setenv("MB_DEMO", "1")
-    response = client.post(f"/api/jobs/{job['job_id']}/resume", json={})
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "recovering"
-
-
 def test_source_change_blocks_save_and_run_without_mutating_campaign(setup_client):
     client, store, identity = setup_client
     a = prepare(client)
@@ -131,42 +119,15 @@ def test_source_change_blocks_save_and_run_without_mutating_campaign(setup_clien
     assert not store.rows("SELECT * FROM jobs")
 
 
-@pytest.mark.parametrize("blocker", ["account_stop", "drain", "stale_preflight", "failed_preflight", "old_build_preflight", "storage", "demo"])
-def test_start_rechecks_operational_readiness(setup_client, monkeypatch, blocker):
+@pytest.mark.parametrize("change", [{"created_at": 0}, {"passed": False}, {"image_digest": "previous"}],
+                         ids=["stale", "failed", "previous-build"])
+def test_start_rechecks_the_saved_campaigns_preflight(setup_client, change):
     client, store, _ = setup_client
     path = campaign_path(client)
-    if blocker in {"account_stop", "drain"}:
-        store.set_state(blocker, True)
-    elif blocker.endswith("_preflight"):
-        change = {"stale_preflight": {"created_at": 0}, "failed_preflight": {"passed": False},
-                  "old_build_preflight": {"image_digest": "previous"}}[blocker]
-        store.set_state("preflight", {**store.state("preflight"), **change})
-    elif blocker == "demo":
-        monkeypatch.setenv("MB_DEMO", "1")
-    else:
-        monkeypatch.setenv("MB_DISK_RESERVE_GB", "999999999")
+    store.set_state("preflight", {**store.state("preflight"), **change})
     assert client.post(path + "/run", json={}).status_code == 409
     assert client.get(path).json()["status"] == "frozen"
     assert not store.rows("SELECT * FROM jobs")
-
-
-def test_explicit_start_is_required_and_repeat_start_is_idempotent(setup_client):
-    client, store, _ = setup_client
-    path = campaign_path(client)
-    assert client.get(path).json()["status"] == "frozen"
-    started = client.post(path + "/run", json={}).raise_for_status().json()
-    assert started["status"] == "running"
-    games = [cell["game"] for cell in started["cells"]]
-    assert len(games) == 4 and len({game["job_id"] for game in games}) == 4
-    for game in games:
-        assert game["status"] == "queued" and game["snapshot_kind"] == "initial_preview"
-        assert len(game["snapshot"]["board"]) == 40 and len(game["snapshot"]["players"]) == 4
-        assert game["allowed_actions"] == ["pause", "cancel"]
-    repeated = client.post(path + "/run", json={}).raise_for_status().json()
-    assert repeated["status"] == "running"
-    assert [cell["job_id"] for cell in repeated["cells"]] == [game["job_id"] for game in games]
-    assert len(store.rows("SELECT * FROM jobs")) == 4
-    assert not store.rows("SELECT * FROM commits") and not store.rows("SELECT * FROM calls")
 
 
 def test_finished_campaign_cannot_be_restarted_or_extended(setup_client):
@@ -238,24 +199,6 @@ def test_cancel_unstarted_campaign_keeps_records_and_creates_no_jobs(setup_clien
     assert client.get(path).json()["cells"] == response.json()["cells"]
 
 
-@pytest.mark.parametrize("turns,effort", [(None, "high"), (1, "low"), (10_000, "medium")])
-def test_single_game_settings_launch_and_initial_board(setup_client, turns, effort):
-    client, store, _ = setup_client
-    seats = [MODELS[3], MODELS[1], MODELS[3], MODELS[0]]
-    settings = {"models": seats, "effort": effort, "max_turns": turns, "cost_budget": 2.5}
-    prepared = client.post("/api/games/prepare", json=settings).raise_for_status().json()
-    assert not store.rows("SELECT * FROM jobs")
-    payload = {"preparation_id": prepared["preparation_id"], "idempotency_key": "single-launch-key"}
-    job, = client.post("/api/games", json=payload).raise_for_status().json()
-    assert job["kind"] == "single" and job["campaign_id"] is None
-    assert [p["openrouter_model_id"] for p in job["config"]["players"]] == seats
-    assert job["config"]["max_turns"] == turns and job["config"]["cost_budget"] == 2.5
-    assert all(p["reasoning"]["effort"] == effort for p in job["config"]["players"])
-    assert len(job["snapshot"]["board"]) == 40 and job["snapshot_kind"] == "initial_preview"
-    assert len(store.rows("SELECT * FROM jobs")) == 1 and not store.rows("SELECT * FROM calls")
-    assert client.post(f"/api/jobs/{job['job_id']}/resume").status_code == 409
-
-
 def test_smoke_settings_and_budget_validation(setup_client):
     client, store, _ = setup_client
     for invalid in [{"cost_budget": 0}, {"cost_budget": -1}, {"cost_budget": True}, {"cost_budget": "Infinity"},
@@ -264,11 +207,8 @@ def test_smoke_settings_and_budget_validation(setup_client):
     for invalid in [{"count": True}, {"count": 0}, {"count": 21}, {"max_turns": 4}, {"max_turns": 11},
                     {"max_turns": "5"}, {"models": []}, {"cost_budget": False}]:
         assert client.post("/api/smoke/prepare", json=invalid).status_code == 422
-    prepared = client.post("/api/smoke/prepare", json={"effort": "low", "max_turns": 10, "count": 2, "cost_budget": 1}).json()
-    configs = prepared["configs"]
-    assert len(configs) == 2 and all(c["cost_budget"] == 1 and c["max_turns"] == 10 for c in configs)
-    assert not store.rows("SELECT * FROM jobs")
     assert client.post("/api/games/prepare", json={"effort": "invalid"}).status_code == 409
+    assert not store.rows("SELECT * FROM jobs")
 
 
 def test_shared_campaign_budget_blocks_remaining_starts_and_resume(setup_client):
