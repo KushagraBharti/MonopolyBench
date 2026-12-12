@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from monopoly_engine import Engine, canonical_event_lines, replay_actions
+from monopoly_engine import Engine, canonical_event_lines
+from monopoly_engine.replay import replay_into
 
 from .utils import action, choose_action, make_engine
 
@@ -57,10 +58,12 @@ def test_headless_run_200_turns() -> None:
             open_turn = False
     assert not open_turn and turn == 199
 
-    players = [{"player_id": player.player_id, "name": player.name} for player in game.state.players]
-    replayed = replay_actions(seed=99, players=players, run_id="test", actions=actions,
-                              max_turns=200, start_ts_ms=50, ts_step_ms=3)
+    replica = make_engine(seed=99, seats=3, max_turns=200, start_ts_ms=50, ts_step_ms=3)
+    replayed = replay_into(replica, actions)
     assert canonical_event_lines(events) == canonical_event_lines(replayed)
+    assert replica.get_snapshot() == game.get_snapshot()
+    assert replica._chance_deck == game._chance_deck
+    assert replica._community_chest_deck == game._community_chest_deck
 
 
 def test_buy_decision_and_purchase() -> None:

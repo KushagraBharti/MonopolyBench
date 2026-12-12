@@ -197,13 +197,6 @@ def _format_money(amount: Any) -> str:
     return "$?"
 
 
-def _format_signed_money(delta: Any) -> str:
-    if isinstance(delta, int):
-        prefix = "+" if delta >= 0 else "-"
-        return f"{prefix}${abs(delta)}"
-    return "$?"
-
-
 def _message_from_pending(pending: dict[str, Any] | None) -> str | None:
     if not pending:
         return None
@@ -1128,45 +1121,6 @@ def build_trade_response_decision_focus(decision: dict[str, Any]) -> dict[str, A
             "current_offer": current_offer,
         },
         "legal_tools": tools,
-    }
-
-def build_build_decision_focus(decision: dict[str, Any]) -> dict[str, Any]:
-    focus: dict[str, Any] = {
-        "schema_version": PROMPT_SCHEMA_VERSION,
-        "focus_type": "BUILD_DECISION_FOCUS",
-    }
-    build = decision.get("build", {})
-    if "buildable_space_keys" in build:
-        focus["buildable_space_keys"] = build.get("buildable_space_keys")
-    return focus
-
-
-def build_mortgage_decision_focus(decision: dict[str, Any]) -> dict[str, Any]:
-    focus: dict[str, Any] = {
-        "schema_version": PROMPT_SCHEMA_VERSION,
-        "focus_type": "MORTGAGE_DECISION_FOCUS",
-    }
-    mortgage = decision.get("mortgage", {})
-    if "eligible_space_keys" in mortgage:
-        focus["eligible_space_keys"] = mortgage.get("eligible_space_keys")
-    return focus
-
-
-def build_unmortgage_decision_focus(decision: dict[str, Any]) -> dict[str, Any]:
-    focus: dict[str, Any] = {
-        "schema_version": PROMPT_SCHEMA_VERSION,
-        "focus_type": "UNMORTGAGE_DECISION_FOCUS",
-    }
-    unmortgage = decision.get("unmortgage", {})
-    if "eligible_space_keys" in unmortgage:
-        focus["eligible_space_keys"] = unmortgage.get("eligible_space_keys")
-    return focus
-
-
-def build_end_turn_focus(decision: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "schema_version": PROMPT_SCHEMA_VERSION,
-        "focus_type": "END_TURN_FOCUS",
     }
 
 

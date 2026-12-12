@@ -52,16 +52,6 @@ def test_mortgage_build_and_sale_update_the_next_legal_menu() -> None:
     assert {"mortgage_property", "build_houses_or_hotel"} <= _actions(decision)
 
 
-def test_even_building_enforced() -> None:
-    engine = make_engine()
-    engine.state.board[1].owner_id = engine.state.board[3].owner_id = "p1"
-    decision = begin_post_turn(engine)
-    # A balanced final group cannot excuse two consecutive purchases on one property.
-    plan = [_item(1, count=2), _item(3, count=2)]
-    with pytest.raises(ValueError, match="Uneven intermediate"):
-        engine.apply_action(action(decision, "build_houses_or_hotel", build_plan=plan))
-
-
 def test_build_cannot_borrow_houses_from_a_later_hotel() -> None:
     engine = make_engine()
     for index in (1, 3):

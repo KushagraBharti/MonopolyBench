@@ -2,12 +2,9 @@
 
 import json
 
-from jsonschema import Draft202012Validator
-
-from monopoly_api.llm_runner import LlmRunner
-from monopoly_api.player_config import DEFAULT_SYSTEM_PROMPT, PlayerConfig
-from monopoly_api.schema_registry import get_schema, get_schema_registry
-from monopoly_arena import OpenRouterResult
+from monopoly_arena import LlmRunner, OpenRouterResult, PlayerConfig
+from monopoly_arena.player_config import DEFAULT_SYSTEM_PROMPT
+from monopoly_arena.schema_registry import schema_validator
 from monopoly_engine import Engine
 
 
@@ -27,7 +24,7 @@ def runner(files, router, *, seed=123, max_turns=1, players=None, **settings):
 
 
 def validator(schema):
-    return Draft202012Validator(get_schema(f"{schema}.schema.json"), registry=get_schema_registry())
+    return schema_validator(f"{schema}.schema.json")
 
 
 def tool(name, **args):

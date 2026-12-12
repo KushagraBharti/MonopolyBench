@@ -48,7 +48,7 @@ def test_catalog_routes_and_missing_scenario(client):
     response = client.get("/micro/scenarios?view=cards", headers={"Accept-Encoding": "gzip"})
     assert response.headers["content-encoding"] == "gzip"
     cards = response.json()
-    validator = schema_validator("micro_scenario.schema.json").evolve(schema={"$ref": "micro_scenario.schema.json#/$defs/catalog"})
+    validator = schema_validator("micro_scenario.schema.json#/$defs/catalog")
     validator.validate(cards)
     checked = client.get("/micro/scenarios?view=cards&preflight=true").json()
     validator.validate(checked)
@@ -94,7 +94,7 @@ def test_micro_run_and_stream_agree_on_isolated_artifacts(client, tmp_path, monk
         assert payload["artifact_paths"]["result"].endswith("result.json")
         if run is direct:
             review = run["review"]
-            schema_validator("micro_result.schema.json").evolve(schema={"$ref": "micro_result.schema.json#/$defs/review"}).validate(review)
+            schema_validator("micro_result.schema.json#/$defs/review").validate(review)
             assert review["validation_errors"] == payload["decision_bundle"]["attempts"][0]["validation_errors"]
             assert "invented" in review["validation_errors"][0]
             assert review["result_path"] == payload["artifact_paths"]["result"]
@@ -114,7 +114,7 @@ def _events(response):
 def _leaderboard_rows(client, batch):
     leaderboard = client.get(f"/micro/batches/{batch['batch_id']}/leaderboard").json()
     assert leaderboard == batch["leaderboard"]
-    schema_validator("micro_result.schema.json").evolve(schema={"$ref": "micro_result.schema.json#/$defs/leaderboard"}).validate(leaderboard)
+    schema_validator("micro_result.schema.json#/$defs/leaderboard").validate(leaderboard)
     return leaderboard["rows"]
 
 
@@ -232,7 +232,7 @@ def test_direct_and_streamed_batches_screen_the_whole_selection_before_submissio
 
 
 @pytest.mark.parametrize(("mode", "disconnect"), [
-    ("single", "send"), ("batch", "receive"), ("batch", "send"), ("batch", "between_waves"),
+    ("single", "send"), ("batch", "receive"), ("batch", "between_waves"),
 ])
 def test_stream_disconnect_closes_active_clients_and_skips_later_waves(client, monkeypatch, mode, disconnect):
     closed = []

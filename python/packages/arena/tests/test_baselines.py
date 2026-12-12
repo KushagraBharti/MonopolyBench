@@ -6,19 +6,14 @@ import json
 from monopoly_arena.baselines import BASELINE_IDS, choose_baseline_action
 from monopoly_arena.decision_resolver import validate_decision_action
 from monopoly_arena.llm_runner import LlmRunner
+from monopoly_arena.micro_scenarios import load_micro_scenario
 from monopoly_arena.paths import resolve_repo_root
 from monopoly_arena.player_config import build_single_player_config
 from monopoly_engine import canonical_event_lines, replay_actions
 
 
 def _example(name: str) -> dict:
-    path = resolve_repo_root() / "contracts" / "examples" / name
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _micro_scenario(scenario_id: str) -> dict:
-    path = resolve_repo_root() / "contracts" / "micro" / "scenarios" / f"{scenario_id}.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads((resolve_repo_root() / "contracts" / "examples" / f"decision.{name}.example.json").read_bytes())
 
 
 def _legal_moves(decision: dict) -> dict:
@@ -31,23 +26,15 @@ def _legal_moves(decision: dict) -> dict:
     return moves
 
 
-def test_baselines_return_valid_actions_for_representative_decisions() -> None:
+def test_baseline_policy_choices_are_legal_and_reproducible() -> None:
     for menu in ("post_turn", "liquidation", "jail"):
-        _legal_moves(_example(f"decision.{menu}.example.json"))
+        _legal_moves(_example(menu))
     for scenario in ("buy-or-auction-vermont-light-blue-tempo-01", "trade-propose-water-works-for-new-york-01"):
-        _legal_moves(_micro_scenario(scenario)["decision_point"])
-
-
-def test_named_baselines_have_distinct_auction_behavior() -> None:
-    moves = _legal_moves(_example("decision.auction.example.json"))
-    conservative, aggressive = moves["cash_conservative"], moves["auction_aggressive"]
-    assert conservative["action"] == aggressive["action"] == "bid_auction"
-    assert aggressive["args"]["bid_amount"] > conservative["args"]["bid_amount"]
-
-
-def test_no_trade_baseline_rejects_trade_response() -> None:
-    decision = _micro_scenario("trade-response-reject-leader-red-05")["decision_point"]
-    assert _legal_moves(decision)["no_trade"]["action"] == "reject_trade"
+        _legal_moves(load_micro_scenario(scenario)["decision_point"])
+    trade = load_micro_scenario("trade-response-reject-leader-red-05")["decision_point"]
+    assert _legal_moves(trade)["no_trade"]["action"] == "reject_trade"
+    bids = _legal_moves(_example("auction"))
+    assert bids["auction_aggressive"]["args"]["bid_amount"] > bids["cash_conservative"]["args"]["bid_amount"]
 
 
 def test_baseline_runner_replays_auctions_and_mortgages_without_a_provider() -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
@@ -254,37 +255,8 @@ def _verify_rows(
     except Exception as exc:  # pragma: no cover - defensive report path
         return _failed_reports(context, str(exc))
 
-    finished_at = datetime.now(timezone.utc).isoformat()
-    state_report = _build_stream_report(
-        context,
-        report_kind="state",
-        version_key="state_replay_report_version",
-        version=STATE_REPLAY_REPORT_VERSION,
-        comparison_scope="engine_state_relevant_events",
-        original_events=original_events,
-        replayed_events=replayed_events,
-        original_lines=_state_event_lines(original_events),
-        replay_lines=_state_event_lines(replayed_events),
-        finished_at=finished_at,
-        excluded_event_types=sorted(STATE_REPLAY_EXCLUDED_EVENT_TYPES),
-        canonicalization=STATE_REPLAY_CANONICALIZATION,
-    )
-    artifact_report = _build_stream_report(
-        context,
-        report_kind="artifact",
-        version_key="artifact_replay_report_version",
-        version=ARTIFACT_REPLAY_REPORT_VERSION,
-        comparison_scope="full_event_artifact_stream",
-        original_events=original_events,
-        replayed_events=replayed_events,
-        original_lines=canonical_event_lines(original_events),
-        replay_lines=canonical_event_lines(replayed_events),
-        finished_at=finished_at,
-        excluded_event_types=[],
-        canonicalization=ARTIFACT_REPLAY_CANONICALIZATION,
-    )
-    replay_report = _build_aggregate_replay_report(context, state_report, artifact_report, finished_at)
-    if replay_report["status"] == "passed":
+    reports = _reports(context, streams=(original_events, replayed_events))
+    if reports["replay_report"]["status"] == "passed":
         # Preserve event diffs when the streams diverge. A custom sink can keep
         # checkpoints elsewhere, but a completed local run needs a matching ending.
         try:
@@ -293,11 +265,7 @@ def _verify_rows(
             return _failed_reports(context, str(exc))
         if require_terminal and not found:
             return _failed_reports(context, "Missing terminal snapshot")
-    return {
-        "replay_report": replay_report,
-        "state_replay_report": state_report,
-        "artifact_replay_report": artifact_report,
-    }
+    return reports
 
 
 def _replay_context(
@@ -331,147 +299,98 @@ def _replay_context(
 
 
 def _failed_reports(
-    context: dict[str, Any],
-    error: str,
-    *,
-    decision_id_mismatch: bool = False,
+    context: dict[str, Any], error: str, *, decision_id_mismatch: bool = False,
 ) -> dict[str, dict[str, Any]]:
+    return _reports({**context, "decision_id_mismatch": decision_id_mismatch}, error=error)
+
+
+def _reports(
+    context: dict[str, Any],
+    *,
+    streams: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    error: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Use the same schema for completed comparisons and failures before comparison."""
     finished_at = datetime.now(timezone.utc).isoformat()
-    failed_context = {
-        **context,
-        "decision_id_mismatch": decision_id_mismatch,
-    }
-    state_report = _failed_stream_report(
-        failed_context,
-        report_kind="state",
-        version_key="state_replay_report_version",
-        version=STATE_REPLAY_REPORT_VERSION,
-        comparison_scope="engine_state_relevant_events",
-        finished_at=finished_at,
-        error=error,
-        excluded_event_types=sorted(STATE_REPLAY_EXCLUDED_EVENT_TYPES),
-        canonicalization=STATE_REPLAY_CANONICALIZATION,
-    )
-    artifact_report = _failed_stream_report(
-        failed_context,
-        report_kind="artifact",
-        version_key="artifact_replay_report_version",
-        version=ARTIFACT_REPLAY_REPORT_VERSION,
-        comparison_scope="full_event_artifact_stream",
-        finished_at=finished_at,
-        error=error,
-        excluded_event_types=[],
-        canonicalization=ARTIFACT_REPLAY_CANONICALIZATION,
-    )
-    replay_report = _build_aggregate_replay_report(failed_context, state_report, artifact_report, finished_at)
+
+    def stream_report(kind: str) -> dict[str, Any]:
+        state = kind == "state"
+        report = {
+            "schema_version": "v1",
+            f"{kind}_replay_report_version": STATE_REPLAY_REPORT_VERSION if state else ARTIFACT_REPLAY_REPORT_VERSION,
+            "run_id": context["run_id"],
+            "report_kind": kind,
+            "comparison_scope": "engine_state_relevant_events" if state else "full_event_artifact_stream",
+            "canonicalization": STATE_REPLAY_CANONICALIZATION if state else ARTIFACT_REPLAY_CANONICALIZATION,
+            "attempted": context["attempted"],
+            "status": "failed",
+            "started_at": context["started_at"],
+            "finished_at": finished_at,
+            "original_event_count": context["original_event_count"],
+            "replay_event_count": None,
+            "original_compared_event_count": None,
+            "replay_compared_event_count": None,
+            "original_canonical_hash": None,
+            "replay_canonical_hash": None,
+            "first_mismatch_index": None,
+            "first_mismatch_original_event": None,
+            "first_mismatch_replay_event": None,
+            "missing_actions": context["missing_actions"],
+            "extra_actions": context["extra_actions"],
+            "missing_events": None,
+            "extra_events": None,
+            "decision_id_mismatch": context["decision_id_mismatch"],
+            "error": error,
+            "excluded_event_types": sorted(STATE_REPLAY_EXCLUDED_EVENT_TYPES) if state else [],
+            "run_config_used": context["run_config_used"],
+        }
+        if streams is not None:
+            report.update(_compare_streams(*streams, state=state))
+        return report
+
+    state_report = stream_report("state")
+    artifact_report = stream_report("artifact")
     return {
-        "replay_report": replay_report,
+        "replay_report": _build_aggregate_replay_report(context, state_report, artifact_report, finished_at),
         "state_replay_report": state_report,
         "artifact_replay_report": artifact_report,
     }
 
 
-def _failed_stream_report(
-    context: dict[str, Any],
-    *,
-    report_kind: str,
-    version_key: str,
-    version: str,
-    comparison_scope: str,
-    finished_at: str,
-    error: str,
-    excluded_event_types: list[str],
-    canonicalization: str,
+def _compare_streams(
+    original: list[dict[str, Any]], replayed: list[dict[str, Any]], *, state: bool,
 ) -> dict[str, Any]:
+    # Compare normalized rows but retain the unmodified evidence in mismatch reports.
+    def compared(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [e for e in events if e["type"] not in STATE_REPLAY_EXCLUDED_EVENT_TYPES] if state else events
+
+    left, right = compared(original), compared(replayed)
+    before = canonical_event_lines(_state_events(left) if state else left)
+    after = canonical_event_lines(_state_events(right) if state else right)
+    mismatch = _first_mismatch(before, after)
+    delta = len(before) - len(after)
     return {
-        "schema_version": "v1",
-        version_key: version,
-        "run_id": context["run_id"],
-        "report_kind": report_kind,
-        "comparison_scope": comparison_scope,
-        "canonicalization": canonicalization,
-        "attempted": context["attempted"],
-        "status": "failed",
-        "started_at": context["started_at"],
-        "finished_at": finished_at,
-        "original_event_count": context["original_event_count"],
-        "replay_event_count": None,
-        "original_compared_event_count": None,
-        "replay_compared_event_count": None,
-        "original_canonical_hash": None,
-        "replay_canonical_hash": None,
-        "first_mismatch_index": None,
-        "first_mismatch_original_event": None,
-        "first_mismatch_replay_event": None,
-        "missing_actions": context["missing_actions"],
-        "extra_actions": context["extra_actions"],
-        "missing_events": None,
-        "extra_events": None,
-        "decision_id_mismatch": context["decision_id_mismatch"],
-        "error": error,
-        "excluded_event_types": excluded_event_types,
-        "run_config_used": context["run_config_used"],
+        "status": "passed" if mismatch is None else "failed",
+        "replay_event_count": len(replayed),
+        "original_compared_event_count": len(before),
+        "replay_compared_event_count": len(after),
+        "original_canonical_hash": _hash_lines(before),
+        "replay_canonical_hash": _hash_lines(after),
+        "first_mismatch_index": mismatch,
+        "first_mismatch_original_event": left[mismatch] if mismatch is not None and mismatch < len(left) else None,
+        "first_mismatch_replay_event": right[mismatch] if mismatch is not None and mismatch < len(right) else None,
+        "missing_events": max(delta, 0),
+        "extra_events": max(-delta, 0),
     }
 
 
-def _build_stream_report(
-    context: dict[str, Any],
-    *,
-    report_kind: str,
-    version_key: str,
-    version: str,
-    comparison_scope: str,
-    original_events: list[dict[str, Any]],
-    replayed_events: list[dict[str, Any]],
-    original_lines: list[str],
-    replay_lines: list[str],
-    finished_at: str,
-    excluded_event_types: list[str],
-    canonicalization: str,
-) -> dict[str, Any]:
-    first_mismatch = _first_mismatch(original_lines, replay_lines)
-    missing_events, extra_events = _event_count_delta(len(original_lines), len(replay_lines))
-    report: dict[str, Any] = {
-        "schema_version": "v1",
-        version_key: version,
-        "run_id": context["run_id"],
-        "report_kind": report_kind,
-        "comparison_scope": comparison_scope,
-        "canonicalization": canonicalization,
-        "attempted": True,
-        "status": "passed" if first_mismatch is None else "failed",
-        "started_at": context["started_at"],
-        "finished_at": finished_at,
-        "original_event_count": len(original_events),
-        "replay_event_count": len(replayed_events),
-        "original_compared_event_count": len(original_lines),
-        "replay_compared_event_count": len(replay_lines),
-        "original_canonical_hash": _hash_lines(original_lines),
-        "replay_canonical_hash": _hash_lines(replay_lines),
-        "first_mismatch_index": first_mismatch,
-        "first_mismatch_original_event": None,
-        "first_mismatch_replay_event": None,
-        "missing_actions": context["missing_actions"],
-        "extra_actions": context["extra_actions"],
-        "missing_events": missing_events,
-        "extra_events": extra_events,
-        "decision_id_mismatch": context["decision_id_mismatch"],
-        "error": None,
-        "excluded_event_types": excluded_event_types,
-        "run_config_used": context["run_config_used"],
-    }
-    if first_mismatch is not None:
-        report["first_mismatch_original_event"] = _event_for_compared_index(
-            original_events,
-            first_mismatch,
-            excluded_event_types=excluded_event_types,
-        )
-        report["first_mismatch_replay_event"] = _event_for_compared_index(
-            replayed_events,
-            first_mismatch,
-            excluded_event_types=excluded_event_types,
-        )
-    return report
+def _state_events(events: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    for index, event in enumerate(events):
+        normalized = event.copy()
+        for field in ("event_id", "seq", "ts_ms"):
+            normalized.pop(field, None)
+        normalized["state_event_index"] = index
+        yield normalized
 
 
 def _build_aggregate_replay_report(
@@ -543,43 +462,6 @@ def _build_aggregate_replay_report(
     }
 
 
-def _event_count_delta(original_count: int, replay_count: int) -> tuple[int, int]:
-    if original_count > replay_count:
-        return original_count - replay_count, 0
-    if replay_count > original_count:
-        return 0, replay_count - original_count
-    return 0, 0
-
-
-def _state_event_lines(events: list[dict[str, Any]]) -> list[str]:
-    return canonical_event_lines(_state_replay_events(events))
-
-
-def _state_replay_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    state_events: list[dict[str, Any]] = []
-    for event in events:
-        if event.get("type") in STATE_REPLAY_EXCLUDED_EVENT_TYPES:
-            continue
-        normalized = dict(event)
-        normalized.pop("event_id", None)
-        normalized.pop("seq", None)
-        normalized.pop("ts_ms", None)
-        normalized["state_event_index"] = len(state_events)
-        state_events.append(normalized)
-    return state_events
-
-
-def _event_for_compared_index(
-    events: list[dict[str, Any]],
-    compared_index: int,
-    *,
-    excluded_event_types: list[str],
-) -> dict[str, Any] | None:
-    excluded = set(excluded_event_types)
-    filtered = [event for event in events if event.get("type") not in excluded]
-    return filtered[compared_index] if compared_index < len(filtered) else None
-
-
 def _build_event_hashes(events: list[dict[str, Any]], report: dict[str, Any]) -> dict[str, Any]:
     canonical_lines = canonical_event_lines(events)
     return {
@@ -593,9 +475,9 @@ def _build_event_hashes(events: list[dict[str, Any]], report: dict[str, Any]) ->
         "events": [
             {
                 "index": index,
-                "seq": events[index].get("seq") if index < len(events) else None,
-                "event_id": events[index].get("event_id") if index < len(events) else None,
-                "type": events[index].get("type") if index < len(events) else None,
+                "seq": events[index].get("seq"),
+                "event_id": events[index].get("event_id"),
+                "type": events[index].get("type"),
                 "canonical_sha256": hashlib.sha256(line.encode("utf-8")).hexdigest(),
             }
             for index, line in enumerate(canonical_lines)
@@ -625,9 +507,9 @@ def _build_replay_diff(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_replay_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {
+def _build_replay_steps(events: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    for index, event in enumerate(events):
+        yield {
             "schema_version": "v1",
             "step_index": index,
             "run_id": event.get("run_id"),
@@ -643,33 +525,27 @@ def _build_replay_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "is_major": str(event.get("type")) in MAJOR_EVENT_TYPES,
             "event": event,
         }
-        for index, event in enumerate(events)
-    ]
 
 
-def _build_replay_flags(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    flags: list[dict[str, Any]] = []
+def _build_replay_flags(events: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     for index, event in enumerate(events):
         event_type = str(event.get("type"))
         if event_type not in MAJOR_EVENT_TYPES:
             continue
-        flags.append(
-            {
-                "schema_version": "v1",
-                "flag_id": f"flag-{index:06d}",
-                "run_id": event.get("run_id"),
-                "step_index": index,
-                "seq": event.get("seq"),
-                "turn_index": event.get("turn_index"),
-                "event_id": event.get("event_id"),
-                "event_type": event_type,
-                "decision_id": _event_decision_id(event),
-                "category": _flag_category(event_type),
-                "severity": _flag_severity(event_type),
-                "summary": _flag_summary(event),
-            }
-        )
-    return flags
+        yield {
+            "schema_version": "v1",
+            "flag_id": f"flag-{index:06d}",
+            "run_id": event.get("run_id"),
+            "step_index": index,
+            "seq": event.get("seq"),
+            "turn_index": event.get("turn_index"),
+            "event_id": event.get("event_id"),
+            "event_type": event_type,
+            "decision_id": _event_decision_id(event),
+            "category": _flag_category(event_type),
+            "severity": _flag_severity(event_type),
+            "summary": _flag_summary(event),
+        }
 
 
 def _build_replay_navigation(events: list[dict[str, Any]]) -> dict[str, Any]:

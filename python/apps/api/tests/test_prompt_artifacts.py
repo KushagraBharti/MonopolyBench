@@ -4,11 +4,11 @@ import json
 import pytest
 from runner_scripts import Script, engine, roster, runner, tool, validator
 
-from monopoly_api.prompting import (
+from monopoly_arena import OpenRouterResult, build_single_player_config
+from monopoly_arena.prompting import (
     PromptMemory, build_compact_decision, build_openrouter_tools,
     build_prompt_bundle, build_space_key_by_index,
 )
-from monopoly_arena import OpenRouterResult, build_single_player_config
 from monopoly_engine import load_jsonl
 from monopoly_telemetry import init_run_files
 

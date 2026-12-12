@@ -48,26 +48,21 @@ def load_model_roster_registry(path: Path | str | None = None) -> dict[str, Any]
 
 def validate_seed_registry(payload: dict[str, Any]) -> None:
     _validate_schema(payload, f"{RESEARCH_SCHEMA_ID}#/$defs/seedRegistry")
-    _assert_prompt_pipeline_unchanged(payload, "seed registry")
-    cohorts = _dict(payload.get("cohorts"))
+    cohorts = payload["cohorts"]
     for cohort_key, cohort in cohorts.items():
-        if not isinstance(cohort, dict):
-            raise ValueError(f"Seed cohort '{cohort_key}' must be an object.")
-        cohort_id = str(cohort.get("cohort_id") or "")
+        cohort_id = cohort["cohort_id"]
         if cohort_key != cohort_id:
             raise ValueError(f"Seed cohort key '{cohort_key}' does not match cohort_id '{cohort_id}'.")
         seen: set[int] = set()
-        for entry in _list(cohort.get("seeds")):
-            if not isinstance(entry, dict):
-                raise ValueError(f"Seed cohort '{cohort_key}' contains a non-object seed entry.")
-            seed_value = entry.get("seed")
-            if not isinstance(seed_value, int):
+        for entry in cohort["seeds"]:
+            # JSON Schema accepts integral floats. The engine requires integer seeds.
+            seed = entry["seed"]
+            if not isinstance(seed, int):
                 raise ValueError(f"Seed cohort '{cohort_key}' contains a non-integer seed.")
-            seed = int(seed_value)
             if seed in seen:
                 raise ValueError(f"Seed cohort '{cohort_key}' contains duplicate seed {seed}.")
             seen.add(seed)
-        for source_cohort in _list(cohort.get("source_cohorts")):
+        for source_cohort in cohort.get("source_cohorts", []):
             if source_cohort not in cohorts:
                 raise ValueError(
                     f"Seed cohort '{cohort_key}' references unknown source cohort '{source_cohort}'."
@@ -76,13 +71,10 @@ def validate_seed_registry(payload: dict[str, Any]) -> None:
 
 def validate_model_roster_registry(payload: dict[str, Any]) -> None:
     _validate_schema(payload, f"{RESEARCH_SCHEMA_ID}#/$defs/modelRosterRegistry")
-    _assert_prompt_pipeline_unchanged(payload, "model roster registry")
-    actors = _dict(payload.get("actors"))
-    rosters = _dict(payload.get("rosters"))
+    actors = payload["actors"]
+    rosters = payload["rosters"]
     for actor_key, actor in actors.items():
-        if not isinstance(actor, dict):
-            raise ValueError(f"Actor '{actor_key}' must be an object.")
-        actor_id = str(actor.get("actor_id") or "")
+        actor_id = actor["actor_id"]
         if actor_key != actor_id:
             raise ValueError(f"Actor key '{actor_key}' does not match actor_id '{actor_id}'.")
         actor_type = actor.get("actor_type")
@@ -91,12 +83,10 @@ def validate_model_roster_registry(payload: dict[str, Any]) -> None:
         if actor_type == "baseline" and not actor.get("baseline_id"):
             raise ValueError(f"Baseline actor '{actor_key}' must define baseline_id.")
     for roster_key, roster in rosters.items():
-        if not isinstance(roster, dict):
-            raise ValueError(f"Roster '{roster_key}' must be an object.")
-        roster_id = str(roster.get("roster_id") or "")
+        roster_id = roster["roster_id"]
         if roster_key != roster_id:
             raise ValueError(f"Roster key '{roster_key}' does not match roster_id '{roster_id}'.")
-        actor_ids = _list(roster.get("actor_ids"))
+        actor_ids = roster["actor_ids"]
         if len(actor_ids) != EXPECTED_LONG_HORIZON_PLAYERS:
             raise ValueError(
                 f"Roster '{roster_key}' must define exactly {EXPECTED_LONG_HORIZON_PLAYERS} actors."
@@ -109,7 +99,6 @@ def validate_model_roster_registry(payload: dict[str, Any]) -> None:
 def validate_campaign_config(payload: dict[str, Any]) -> None:
     definition = "campaignConfigV2" if payload.get("campaign_config_version") == "long_horizon_campaign_config_v2" else "campaignConfig"
     _validate_schema(payload, f"{RESEARCH_SCHEMA_ID}#/$defs/{definition}")
-    _assert_prompt_pipeline_unchanged(payload, "campaign config")
 
 
 def get_seed_cohort(
@@ -120,7 +109,7 @@ def get_seed_cohort(
         registry = load_seed_registry()
     else:
         validate_seed_registry(registry)
-    cohorts = _dict(registry.get("cohorts"))
+    cohorts = registry["cohorts"]
     cohort = cohorts.get(cohort_id)
     if not isinstance(cohort, dict):
         raise KeyError(f"Unknown seed cohort '{cohort_id}'.")
@@ -137,14 +126,13 @@ def get_model_roster(
         registry = load_model_roster_registry()
     else:
         validate_model_roster_registry(registry)
-    rosters = _dict(registry.get("rosters"))
-    actors_by_id = _dict(registry.get("actors"))
+    rosters = registry["rosters"]
+    actors_by_id = registry["actors"]
     roster = rosters.get(roster_id)
     if not isinstance(roster, dict):
         raise KeyError(f"Unknown model roster '{roster_id}'.")
-    actor_ids = [str(actor_id) for actor_id in _list(roster.get("actor_ids"))]
-    actors = [deepcopy(actors_by_id[actor_id]) for actor_id in actor_ids]
-    disabled = [str(actor.get("actor_id")) for actor in actors if not bool(actor.get("enabled"))]
+    actors = [deepcopy(actors_by_id[actor_id]) for actor_id in roster["actor_ids"]]
+    disabled = [actor["actor_id"] for actor in actors if not actor["enabled"]]
     if disabled and not include_disabled:
         raise ValueError(
             f"Roster '{roster_id}' includes disabled actors: {', '.join(disabled)}. "
@@ -168,22 +156,8 @@ def _validate_schema(payload: dict[str, Any], schema_ref: str) -> None:
         raise ValueError(f"{schema_ref} validation failed at {path}: {error.message}") from error
 
 
-def _assert_prompt_pipeline_unchanged(payload: dict[str, Any], label: str) -> None:
-    marker = payload.get("prompt_pipeline")
-    if not isinstance(marker, dict) or marker.get("status") != "unchanged":
-        raise ValueError(f"{label} must declare prompt_pipeline.status='unchanged'.")
-
-
 def _read_json(path: Path) -> dict[str, Any]:
     parsed = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(parsed, dict):
         raise ValueError(f"{path} must contain a JSON object.")
     return parsed
-
-
-def _dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _list(value: Any) -> list[Any]:
-    return value if isinstance(value, list) else []

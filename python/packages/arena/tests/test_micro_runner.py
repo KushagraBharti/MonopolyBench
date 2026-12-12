@@ -43,8 +43,9 @@ def test_standalone_runner_screens_the_reference_before_a_provider_call(tmp_path
 
 
 def test_post_turn_rejects_multiple_calls_then_accepts_one_mortgage_without_end_turn(tmp_path):
-    mortgage = tool("mortgage_property", space_key="READING_RAILROAD")
-    runner, router, files = standalone(tmp_path, "build-dark-blue-hotel-fame-trap-20", [mortgage, tool("end_turn")], [mortgage])
+    scenario_id = "build-dark-blue-hotel-fame-trap-20"
+    mortgage = tool("mortgage_property", space_key="Reading Railroad")
+    runner, router, files = standalone(tmp_path, scenario_id, [mortgage, tool("end_turn")], [mortgage])
     result = asyncio.run(runner.run())
     outcome = result["outcome"]
     assert len(router.calls) == 2 and outcome.retry_used and not outcome.fallback_used
@@ -56,6 +57,27 @@ def test_post_turn_rejects_multiple_calls_then_accepts_one_mortgage_without_end_
     assert outcome.sequence_meta["parsed_tool_calls_count"] == 1
     retry = files.prompts_dir / f"decision_{result['decision']['decision_id']}_retry1_parsed.json"
     assert json.loads(retry.read_bytes())["final_action"] == outcome.action
+
+    summary = json.loads(files.summary_path.read_bytes())
+    assert summary == result["summary"] and summary["mode"] == "micro"
+    assert summary["scenario_id"] == scenario_id
+    assert json.loads((files.run_dir / "scenario.json").read_bytes()) == result["scenario"]
+    snapshot = files.snapshots_dir / f"turn_{result['decision']['turn_index']:04d}.json"
+    assert json.loads(snapshot.read_bytes()) == result["decision"]["state"]
+    started, resolved = map(json.loads, files.decisions_path.read_bytes().splitlines())
+    assert started["decision_id"] == resolved["decision_id"] == result["decision"]["decision_id"]
+    action = json.loads(files.actions_path.read_bytes())
+    assert started["phase"] == "decision_started" and resolved["phase"] == "decision_resolved"
+    assert action["action"] == summary["result"]["final_action"] == outcome.action
+    assert not summary["result"]["fallback_used"] and summary["result"]["retry_used"]
+    prefix = "decision_" + started["decision_id"]
+    assert (files.prompts_dir / (prefix + "_user.json")).is_file()
+    assert (files.prompts_dir / (prefix + "_parsed.json")).is_file()
+    assert (files.quality_dir / (prefix + "_request.txt")).is_file()
+    assert files.usage_path.is_file()
+    with pytest.raises(FileExistsError):
+        asyncio.run(runner.run())
+    assert len(router.calls) == 2
 
 
 def test_trade_propose_focus_handles_non_dict_post_turn_and_options():
@@ -78,28 +100,3 @@ def test_shared_decision_resolver_uses_deterministic_fallback_after_second_failu
     current_bid = result["decision"]["state"]["auction"]["current_high_bid"]
     assert outcome.action["args"] == {"bid_amount": current_bid + 1}
     assert outcome.action["private_thought"] == "fallback"
-
-
-def test_micro_runner_writes_isolated_artifacts(tmp_path):
-    scenario_id = "buy-or-auction-vermont-light-blue-tempo-01"
-    runner, router, files = standalone(tmp_path, scenario_id, [tool("buy_property")])
-    result = asyncio.run(runner.run())
-    summary = json.loads(files.summary_path.read_bytes())
-    assert summary == result["summary"] and summary["mode"] == "micro"
-    assert summary["scenario_id"] == scenario_id
-    assert json.loads((files.run_dir / "scenario.json").read_bytes()) == result["scenario"]
-    snapshot = files.snapshots_dir / f"turn_{result['decision']['turn_index']:04d}.json"
-    assert json.loads(snapshot.read_bytes()) == result["decision"]["state"]
-    started, resolved = map(json.loads, files.decisions_path.read_bytes().splitlines())
-    action = json.loads(files.actions_path.read_bytes())
-    assert started["phase"] == "decision_started" and resolved["phase"] == "decision_resolved"
-    assert action["action"] == summary["result"]["final_action"] and action["action"]["action"] == "buy_property"
-    assert not summary["result"]["fallback_used"] and not summary["result"]["retry_used"]
-    prefix = "decision_" + started["decision_id"]
-    assert (files.prompts_dir / (prefix + "_user.json")).is_file()
-    assert (files.prompts_dir / (prefix + "_parsed.json")).is_file()
-    assert (files.quality_dir / (prefix + "_request.txt")).is_file()
-    assert files.usage_path.is_file()
-    with pytest.raises(FileExistsError):
-        asyncio.run(runner.run())
-    assert len(router.calls) == 1

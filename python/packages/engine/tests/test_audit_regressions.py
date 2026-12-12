@@ -98,6 +98,10 @@ def test_invalid_build_or_sale_cannot_consume_the_pending_action():
             assert game.validate_action_for_decision(invalid)
             with pytest.raises(ValueError):
                 game.apply_action(invalid)
+    # A balanced final group cannot excuse consecutive purchases on one deed.
+    uneven = [{"space_key": SPACE_KEY_BY_INDEX[i], "kind": "HOUSE", "count": 2} for i in (1, 3)]
+    with pytest.raises(ValueError, match="Uneven intermediate"):
+        game.apply_action(action(decision, "build_houses_or_hotel", build_plan=uneven))
     assert game.get_snapshot() == snapshot
     _, events, _, _ = game.apply_action(action(decision, "end_turn"))
     assert events[0]["type"] == "LLM_DECISION_RESPONSE"

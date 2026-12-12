@@ -1,5 +1,5 @@
 import { getApiBaseUrl, readOnlyCloud } from './ws.ts'
-import type { LegalAction, MicroCatalog, MicroLeaderboard, MicroResult, MicroRunReview, MicroScenario, MicroSuite } from '@/net/contracts'
+import type { MicroCatalog, MicroLeaderboard, MicroResult, MicroRunReview, MicroScenario, MicroSuite } from '@/net/contracts'
 import { readJson } from './http.ts'
 
 type MicroAction = MicroResult['outcome']['action']
@@ -48,8 +48,8 @@ export const fetchMicroCatalog = async (apiBase = getApiBaseUrl(), signal?: Abor
 }
 
 // Older servers send the result without the optional review fields.
-export async function fetchMicroRun(runId: string, signal: AbortSignal) {
-  const response = await fetch(`${getApiBaseUrl()}/micro/runs/${encodeURIComponent(runId)}`, { signal })
+async function fetchMicroRun(runId: string, signal: AbortSignal, apiBase = getApiBaseUrl()) {
+  const response = await fetch(`${apiBase}/micro/runs/${encodeURIComponent(runId)}`, { signal })
   const run = await readJson<SavedRun>(response)
   if (run.run_id !== runId || run.result.run_id !== runId) throw new Error('The server returned a different run.')
   return run
@@ -74,61 +74,39 @@ const post = (url: string, payload: ScenarioRequest | BatchRequest, signal?: Abo
     signal,
   })
 
+function validateResult(id: string, runId: string, result: MicroResult) {
+  if (!result || result.run_id !== runId || result.scenario_id !== id) {
+    throw new Error('The server returned a different scenario result.')
+  }
+}
+
 export async function runMicroScenario(payload: ScenarioRequest, apiBase = getApiBaseUrl()) {
   const run = await readJson<{ run_id: string; result: MicroResult; review?: MicroRunReview }>(
     await post(`${apiBase}/micro/run?view=review`, payload))
-  if (!run.result || run.result.run_id !== run.run_id || run.result.scenario_id !== payload.scenario_id) {
-    throw new Error('The server returned a different scenario result.')
-  }
+  validateResult(payload.scenario_id, run.run_id, run.result)
   return run
 }
 
 export const runMicroBatch = async (payload: BatchRequest, apiBase = getApiBaseUrl()): Promise<BatchResult> =>
   readJson(await post(`${apiBase}/micro/batches`, payload))
 
-type MicroStreamEvent =
-  | { event: 'status'; data: { state: string } }
-  | { event: 'llm_delta'; data: { type: string; text?: string; scenario_id?: string; model?: string | null } }
+type SharedEvent =
+  | { event: 'status'; data: { state: string; batch_id?: string; task_count?: number; wave_index?: number } }
+  | { event: 'llm_delta'; data: { type: string; text?: string; scenario_id?: string } }
+  | { event: 'batch_result'; data: BatchResult }
+  | { event: 'scenario_started'; data: { scenario_id: string } }
+  | { event: 'scenario_error'; data: { scenario_id: string; message?: string } }
+  | { event: 'scenario_result'; data: { scenario_id: string; action: MicroAction; score: MicroResult['score'] } }
+
+type WireEvent = SharedEvent
   | { event: 'result'; data: ScenarioResult }
   | { event: 'error'; data: { message?: string } }
 
-type MicroBatchStreamEvent =
-  | {
-      event: 'status'
-      data: {
-        state: string
-        batch_id?: string
-        scenario_count?: number
-        task_count?: number
-        parallel_limit?: number
-        wave_index?: number
-        wave_size?: number
-        wave_scenario_ids?: string[]
-        completed_count?: number
-      }
-    }
-  | { event: 'llm_delta'; data: { type: string; text?: string; scenario_id: string; model?: string | null } }
-  | { event: 'scenario_started'; data: { scenario_id: string; model?: string | null } }
-  | {
-      event: 'scenario_result'
-      data: {
-        scenario_id: string
-        model: string
-        run_id: string
-        action: MicroAction
-        score: MicroResult['score']
-        retry_used: boolean
-        fallback_used: boolean
-        latency_ms?: number | null
-      }
-    }
-  | { event: 'batch_result'; data: BatchResult }
-  | { event: 'scenario_error'; data: { scenario_id?: string; model?: string | null; message?: string } }
-  | { event: 'error'; data: { message?: string; batch_id?: string } }
+export type MicroEvent = SharedEvent | { event: 'result'; data: MicroResult }
 
 // A transport chunk can cut a JSON string, a Unicode code point or a CRLF in half.
 // Keep one decoder and one unfinished block, even for long multi-scenario streams.
-async function* microEvents<T>(response: Response): AsyncGenerator<T> {
+async function* microEvents(response: Response): AsyncGenerator<WireEvent> {
   if (!response.ok) await readJson(response)
   if (!response.body) throw new Error('No stream received.')
   const reader = response.body.getReader()
@@ -144,7 +122,7 @@ async function* microEvents<T>(response: Response): AsyncGenerator<T> {
         const lines = block.split(/\r?\n/)
         const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim()
         const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n')
-        if (event && data) yield { event, data: JSON.parse(data) } as T
+        if (event && data) yield { event, data: JSON.parse(data) } as WireEvent
       }
       if (done) break
     }
@@ -155,59 +133,43 @@ async function* microEvents<T>(response: Response): AsyncGenerator<T> {
   }
 }
 
-export const runMicroScenarioStream = async (
-  payload: ScenarioRequest,
-  handlers: {
-    onDelta?: (event: Extract<MicroStreamEvent, { event: 'llm_delta' }>['data']) => void
-    onStatus?: (event: Extract<MicroStreamEvent, { event: 'status' }>['data']) => void
-    signal?: AbortSignal
-  } = {},
-  apiBase = getApiBaseUrl()
-): Promise<ScenarioResult> => {
-  const response = await post(`${apiBase}/micro/run/stream`, payload, handlers.signal)
-  for await (const { event, data } of microEvents<MicroStreamEvent>(response)) {
+// Both endpoints send progress followed by exactly one saved result. Stop there:
+// the optional trailing status can be lost even after a successful save.
+export async function* streamMicro(
+  payload: ScenarioRequest | BatchRequest, signal: AbortSignal, apiBase = getApiBaseUrl()
+): AsyncGenerator<MicroEvent> {
+  const id = 'scenario_id' in payload ? payload.scenario_id : undefined
+  const kind = id == null ? 'batches' : 'run'
+  const response = await post(`${apiBase}/micro/${kind}/stream`, payload, signal)
+  for await (const message of microEvents(response)) {
+    if (signal.aborted) return
+    const { event, data } = message
     switch (event) {
-      case 'llm_delta': handlers.onDelta?.(data); break
-      case 'status': handlers.onStatus?.(data); break
-      case 'result': return data
       case 'error': throw new Error(data.message || 'Micro stream failed.')
+      case 'result': {
+        if (!id) throw new Error('Unexpected single result in a batch.')
+        // Older servers only send a run ID.
+        const result = data.result ?? (await fetchMicroRun(data.run_id, signal, apiBase)).result
+        validateResult(id, data.run_id, result)
+        yield { event, data: result }
+        return
+      }
+      case 'batch_result':
+        if (id) throw new Error('Unexpected batch result in a single run.')
+        yield message
+        return
+      case 'llm_delta':
+        yield { event, data: { ...data, scenario_id: id ?? data.scenario_id } }
+        break
+      case 'status':
+        yield message
+        break
+      case 'scenario_started':
+      case 'scenario_result':
+      case 'scenario_error':
+        if (!id && data.scenario_id) yield message
+        break
     }
   }
   throw new Error('Micro stream ended without a result.')
-}
-
-export const runMicroBatchStream = async (
-  payload: BatchRequest,
-  handlers: {
-    onDelta?: (event: Extract<MicroBatchStreamEvent, { event: 'llm_delta' }>['data']) => void
-    onStatus?: (event: Extract<MicroBatchStreamEvent, { event: 'status' }>['data']) => void
-    onScenarioStarted?: (event: Extract<MicroBatchStreamEvent, { event: 'scenario_started' }>['data']) => void
-    onScenarioResult?: (event: Extract<MicroBatchStreamEvent, { event: 'scenario_result' }>['data']) => void
-    onScenarioError?: (event: Extract<MicroBatchStreamEvent, { event: 'scenario_error' }>['data']) => void
-    signal?: AbortSignal
-  } = {},
-  apiBase = getApiBaseUrl()
-): Promise<BatchResult> => {
-  const response = await post(`${apiBase}/micro/batches/stream`, payload, handlers.signal)
-  for await (const { event, data } of microEvents<MicroBatchStreamEvent>(response)) {
-    switch (event) {
-      case 'llm_delta': handlers.onDelta?.(data); break
-      case 'status': handlers.onStatus?.(data); break
-      case 'scenario_started': handlers.onScenarioStarted?.(data); break
-      case 'scenario_result': handlers.onScenarioResult?.(data); break
-      case 'scenario_error': handlers.onScenarioError?.(data); break
-      case 'batch_result': return data
-      case 'error': throw new Error(data.message || 'Micro batch stream failed.')
-    }
-  }
-  throw new Error('Micro batch stream ended without a result.')
-}
-
-export const legalActionArgKeys = (action: LegalAction): string[] => {
-  const schema = action.args_schema as { properties?: Record<string, unknown> }
-  const properties = schema.properties
-  if (!properties || typeof properties !== 'object') {
-    return []
-  }
-  return Object.keys(properties)
 }

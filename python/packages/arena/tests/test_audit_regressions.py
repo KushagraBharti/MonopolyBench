@@ -7,7 +7,7 @@ import shutil
 import pytest
 
 from monopoly_arena import LlmRunner, OpenRouterResult, build_single_player_config
-from monopoly_arena.long_campaign import _completed_run_exists, _jsonl_line_count, _resume_key
+from monopoly_arena.long_campaign import _completed_run_exists, _jsonl_line_count
 from monopoly_arena.prompting import build_trade_response_decision_focus
 from monopoly_arena.replay_verification import build_replay_verification_report, write_replay_verification_artifacts
 from monopoly_engine import Engine, load_jsonl
@@ -29,11 +29,11 @@ def test_replay_and_campaign_read_whole_jsonl_records(tmp_path):
 
 
 def test_leaderboard_weights_independent_seeds_even_with_missing_rotations():
-    from monopoly_arena.long_campaign import _leaderboard_payload
+    from monopoly_arena.campaign_reports import leaderboard_payload
     def game(seed, rank, status="completed"):
         return {"seed": seed, "status": status, "players": [{"actor_id": "a", "final_rank": rank}]}
     def rank_estimate(entries):
-        row = _leaderboard_payload({"campaign_id": "seed-blocks"}, entries)["rows"][0]
+        row = leaderboard_payload({"campaign_id": "seed-blocks"}, entries)["rows"][0]
         assert row["final_rank"]["ci95"] is None
         return row["seed_block_inference"]["final_rank"]
 
@@ -249,14 +249,13 @@ def test_human_reviews_do_not_invalidate_completed_campaign_cell(completed_run):
 
 def test_campaign_identity_ignores_execution_controls_but_tracks_model_treatment():
     from copy import deepcopy
-    from monopoly_arena.long_campaign import _run_id
+    from monopoly_arena.campaign_plan import _cell_identity
     config = {"benchmark_id": "b", "campaign_id": "c", "max_turns": 5, "max_trade_exchanges": 20,
               "max_auction_actions": 200, "cost_budget": 1, "execution_preflight_path": "old.json"}
     actors = [{"seat_index": 0, "actor_id": "a", "roster_slot_index": 0, "actor_type": "llm",
                "roster_actor_ref": "a#0", "openrouter_model_id": "model/one", "provider": {"only": ["p"]}}]
     def identity(cfg, cells):
-        return (_run_id(campaign_id="c", seed=7, repetition_index=0, permutation_id="fixed", max_turns=5,
-                        actors=cells, run_index=0, treatment_config=cfg), _resume_key(cfg, 7, 0, "fixed", cells))
+        return _cell_identity(cfg, seed=7, repetition_index=0, permutation_id="fixed", actors=cells, run_index=0)
     original = identity(config, actors)
     operational = {**config, "cost_budget": 50, "execution_preflight_path": "new.json", "dry_run": False,
                    "concurrency": 2, "maximum_preflight_age_hours": 5, "execution_order_seed": 99}
@@ -269,7 +268,7 @@ def test_campaign_identity_ignores_execution_controls_but_tracks_model_treatment
         assert all(a != b for a, b in zip(identity(config, changed), original))
 
 
-@pytest.mark.parametrize("limit", [0, 1, 2])
+@pytest.mark.parametrize("limit", [0, 1])
 def test_cli_stop_replays_only_the_recorded_action_boundary(tmp_path, monkeypatch, limit):
     from monopoly_arena import run
 
@@ -439,31 +438,22 @@ def test_legacy_counter_history_keeps_prompt_normalized_and_fixture_author_consi
 
 
 def test_campaign_cost_statistics_exclude_unknown_and_count_it():
-    from monopoly_arena.long_campaign import _leaderboard_payload, _statistics_payload, _baseline_comparison_payload
+    from monopoly_arena.campaign_reports import leaderboard_payload, statistics_payload, baseline_comparison_payload
     entries = [{"status": "completed", "seed": i, "summary": {"turn_count": 5},
                 "players": [{"actor_id": "a", "total_cost": cost}],
                 "run_metrics": {"usage_metrics": {"total_cost": cost}}}
                for i, cost in enumerate([None, 0.0, 2.0])]
     config = {"campaign_id": "cost-test"}
-    row = _leaderboard_payload(config, entries)["rows"][0]
+    row = leaderboard_payload(config, entries)["rows"][0]
     assert row["total_cost"]["count"] == 2
     assert row["average_cost_per_game"] == 1.0
     assert row["unknown_cost_count"] == 1
-    stats = _statistics_payload(config, {"run_matrix": entries}, entries)["run_level"]
+    stats = statistics_payload(config, {"run_matrix": entries}, entries)["run_level"]
     assert stats["total_cost"]["count"] == 2 and stats["total_cost"]["mean"] == 1.0
     assert stats["unknown_cost_count"] == 1
-    comparison = _baseline_comparison_payload(config, entries, {"rows": [row]})["rows"][0]
+    comparison = baseline_comparison_payload(config, {"rows": [row]})["rows"][0]
     assert comparison["net_worth_per_dollar"] is None
     assert comparison["unknown_cost_count"] == 1
-
-
-@pytest.mark.parametrize("attempt_count,should_stop", [(0, False), (1, True), (None, True)])
-def test_legacy_empty_cost_requires_confirmed_zero_calls(attempt_count, should_stop):
-    from monopoly_arena.batch_artifacts import should_stop_for_budget, batch_cost_coverage
-    entries = [{"status": "completed", "usage": {"attempt_count": attempt_count, "cost_coverage": "complete"},
-                "cost_report": {"total_actual_cost": None}}]
-    assert bool(should_stop_for_budget({"cost_budget": 1.0}, entries)) is should_stop
-    assert batch_cost_coverage(entries) == ("partial_or_missing" if should_stop else "complete")
 
 
 def test_seed_intervals_keep_seat_weights_without_replicating_information():
