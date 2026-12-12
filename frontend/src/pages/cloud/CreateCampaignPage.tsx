@@ -24,11 +24,15 @@ export function CreateCampaignPage() {
   const step = preparation ? 'review' : 'setup'
   const name = setup.name.trim()
 
-  function review(e: FormEvent) {
+  function review(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const budget = parseBudget(setup.budget)
     const problem = !name ? 'Give the campaign a name.' : gamesProblem(setup.games) || budget.problem
-    if (problem) return setError(problem)
+    if (problem) {
+      setError(problem)
+      e.currentTarget.querySelector<HTMLInputElement>('input:invalid, input[aria-invalid="true"]')?.focus()
+      return
+    }
     const request: CampaignPrepareRequest = { name, seed_blocks: setup.games / 4, concurrency: setup.concurrency, cost_budget: budget.value }
     void prepare(request, p => p.config && (p.config.cost_budget ?? null) === budget.value
       && Array.isArray(p.readiness?.reasons) && Array.isArray(p.cells) && p.cells.length === setup.games
@@ -59,11 +63,12 @@ export function CreateCampaignPage() {
   </Shell>
 }
 
-function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; onChange: (s: Setup) => void; onSubmit: (e: FormEvent) => void; busy: boolean; error: string }) {
+function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; onChange: (s: Setup) => void; onSubmit: (e: FormEvent<HTMLFormElement>) => void; busy: boolean; error: string }) {
   const ids = useId()
   // Typing the 4 in 48 must not change the selected radio to the 4-game preset.
   const [custom, setCustom] = useState(!GAME_PRESETS.includes(setup.games))
   const gameIssue = gamesProblem(setup.games)
+  const budget = parseBudget(setup.budget)
   return <div className="cb-wizard-grid">
     <form onSubmit={onSubmit} noValidate><fieldset className="cb-form" disabled={busy}>
       <div className="cb-field">
@@ -86,7 +91,7 @@ function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; o
         </div>
         {custom ? <div className="cb-inline-field">
           <label htmlFor={`${ids}-games`}>Games</label>
-          <input id={`${ids}-games`} className="cb-input cb-input-short" type="number" inputMode="numeric" min={4} max={MAX_GAMES} step={4} value={Number.isFinite(setup.games) ? setup.games : ''} aria-invalid={Boolean(gameIssue) || undefined} aria-describedby={`${ids}-games-error`} onChange={e => onChange({ ...setup, games: e.target.valueAsNumber })} />
+          <input id={`${ids}-games`} className="cb-input cb-input-short" required type="number" inputMode="numeric" min={4} max={MAX_GAMES} step={4} value={Number.isFinite(setup.games) ? setup.games : ''} aria-invalid={Boolean(gameIssue) || undefined} aria-describedby={`${ids}-games-error`} onChange={e => onChange({ ...setup, games: e.target.valueAsNumber })} />
           <span className="cb-hint" id={`${ids}-games-error`}>{gameIssue || `Up to ${MAX_GAMES}, in steps of 4.`}</span>
         </div> : null}
       </fieldset>
@@ -110,7 +115,7 @@ function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; o
       <section className="cb-field" aria-labelledby={`${ids}-preset`}>
         <h2 className="cb-field-title" id={`${ids}-preset`}>Study settings</h2>
         <Facts rows={[['Reasoning effort', 'Medium'], ['Turn limit', 'None, every game plays to the end']]} />
-        <p className="cb-hint">These are fixed so every campaign game is comparable. To choose different models, effort or a turn limit, <a href="/games/new">run one game</a> or test models from the Games page.</p>
+        <p className="cb-hint">These are fixed so every campaign game is comparable. To choose different models, effort or a turn limit, <a href="/games/new">run one game</a> or <a href="/tests/new">test the models</a>.</p>
       </section>
 
       <BudgetField value={setup.budget} onChange={budget => onChange({ ...setup, budget })} scope="campaign" />
@@ -122,11 +127,11 @@ function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; o
       </div>
       <p className="cb-hint">Reviewing draws the boards for this campaign. Nothing is played or charged.</p>
     </fieldset></form>
-    <Deed name={setup.name.trim() || 'Untitled campaign'} rows={deedRows(Number.isFinite(setup.games) ? setup.games : 0, setup.concurrency, parseBudget(setup.budget).value)} />
+    <Deed name={setup.name.trim() || 'Untitled campaign'} rows={deedRows(gameIssue ? 0 : setup.games, setup.concurrency, budget.problem ? undefined : budget.value)} />
   </div>
 }
 
-function deedRows(games: number, concurrency: number, budget: number | null): [string, ReactNode][] {
+function deedRows(games: number, concurrency: number, budget: number | null | undefined): [string, ReactNode][] {
   const boards = games > 0 && games % 4 === 0 ? games / 4 : null
   return [
     ['Games', games || '—'],
@@ -135,7 +140,7 @@ function deedRows(games: number, concurrency: number, budget: number | null): [s
     ['At the same time', concurrency],
     ['Reasoning effort', 'Medium'],
     ['Turn limit', 'None'],
-    ['Spend pause', budget == null ? 'None' : `${budgetLabel(budget)} across campaign`],
+    ['Spend pause', budget === undefined ? 'Check amount' : budget === null ? 'None' : `${budgetLabel(budget)} across campaign`],
   ]
 }
 
@@ -171,10 +176,11 @@ function ReviewStep({ preparation, setup, busy, error, onBack, onSave, onChecked
         <h2>How seats rotate</h2>
         <p>Every board is played four times from the same starting seed, and the seats rotate each time, so each model moves first once and sits in every seat once. Different decisions change what happens next, so the four games can play out differently and their dice and card draws aren’t guaranteed to match.</p>
         <div className="cb-table-wrap"><table className="cb-rotation">
-          <caption>Board 1{boards.size > 1 ? `. Boards 2 to ${boards.size} rotate the same way.` : ''}</caption>
+          <caption>Board 1 of {boards.size} · Four seat orders per board</caption>
           <thead><tr><th scope="col">Game</th>{[1, 2, 3, 4].map(s => <th scope="col" key={s}>Seat {s}</th>)}</tr></thead>
           <tbody>{firstBoard.map((cell, i) => <tr key={cell.cell_index}><th scope="row">{i + 1}</th>{cell.models_by_seat.map((m, s) => <td key={s}><Token model={m} seat={s + 1} /><span>{modelInfo(m).name}</span></td>)}</tr>)}</tbody>
         </table></div>
+        {firstBoard[0] && <div className="cb-rotation-key"><strong>Game 1 in seat order</strong><SeatTokens labelled models={firstBoard[0].models_by_seat} /></div>}
       </section>
 
       <section className="cb-section">
@@ -203,7 +209,7 @@ function ReviewStep({ preparation, setup, busy, error, onBack, onSave, onChecked
           ['Seat rule', <code>{String(preparation.config.seat_permutation ?? 'cyclic_4')}</code>],
           ['Model roster', <code>{String(preparation.config.model_roster ?? '')}</code>],
         ]} />
-        <div className="cb-table-wrap"><table className="cb-table cb-table-compact">
+        <div className="cb-table-wrap"><table className="cb-table cb-table-compact cb-order">
           <caption>Planned games in launch order</caption>
           <thead><tr><th scope="col">Order</th><th scope="col">Board</th><th scope="col">Seats</th><th scope="col">Run ID</th></tr></thead>
           <tbody>{[...cells].sort((a, b) => a.execution_rank - b.execution_rank).map(cell => <tr key={cell.cell_index}><td>{cell.execution_rank + 1}</td><td>{boards.get(cell.seed)}</td><td><SeatTokens models={cell.models_by_seat} /></td><td><code>{cell.run_id}</code></td></tr>)}</tbody>

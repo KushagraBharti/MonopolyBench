@@ -4,7 +4,7 @@ import type { CampaignCards, CampaignDetailCards } from '@contracts/cloud'
 import { BoardThumbnail } from '@/components/board/BoardThumbnail'
 import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
 import { budgetLabel } from '@/domain/spend'
-import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, needsConnectionCheck, newestFirst, playerModels, recordedCost, settingsLine, usePoll, waitingText, when } from './cloudUi'
+import { ACTION_LABELS, boardNumbers, campaignActivity, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, needsConnectionCheck, newestFirst, playerModels, recordedCost, settingsLine, usePoll, waitingText, when } from './cloudUi'
 
 export function CampaignsRoute() {
   const id = window.location.pathname.split('/')[2]
@@ -26,7 +26,7 @@ function CampaignListPage() {
       {data && !data.preflight?.passed ? <Notice tone="warn" title="Model connections need a check"><p>The latest model connection check hasn’t passed. Campaigns can’t be saved or started until a check passes on the current code.</p><CheckConnections onDone={refresh} /></Notice> : null}
       {!data && !error ? <p role="status">Loading campaigns…</p> : null}
       {error ? <p className="cb-error" role="alert">{error}</p> : null}
-      {data && saved.length === 0 ? <div className="cb-empty"><h2>No saved campaigns yet</h2><p>Create one to choose how many games to play. You’ll review it before saving, and games only start when you say so.</p><a className="cb-btn cb-btn-primary" href="/campaigns/new">Create campaign</a></div> : null}
+      {data && saved.length === 0 ? <div className="cb-empty"><h2>No saved campaigns yet</h2><p>Create one to choose how many games to play. You’ll review it before saving, and games only start when you say so.</p></div> : null}
       <div className="cb-campaign-grid">
         {saved.map(c => <CampaignCard key={c.campaign_id} campaign={c} />)}
       </div>
@@ -48,7 +48,7 @@ function CampaignCard({ campaign }: { campaign: CampaignCards['campaigns'][numbe
     <h2><a href={href}>{campaignName(campaign)}</a></h2>
     <GameTiles cells={campaign.cells} />
     <p className="cb-count"><strong>{counts.finished}</strong> of {counts.total} games finished</p>
-    <p className="cb-meta">{[counts.playing && `${counts.playing} playing.`, counts.waiting && `${counts.waiting} waiting for a slot.`, counts.paused && `${counts.paused} paused.`, counts.stopped && `${counts.stopped} stopped (failed or cancelled).`, counts.notStarted && `${counts.notStarted} not started.`].filter(Boolean).join(' ')}</p>
+    {counts.finished < counts.total ? <p className="cb-meta">{campaignActivity(counts)}</p> : null}
     {campaign.readiness && !campaign.readiness.can_start && counts.notStarted > 0 && campaign.status !== 'running'
       ? <p className="cb-meta">{campaign.readiness.reasons[0]}</p> : null}
   </article>
@@ -64,6 +64,7 @@ function CampaignDetailPage({ id }: { id: string }) {
   const [exportError, setExportError] = useState('')
   const lock = useRef(false)
   const startButton = useRef<HTMLButtonElement>(null)
+  const cancelButton = useRef<HTMLButtonElement>(null)
   const justSaved = new URLSearchParams(window.location.search).get('saved') === '1'
 
   async function act(action: 'run' | 'pause' | 'cancel' | 'freeze' | 'export') {
@@ -92,10 +93,11 @@ function CampaignDetailPage({ id }: { id: string }) {
 
   function closeConfirm() {
     setConfirming('')
-    requestAnimationFrame(() => startButton.current?.focus())
+    const trigger = confirming === 'cancel' ? cancelButton : startButton
+    requestAnimationFrame(() => trigger.current?.focus())
   }
 
-  if (!data) return <Shell><div className="cb-page"><a className="cb-back" href="/campaigns">Campaigns</a>{error ? <p className="cb-error" role="alert">{error}</p> : <p>Loading campaign…</p>}</div></Shell>
+  if (!data) return <Shell><div className="cb-page"><a className="cb-back" href="/campaigns">Campaigns</a>{error ? <p className="cb-error" role="alert">{error}</p> : <p role="status">Loading campaign…</p>}</div></Shell>
 
   const campaign = { ...data, cells: data.cells ?? [] }
   const [label, tone] = campaignStatus(campaign)
@@ -112,7 +114,7 @@ function CampaignDetailPage({ id }: { id: string }) {
   const reasons = readiness ? readiness.reasons : ['The server didn’t report whether games can start, so starting is turned off. Refresh the page, or update the server if this continues.']
   const freeze = campaign.config?.research_freeze
   const budget = typeof campaign.config?.cost_budget === 'number' ? campaign.config.cost_budget : null
-  const startCount = counts.notStarted === counts.total ? `all ${counts.total}` : `the remaining ${counts.notStarted}`
+  const startCount = counts.notStarted === counts.total ? `all ${counts.total} games` : counts.notStarted === 1 ? 'the remaining game' : `the remaining ${counts.notStarted} games`
   const ordered = [...campaign.cells].sort((a, b) => a.cell_index - b.cell_index)
   const snapshots = newestFirst(campaign.exports ?? [])
   // A snapshot prepared on this page may not be in the polled list yet.
@@ -134,7 +136,7 @@ function CampaignDetailPage({ id }: { id: string }) {
           <p className="cb-meta" role="status" aria-live="polite">{busy === 'export' ? 'Packaging the finished games and the campaign manifest…'
             : freshId || (exportId && latest?.export_id === exportId) ? 'Snapshot ready to download.'
             : latest ? `Latest snapshot ${when(latest.created_at)} · ${fileSize(latest.bytes)}` : ''}</p>
-          <p className="cb-hint">Includes the campaign manifest and all games finished so far.</p>
+          <p className="cb-hint">Includes the campaign manifest and the games finished when the snapshot was prepared.</p>
           {exportError ? <p className="cb-error" role="alert">Couldn’t prepare the snapshot: {exportError}</p> : null}
         </section> : null}
       </header>
@@ -148,6 +150,8 @@ function CampaignDetailPage({ id }: { id: string }) {
           {finished ? null : <GameTiles cells={campaign.cells} />}
           <Facts rows={[
             ...(finished ? [['Boards', boards.size]] : [['Playing', counts.playing], ['Waiting for a slot', counts.waiting]]) as [string, number][],
+            ...(counts.recovering ? [['Recovering', counts.recovering] as [string, number]] : []),
+            ...(counts.finalizing ? [['Wrapping up', counts.finalizing] as [string, number]] : []),
             ...(counts.paused ? [['Paused', counts.paused] as [string, number]] : []),
             ...(!finished || counts.notStarted ? [['Not started', counts.notStarted] as [string, number]] : []),
             ...(counts.stopped ? [['Stopped (failed or cancelled)', counts.stopped] as [string, number]] : []),
@@ -155,7 +159,7 @@ function CampaignDetailPage({ id }: { id: string }) {
             ['Campaign spend pause', budget == null ? 'None' : budgetLabel(budget)],
           ]} />
         </div>
-        {!finished && <div className="cb-control-actions">
+        {!finished && <div className="cb-control-actions" onKeyDown={e => { if (e.key === 'Escape' && confirming && !busy) closeConfirm() }}>
           {campaign.status === 'draft' ? <>
             <p>This campaign comes from a repository file. Freezing records it for running and needs a passing model connection check from the last 6 hours.</p>
             <button className="cb-btn cb-btn-secondary" disabled={Boolean(busy)} onClick={() => void act('freeze')}>{busy === 'freeze' ? 'Freezing…' : 'Freeze campaign'}</button>
@@ -168,13 +172,13 @@ function CampaignDetailPage({ id }: { id: string }) {
               {startable ? <>
                 {confirming === 'run'
                   ? <div className="cb-confirm" role="group" aria-label={resuming ? 'Confirm resume' : 'Confirm start'}>
-                      <p>{resuming ? 'Resume the campaign?' : `Start ${startCount} ${counts.notStarted === 1 ? 'game' : 'games'}?`} {resuming ? '' : `Up to ${campaign.config?.concurrency ?? 'the set number of'} play at once; the rest wait for a slot. `}Games are paid from your existing provider funding (your OpenRouter balance, or your own provider accounts for connected keys). This app makes no purchases.</p>
+                      <p>{resuming ? 'Resume the campaign?' : `Start ${startCount}?`} {resuming ? '' : `Up to ${campaign.config?.concurrency ?? 'the set number of'} play at once; the rest wait for a slot. `}Games are paid from your existing provider funding (your OpenRouter balance, or your own provider accounts for connected keys). This app makes no purchases.</p>
                       <div className="cb-actions">
-                        <button className="cb-btn cb-btn-primary" autoFocus disabled={!canStart || Boolean(busy)} aria-describedby={!canStart ? 'start-blockers' : undefined} onClick={() => void act('run')}>{busy === 'run' ? (resuming ? 'Resuming…' : 'Starting games…') : resuming ? 'Yes, resume campaign' : 'Yes, start games'}</button>
-                        <button className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} onClick={closeConfirm}>Not yet</button>
+                        <button className="cb-btn cb-btn-primary" disabled={!canStart || Boolean(busy)} aria-describedby={!canStart ? 'start-blockers' : undefined} onClick={() => void act('run')}>{busy === 'run' ? (resuming ? 'Resuming…' : 'Starting games…') : resuming ? 'Yes, resume campaign' : 'Yes, start games'}</button>
+                        <button className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} autoFocus onClick={closeConfirm}>Not yet</button>
                       </div>
                     </div>
-                  : <button ref={startButton} className="cb-btn cb-btn-primary cb-btn-large" disabled={!canStart || Boolean(busy)} aria-describedby={!canStart ? 'start-blockers' : undefined} onClick={() => setConfirming('run')}>{resuming ? 'Resume campaign' : `Start ${startCount} games`}</button>}
+                  : <button ref={startButton} className="cb-btn cb-btn-primary cb-btn-large" disabled={!canStart || Boolean(busy)} aria-describedby={!canStart ? 'start-blockers' : undefined} onClick={() => setConfirming('run')}>{resuming ? 'Resume campaign' : `Start ${startCount}`}</button>}
                 {!canStart ? <div id="start-blockers" className="cb-blockers">
                   <p>{readiness ? 'Games can’t start yet:' : 'Can’t confirm games can start:'}</p>
                   <ul className="cb-reasons">{reasons.map(r => <li key={r}>{r}</li>)}</ul>
@@ -185,11 +189,11 @@ function CampaignDetailPage({ id }: { id: string }) {
                 ? <div className="cb-confirm cb-confirm-danger" role="group" aria-label="Confirm cancel">
                     <p>Cancel the whole campaign? Every game that is waiting, playing or paused stops for good, and games that haven’t started never will. Finished games and their files are kept. This can’t be undone.</p>
                     <div className="cb-actions">
-                      <button className="cb-btn cb-btn-danger" autoFocus disabled={Boolean(busy)} onClick={() => void act('cancel')}>{busy === 'cancel' ? 'Cancelling…' : 'Yes, cancel campaign'}</button>
-                      <button className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} onClick={() => setConfirming('')}>Keep campaign</button>
+                      <button className="cb-btn cb-btn-danger" disabled={Boolean(busy)} onClick={() => void act('cancel')}>{busy === 'cancel' ? 'Cancelling…' : 'Yes, cancel campaign'}</button>
+                      <button className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} autoFocus onClick={closeConfirm}>Keep campaign</button>
                     </div>
                   </div>
-                : <button className="cb-btn cb-btn-danger" disabled={Boolean(busy)} onClick={() => setConfirming('cancel')}>Cancel campaign</button> : null}
+                : <button className="cb-btn cb-btn-danger" disabled={Boolean(busy)} ref={cancelButton} onClick={() => setConfirming('cancel')}>Cancel campaign</button> : null}
             </>}
           {actionError ? <div role="alert">
             <p className="cb-error">{actionError}</p>
@@ -234,12 +238,12 @@ function CampaignDetailPage({ id }: { id: string }) {
           ['Budget policy', <code>{String(campaign.config?.budget_policy ?? '—')}</code>],
         ]} />
         {freeze ? <ul className="cb-plain-list">{Object.entries(freeze).map(([name, entry]) => <li key={name}><strong>{name.replace(/_/g, ' ')}</strong> <code>{entry.path}</code> <code>sha256 {entry.sha256.slice(0, 12)}</code></li>)}</ul> : null}
-        {campaign.cells.length ? <div className="cb-table-wrap"><table className="cb-table cb-table-compact">
+        {campaign.cells.length ? <div className="cb-table-wrap"><table className="cb-table cb-table-compact cb-run-ids">
           <caption>Run identifiers</caption>
           <thead><tr><th scope="col">Order</th><th scope="col">Cell</th><th scope="col">Seed</th><th scope="col">Run ID</th><th scope="col">Technical reruns</th></tr></thead>
           <tbody>{[...campaign.cells].sort((a, b) => a.execution_rank - b.execution_rank).map(cell => <tr key={cell.cell_index}><td>{cell.execution_rank + 1}</td><td>{cell.cell_index}</td><td><code>{cell.seed}</code></td><td><code>{cell.run_id ?? '—'}</code></td><td>{cell.rerun_count}</td></tr>)}</tbody>
         </table></div> : null}
-        {snapshots.length ? <div className="cb-table-wrap"><table className="cb-table cb-table-compact">
+        {snapshots.length ? <div className="cb-table-wrap"><table className="cb-table cb-table-compact cb-snapshots">
           <caption>Snapshots prepared</caption>
           <thead><tr><th scope="col">Revision</th><th scope="col">Prepared</th><th scope="col">Size</th><th scope="col">Manifest</th><th scope="col"><span className="cb-sr">Download</span></th></tr></thead>
           <tbody>{snapshots.map(e => <tr key={e.export_id}><td>{e.revision}</td><td>{when(e.created_at)}</td><td>{fileSize(e.bytes)}</td><td><code>{e.manifest_sha256.slice(0, 12)}</code></td><td><a href={exportDownload(e)} download>Download</a></td></tr>)}</tbody>
