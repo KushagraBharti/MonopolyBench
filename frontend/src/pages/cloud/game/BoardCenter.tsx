@@ -4,6 +4,7 @@ import type { CloudJob } from '@/net/jobs'
 import { LabLogo } from '@/components/LabLogo'
 import { getGroupColor } from '@/domain/monopoly/colors'
 import { BOARD_TILES_BY_INDEX, SPACE_INDEX_BY_KEY, getSpaceName } from '@/domain/monopoly/constants'
+import { boardUnavailable } from '../cloudUi'
 import { decisionLabel, lastDice, money, pendingDecision, reasonLabel, type Seat } from './gameModel'
 
 type Props = {
@@ -57,12 +58,18 @@ export function BoardCenter({ job, snapshot, seats, events, eventsSynchronized =
   const winner = job.outcome?.winner_player_id ? seat(job.outcome.winner_player_id) : undefined
   const pending = live && !gameOver && eventsSynchronized ? pendingDecision(events) : null
   const dice = eventsSynchronized ? lastDice(events, snapshot.turn_index) : null
-  const showLiveContext = (status === 'running' || status === 'paused' || status === 'recovering') && !gameOver
+  const unavailable = boardUnavailable(job)
+  const showLiveContext = !unavailable && (status === 'running' || status === 'paused' || status === 'recovering') && !gameOver
   const auction = showLiveContext ? snapshot.auction ?? null : null
   const trade = showLiveContext ? snapshot.trade ?? null : null
 
   let main: ReactNode
-  if (status === 'completed' || (status === 'finalizing' && job.outcome)) {
+  if (unavailable) {
+    main = <Card title="Last available board">
+      {winner ? <p className="mbc-big"><Who seat={winner} /> wins</p> : null}
+      <p className="mbc-sub">Showing the position saved on turn {snapshot.turn_index}.</p>
+    </Card>
+  } else if (status === 'completed' || (status === 'finalizing' && job.outcome)) {
     main = <Card title={status === 'finalizing' ? 'Game over, saving results' : 'Game over'} tone="end">
       {winner ? <p className="mbc-big"><Who seat={winner} /> wins</p> : <p className="mbc-big">No winner</p>}
       {job.outcome?.reason ? <p className="mbc-sub">Ended by {reasonLabel(job.outcome.reason)} after turn {snapshot.turn_index}.</p> : <p className="mbc-sub">Ended after turn {snapshot.turn_index}.</p>}

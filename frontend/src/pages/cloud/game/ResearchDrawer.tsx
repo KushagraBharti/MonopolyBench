@@ -7,7 +7,7 @@ import type { StateSnapshot } from '@/net/contracts'
 import { DeedTable } from './DeedTable'
 import type { Seat } from './gameModel'
 import { Facts } from '../CloudShell'
-import { downloadWait, errorText, exportFailed, fileSize, modelInfo, recordedCost, settingsLine } from '../cloudUi'
+import { boardUnavailable, downloadWait, errorText, exportFailed, fileSize, modelInfo, recordedCost, settingsLine, waitingText } from '../cloudUi'
 
 export const DRAWER_TABS = ['Deeds', 'Overview', 'Decisions', 'Artifacts', 'Replay', 'Analysis'] as const
 export type DrawerTab = typeof DRAWER_TABS[number]
@@ -60,7 +60,10 @@ export function ResearchDrawer({ job, snapshot, seats, open, tab, onTab, onClose
 
   let body: ReactNode
   if (tab === 'Deeds') {
-    body = snapshot ? <DeedTable snapshot={snapshot} seats={seats} /> : <p className="mbg-muted">No saved board yet.</p>
+    body = snapshot ? <>
+      {boardUnavailable(job) ? <p className="mbg-muted">Showing the last available board, turn {snapshot.turn_index}.</p> : null}
+      <DeedTable snapshot={snapshot} seats={seats} />
+    </> : <p className="mbg-muted">{waitingText(job.status, job.snapshot_kind)}</p>
   } else if (tab === 'Overview') {
     body = <>
       <Facts rows={[

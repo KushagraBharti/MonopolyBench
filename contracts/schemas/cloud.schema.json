@@ -385,7 +385,10 @@
           "type": "array",
           "items": {"$ref": "event.schema.json"}
         },
-        "snapshot": {"anyOf": [{"type": "null"}, {"$ref": "state.schema.json"}]}
+        "snapshot": {
+          "description": "With snapshots=changes a null snapshot keeps the last board on this connection.",
+          "anyOf": [{"type": "null"}, {"$ref": "state.schema.json"}]
+        }
       }
     },
     "call": {

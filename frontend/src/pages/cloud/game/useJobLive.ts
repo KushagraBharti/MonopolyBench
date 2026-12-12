@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { CLOUD_API, type CloudJob, type CloudLive } from '@/net/jobs'
 import { liveQuery, useCloudStore, type CloudView } from '@/state/cloud'
 import { useGameStore } from '@/state/store'
+import { boardUnavailable } from '../cloudUi'
 export { MAX_PANEL_EVENTS } from '@/state/cloud'
 
 export type LiveConnection = 'connecting' | 'live' | 'reconnecting' | 'closed'
@@ -50,6 +51,8 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
     let active = true
     let socket: WebSocket | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
+    let pendingPaint: number | null = null
+    let shownEvents: CloudView['events'] | undefined
     let failures = 0
     polledCommit.current = null
 
@@ -57,10 +60,12 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
 
     const project = (view: CloudView) => {
       if (view.snapshot && (polledCommit.current === null || view.commit >= polledCommit.current)) {
+        useGameStore.getState().setSnapshot(view.snapshot)
         polledCommit.current = null
         setPolledAhead(false)
-        useGameStore.getState().setSnapshot(view.snapshot)
       }
+      if (shownEvents === view.events) return
+      shownEvents = view.events
       // Event seq starts at 0; a later first event means older history was trimmed.
       setHistoryLimited(view.events.length > 0 && view.events[0].seq > 0)
       useGameStore.setState({ events: view.events.slice().reverse() })
@@ -78,15 +83,31 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
       const current = new WebSocket(url)
       socket = current
       let openedAt = 0
+      const retryFromLastCommit = () => {
+        current.onmessage = null
+        current.close()
+      }
       current.onopen = () => { if (active && socket === current) { openedAt = Date.now(); setConnection('live') } }
       current.onmessage = message => {
         if (!active || socket !== current) return
         let envelope: CloudLive
-        try { envelope = JSON.parse(message.data) } catch { return }
-        if (envelope.type === 'HELLO' || envelope.job_id !== id) return
-        if (!useCloudStore.getState().receive(envelope)) return
-        const accepted = useCloudStore.getState().views[id]
-        if (accepted) project(accepted)
+        try { envelope = JSON.parse(message.data) } catch { return retryFromLastCommit() }
+        if (!envelope || envelope.job_id !== id) return retryFromLastCommit()
+        if (envelope.type === 'HELLO') return
+        const store = useCloudStore.getState()
+        const prior = store.views[id]
+        if (prior && Number.isSafeInteger(envelope.commit_seq) && envelope.commit_seq <= prior.commit) return
+        if ((envelope.type !== 'SNAPSHOT' && envelope.type !== 'EVENT') || !store.receive(envelope)) {
+          return retryFromLastCommit()
+        }
+        // Accept every commit synchronously, but paint at most once per frame
+        // during backfill. The first board is ready immediately.
+        if (!prior) project(useCloudStore.getState().views[id])
+        else if (pendingPaint === null) pendingPaint = requestAnimationFrame(() => {
+          pendingPaint = null
+          const latest = useCloudStore.getState().views[id]
+          if (active && latest) project(latest)
+        })
       }
       current.onclose = event => {
         if (!active || socket !== current) return
@@ -116,6 +137,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
     connect()
     return () => {
       active = false
+      if (pendingPaint !== null) cancelAnimationFrame(pendingPaint)
       clearTimeout(timer)
       if (socket) { socket.onmessage = null; socket.onclose = null; socket.onopen = null; socket.close() }
     }
@@ -140,5 +162,5 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
     }
   }, [job, id, connection])
 
-  return { connection, error, historyLimited, eventsSynchronized: !polledAhead }
+  return { connection, error, historyLimited, eventsSynchronized: !boardUnavailable(job) && !polledAhead && connection === 'live' }
 }

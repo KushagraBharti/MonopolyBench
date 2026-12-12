@@ -25,7 +25,7 @@ from monopoly_telemetry.inventory import file_fingerprint
 from .auth import Auth, COOKIE, SESSION_SECONDS
 from .live import live, LiveHub
 from .cloud_readers import CloudReaders
-from .job_views import allowed_actions, job_card, read_jobs
+from .job_views import allowed_actions, committed_snapshot, job_card, read_jobs
 from .paths import resolve_repo_root
 from .responses import view_response
 
@@ -448,13 +448,16 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
 
     def recent_job_cards():
         rows = store.rows("""SELECT j.job_id,j.kind,j.cell_index,j.status,j.created_at,j.export_status,j.config_json,
-            c.config_json AS campaign_config, j.campaign_id,
-            (SELECT snapshot_path FROM commits WHERE job_id=j.job_id ORDER BY commit_seq DESC LIMIT 1) AS snapshot_path
+            c.config_json AS campaign_config, j.campaign_id, j.run_id, latest.snapshot_path, latest.snapshot_sha256
             FROM jobs j LEFT JOIN campaigns c ON c.campaign_id=j.campaign_id
+            LEFT JOIN commits latest ON latest.rowid=(
+                SELECT rowid FROM commits WHERE job_id=j.job_id ORDER BY commit_seq DESC LIMIT 1
+            )
             WHERE j.archived=0 ORDER BY j.created_at DESC,j.job_id DESC LIMIT 6""")
         for row in rows:
-            path = row.pop("snapshot_path")
-            row["turn_index"] = json.loads((store.root / path).read_bytes())["turn_index"] if path else None
+            run_id, path, digest = row.pop("run_id"), row.pop("snapshot_path"), row.pop("snapshot_sha256")
+            board = committed_snapshot(store, run_id, path, digest) if path else None
+            row["turn_index"] = board.get("turn_index") if board else None
             row["models"] = [p["openrouter_model_id"] for p in json.loads(row.pop("config_json"))["players"]]
             campaign_id = row.pop("campaign_id")
             row["campaign_name"] = json.loads(row.pop("campaign_config") or "{}").get("study_label") or campaign_id

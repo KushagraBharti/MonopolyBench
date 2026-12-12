@@ -5,7 +5,7 @@ import { Inspector } from '@/components/panels/Inspector'
 import { useGameStore } from '@/state/store'
 import { StatusPill } from '../CloudShell'
 import { useJobAction } from '../useJobAction'
-import { ACTION_LABELS, downloadWait, exportFailed, jobHome, jobStatus, jobTitle, playerModels, usePoll, waitingText } from '../cloudUi'
+import { ACTION_LABELS, boardUnavailable, downloadWait, exportFailed, jobHome, jobStatus, jobTitle, playerModels, usePoll, waitingText } from '../cloudUi'
 import { ActivityTimeline } from './ActivityTimeline'
 import { BoardCenter } from './BoardCenter'
 import { PlayerLineup } from './PlayerLineup'
@@ -70,12 +70,14 @@ export function GamePage() {
     if (!job) return
     useGameStore.getState().setRunStatus({
       runId: job.run_id,
+      turnIndex: snapshot?.turn_index ?? null,
+      connectedClients: undefined,
       running: job.status === 'running',
       paused: job.status === 'paused',
       // The inspector labels players by model; configured fallbacks are shown in the drawer, not here.
       players: job.config.players.map(p => ({ ...p, name: labels[p.player_id] ?? p.name, model_display_name: p.openrouter_model_id })),
     })
-  }, [job, labels])
+  }, [job, labels, snapshot?.turn_index])
 
   const title = job ? jobTitle(job) : 'Loading game…'
   useEffect(() => {
@@ -86,9 +88,11 @@ export function GamePage() {
   const home = job ? jobHome(job) : { href: '/games', label: 'Games' }
   const gameOver = snapshot?.phase === 'GAME_OVER'
   // Queued games show a preview board with no turn in progress.
-  const turnHolder = job && snapshot && isActiveStatus(job.status) && job.status !== 'queued' && !gameOver ? snapshot.active_player_id : null
+  const unavailable = boardUnavailable(job)
+  const turnHolder = job && snapshot && !unavailable && isActiveStatus(job.status) && job.status !== 'queued' && !gameOver ? snapshot.active_player_id : null
   const winnerId = job && (job.status === 'completed' || job.status === 'finalizing') ? job.outcome?.winner_player_id ?? null : null
   const terminal = job ? TERMINAL.has(job.status) : false
+  const catchingUp = connection === 'live' && !eventsSynchronized && !unavailable
   // A first committed move can arrive well before the next five-second poll.
   const queuedWithMoves = job?.status === 'queued' && events.length > 0
   useEffect(() => {
@@ -98,6 +102,9 @@ export function GamePage() {
   const notices: { text: string; tone: 'warn' | 'idle' | 'bad' }[] = []
   if (error) notices.push({ text: error, tone: 'bad' })
   if (liveError) notices.push({ text: liveError, tone: 'bad' })
+  if (unavailable) notices.push({
+    text: 'The latest saved board is unavailable. Retrying…', tone: 'warn',
+  })
   if (actionError) notices.push({ text: actionError, tone: 'bad' })
   if (job?.status === 'paused' && job.pause_reason) notices.push({ text: `Paused: ${reasonLabel(job.pause_reason)}.`, tone: 'warn' })
   if (job?.slow && job.status === 'running') notices.push({ text: 'Slow: no move in over 5 minutes.', tone: 'warn' })
@@ -119,7 +126,9 @@ export function GamePage() {
         <h1>{title}</h1>
         {job ? <StatusPill label={statusLabel} tone={statusTone} /> : null}
         {snapshot ? <span className="mbg-turn">Turn {snapshot.turn_index}</span> : null}
-        {!terminal || connection !== 'live' ? <span className="mbg-conn" data-state={connection} role="status">{CONNECTION_TEXT[connection]}</span> : null}
+        {!terminal || !eventsSynchronized ? <span className="mbg-conn" data-state={catchingUp ? 'reconnecting' : connection} role="status">
+          {catchingUp ? 'Catching up on moves…' : CONNECTION_TEXT[connection]}
+        </span> : null}
       </div>
       <div className="mbg-bar-actions">
         {job?.export_status === 'ready' ? <a className="cb-btn cb-btn-secondary" href={`${CLOUD_API}/jobs/${job.job_id}/export`}>Download game</a> : null}
@@ -147,7 +156,7 @@ export function GamePage() {
           playerLabels={labels}
           highlightState={{ deedHighlight, eventHighlight: null, decisionHighlight: null }}
           centerContent={<BoardCenter job={job} snapshot={snapshot} seats={seats} events={events} eventsSynchronized={eventsSynchronized} />}
-        /> : <div className="mbg-placeholder">{job ? waitingText(job.status) : error ? 'Couldn’t load this game.' : 'Loading…'}</div>}
+        /> : <div className="mbg-placeholder">{job ? waitingText(job.status, job.snapshot_kind) : error ? 'Couldn’t load this game.' : 'Loading…'}</div>}
       </section>
 
       <section className="mbg-feeds" aria-labelledby="mba-title">
@@ -157,7 +166,7 @@ export function GamePage() {
           seats={seats}
           jobId={job.job_id}
           runId={job.run_id}
-          live={job.status === 'running' && !gameOver}
+          live={eventsSynchronized && job.status === 'running' && !gameOver}
           onOpenDecisions={openDecisions}
         /> : null}
       </section>

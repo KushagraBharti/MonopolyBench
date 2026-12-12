@@ -19,25 +19,29 @@ async def stream_until_disconnect(
             await socket.receive_text()
 
     reader = asyncio.create_task(disconnected())
+    retry = False
     try:
         done, _ = await asyncio.wait((sender, reader), return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             if not task.cancelled():
                 task.result()
-    except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError, OSError, ValueError):
+    except WebSocketDisconnect:
         pass
+    except (asyncio.TimeoutError, RuntimeError, OSError, ValueError):
+        # A failed backfill is retryable from the last delivered commit.
+        retry = True
     finally:
         # Disconnect and ASGI cancellation can race. Neither should leak a
         # reader, a backfill task, or the shared tailer for a cloud job.
         with anyio.CancelScope(shield=True):
-            overrun = sender.cancelled()
+            retry = retry or sender.cancelled()
             sender.cancel()
             reader.cancel()
             await asyncio.gather(sender, reader, return_exceptions=True)
             await unsubscribe()
             try:
                 with anyio.move_on_after(2):
-                    await socket.close(code=1013 if overrun else 1000)
+                    await socket.close(code=1013 if retry else 1000)
             except (RuntimeError, WebSocketDisconnect, OSError):
                 pass  # The peer may have disconnected first.
 
