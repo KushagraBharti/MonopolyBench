@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Iterable
 from copy import deepcopy
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any
 
 from monopoly_arena.micro_scenarios import scenario_sources, scenario_summary, validate_micro_scenario
 from monopoly_arena.fixture_validation import validate_fixture_action
 from monopoly_arena.schema_registry import validation_errors
+from monopoly_telemetry.writer_jsonl import decode_json
 
 from .paths import scenarios_dir, suites_dir
 
@@ -47,6 +49,22 @@ class ScenarioCatalog:
             if selected is None or scenario_id in selected
         ]
 
+    def selection_errors(self, ids: Iterable[str]) -> dict[str, list[str]]:
+        failures = {}
+        for key in ids:
+            source = self.sources.get(key)
+            errors = _reference_errors(source) if source is not None else ("Unknown fixture",)
+            if errors:
+                failures[key] = list(errors)
+        return failures
+
+
+@lru_cache(maxsize=256)
+def _reference_errors(source: bytes) -> tuple[str, ...]:
+    """Cache only the verdict for these exact bytes. An edit requires a new check."""
+    scenario = decode_json(source)
+    return tuple(validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"]))
+
 
 def list_scenarios() -> list[dict[str, Any]]:
     return [json.loads(source) for source in ScenarioCatalog().sources.values()]
@@ -65,22 +83,11 @@ def load_scenario(scenario_id: str) -> dict[str, Any]:
 
 def preflight_selection(scenario_ids: list[str], *, catalog: ScenarioCatalog | None = None) -> dict[str, bytes]:
     """Pin the exact inputs screened before the first model call in a batch."""
-    sources = (catalog or ScenarioCatalog()).sources
-    selected = {}
-    failures = {}
-    for scenario_id in dict.fromkeys(scenario_ids):
-        if scenario_id not in sources:
-            failures[scenario_id] = ["Unknown fixture"]
-            continue
-        scenario = json.loads(sources[scenario_id])
-        errors = validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"])
-        if errors:
-            failures[scenario_id] = errors
-        else:
-            selected[scenario_id] = sources[scenario_id]
+    catalog = catalog or ScenarioCatalog()
+    failures = catalog.selection_errors(scenario_ids)
     if failures:
         raise ValueError(f"Quarantined/invalid fixture selection; no model calls were made: {failures}")
-    return selected
+    return {key: catalog.sources[key] for key in scenario_ids}
 
 
 def list_suites() -> list[dict[str, Any]]:

@@ -162,9 +162,18 @@ const CollapsibleOutput = ({
 export const MicroDashboardPage = () => {
   const catalog = useResource(getApiBaseUrl(), fetchMicroCatalog)
   const { loading, data } = catalog
-  const { scenarios, suiteIds } = data ?? { scenarios: [], suiteIds: [] }
+  const suiteIds = data?.suite_ids ?? []
   const [chosenSuite, setSuiteId] = useState('micro-v1')
   const suiteId = suiteIds.includes(chosenSuite) ? chosenSuite : suiteIds[0] ?? 'micro-v1'
+  const scenarios = useMemo(() => {
+    const cards = data?.scenarios ?? []
+    if (!data?.preflight) return cards
+    const members = new Set(data.preflight.suites[suiteId])
+    return cards.filter(card => members.has(card.scenario_id))
+  }, [data, suiteId])
+  const blocked = data?.preflight?.blocked
+  const eligible = useMemo(() => scenarios.filter(item => !blocked?.[item.scenario_id]), [scenarios, blocked])
+  const blockedCount = scenarios.length - eligible.length
   const [expandedCategories, setExpandedCategories] = useState<Set<ScenarioCategory>>(new Set(readOnlyCloud ? CATEGORY_ORDER : CATEGORY_ORDER.slice(0, 3)))
   const [selectedScenarioIds, setSelectedScenarioIds] = useState<Set<string>>(new Set())
   const [modelId, setModelId] = useState('openai/gpt-5.4-mini')
@@ -188,25 +197,25 @@ export const MicroDashboardPage = () => {
 
   const scenariosByCategory = useMemo(() => {
     const grouped = new Map<ScenarioCategory, MicroScenarioCard[]>()
-    for (const category of CATEGORY_ORDER) {
-      grouped.set(category, [])
-    }
     for (const scenario of scenarios) {
-      grouped.get(scenario.category)?.push(scenario)
+      const items = grouped.get(scenario.category) ?? []
+      items.push(scenario)
+      grouped.set(scenario.category, items)
     }
     return grouped
   }, [scenarios])
 
   const selectedScenarios = useMemo(
-    () => scenarios.filter((scenario) => selectedScenarioIds.has(scenario.scenario_id)),
-    [scenarios, selectedScenarioIds]
+    () => eligible.filter((scenario) => selectedScenarioIds.has(scenario.scenario_id)),
+    [eligible, selectedScenarioIds]
   )
+  const targetCount = selectedScenarios.length || (blockedCount ? 0 : scenarios.length)
 
   const targetLabel =
     loading
       ? 'Loading suite'
       : selectedScenarios.length === 0
-      ? `Full suite (${scenarios.length})`
+      ? blockedCount ? 'Choose scenarios' : `Full suite (${scenarios.length})`
       : selectedScenarios.length === 1
         ? selectedScenarios[0]?.title ?? 'Selected scenario'
         : `${selectedScenarios.length} selected scenarios`
@@ -222,7 +231,7 @@ export const MicroDashboardPage = () => {
     setSelectedScenarioIds((current) => {
       const next = new Set(current)
       for (const scenario of categoryScenarios) {
-        if (checked) {
+        if (checked && !blocked?.[scenario.scenario_id]) {
           next.add(scenario.scenario_id)
         } else {
           next.delete(scenario.scenario_id)
@@ -269,7 +278,7 @@ export const MicroDashboardPage = () => {
   }
 
   const handleRun = async () => {
-    if (streamAbortRef.current) return
+    if (streamAbortRef.current || !targetCount || readOnlyCloud) return
     clearOutput()
     const model = modelId.trim()
     if (!model) { setError('Model ID is required.'); return }
@@ -446,7 +455,10 @@ export const MicroDashboardPage = () => {
                     <div className="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
                       <FieldShell>
                         <FieldLabel>Suite</FieldLabel>
-                        <select value={suiteId} disabled={isRunning} onChange={(event) => setSuiteId(event.target.value)} className={inputClass}>
+                        <select value={suiteId} disabled={isRunning} onChange={event => {
+                          handleClear()
+                          setSuiteId(event.target.value)
+                        }} className={inputClass}>
                           {suiteIds.map((item) => (
                             <option key={item} value={item}>
                               {item}
@@ -503,18 +515,27 @@ export const MicroDashboardPage = () => {
                       <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Suite</div>
                     </div>
                     <div>
-                      <div className="text-2xl font-black tabular-nums">{loading ? '...' : selectedScenarios.length || scenarios.length}</div>
+                      <div className="text-2xl font-black tabular-nums">{loading ? '...' : targetCount}</div>
                       <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Target</div>
                     </div>
                     <div>
-                      <div className="text-2xl font-black tabular-nums">{selectedCategoryLabels.length || CATEGORY_ORDER.length}</div>
+                      <div className="text-2xl font-black tabular-nums">{selectedCategoryLabels.length || (targetCount ? scenariosByCategory.size : 0)}</div>
                       <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Groups</div>
                     </div>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
-                  <NeoButton type="button" className="justify-center text-[11px]" disabled={isRunning || loading || !scenarios.length} onClick={() => void handleRun()}>
+                  {blockedCount > 0 && (
+                    <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+                      <span>{blockedCount} quarantined</span>
+                      <button type="button" className="min-h-9 underline underline-offset-2" disabled={isRunning || !eligible.length}
+                        onClick={() => setSelectedScenarioIds(new Set(eligible.map(item => item.scenario_id)))}>
+                        Select {eligible.length} eligible
+                      </button>
+                    </div>
+                  )}
+                  <NeoButton type="button" className="justify-center text-[11px]" disabled={isRunning || !targetCount} onClick={() => void handleRun()}>
                     {isRunning ? 'Running' : 'Start'}
                   </NeoButton>
                   <NeoButton type="button" variant="ghost" className="justify-center text-[11px]" disabled={!isRunning} onClick={handleCancel}>
@@ -526,7 +547,7 @@ export const MicroDashboardPage = () => {
                 </div>
 
                 <a
-                  href="/micro/detail"
+                  href={selectedScenarios.length === 1 ? `/micro/detail?scenario=${encodeURIComponent(selectedScenarios[0].scenario_id)}` : '/micro/detail'}
                   className="rounded-[3px] border-2 border-black bg-white px-3 py-2 text-center text-[11px] font-black uppercase shadow-neo-sm transition-all duration-100 hover:-translate-y-px hover:shadow-neo"
                 >
                   Open Detail Inspector
@@ -547,7 +568,8 @@ export const MicroDashboardPage = () => {
             {CATEGORY_ORDER.map((category) => {
               const categoryScenarios = scenariosByCategory.get(category) ?? []
               const selectedCount = categoryScenarios.filter((scenario) => selectedScenarioIds.has(scenario.scenario_id)).length
-              const allSelected = categoryScenarios.length > 0 && selectedCount === categoryScenarios.length
+              const available = categoryScenarios.filter(item => !blocked?.[item.scenario_id]).length
+              const allSelected = available > 0 && selectedCount === available
               const isExpanded = expandedCategories.has(category)
               return (
                 <article key={category} className="min-h-[18rem] rounded-[8px] border-2 border-black bg-white/96 p-3 shadow-neo">
@@ -555,8 +577,8 @@ export const MicroDashboardPage = () => {
                     <div className="flex min-w-0 items-center gap-3">
                       {!readOnlyCloud && <ScenarioCheckbox
                         checked={allSelected}
-                        disabled={isRunning || !categoryScenarios.length}
-                        label={`Toggle ${formatLabel(category)}`}
+                        disabled={isRunning || !available}
+                        label={`Toggle ${available} eligible ${formatLabel(category)} scenarios`}
                         onChange={() => setCategorySelected(category, !allSelected)}
                       />}
                       <button
@@ -570,7 +592,7 @@ export const MicroDashboardPage = () => {
                       </button>
                     </div>
                     <div className="mt-2 flex items-center justify-between gap-3 text-[10px] font-black uppercase tracking-[0.16em] text-gray-500">
-                      <span>{loading ? 'Loading' : `${categoryScenarios.length} scenarios`}</span>
+                      <span>{loading ? 'Loading' : available < categoryScenarios.length ? `${available} of ${categoryScenarios.length} eligible` : `${available} scenarios`}</span>
                       {!readOnlyCloud && <span>{selectedCount} selected</span>}
                     </div>
                   </div>
@@ -579,6 +601,7 @@ export const MicroDashboardPage = () => {
                     <div className="mt-3 max-h-[18rem] space-y-2 overflow-y-auto pr-1 brutal-scroll">
                       {categoryScenarios.map((scenario) => {
                         const checked = selectedScenarioIds.has(scenario.scenario_id)
+                        const reasons = blocked?.[scenario.scenario_id]
                         const response = responses[scenario.scenario_id]
                         const expandedResponse = Boolean(expandedScenarioResponses[scenario.scenario_id])
                         const responseStatus = response?.status === 'running' && !isRunning ? 'interrupted' : response?.status
@@ -590,9 +613,10 @@ export const MicroDashboardPage = () => {
                               checked ? 'bg-black text-white shadow-neo-sm' : 'bg-white hover:-translate-y-px hover:shadow-neo-sm'
                             )}
                           >
-                            {readOnlyCloud
+                            {readOnlyCloud || reasons
                               ? <a className="block" href={`/micro/detail?scenario=${encodeURIComponent(scenario.scenario_id)}`}>
                                   <ScenarioText scenario={scenario} />
+                                  {reasons && <span className="mt-2 block text-xs font-bold text-red-800">Quarantined · {reasons.join(' ')}</span>}
                                 </a>
                               : <button type="button" disabled={isRunning} aria-pressed={checked} aria-label={`Toggle ${scenario.title}`}
                                   onClick={() => toggleScenario(scenario.scenario_id)} className="flex w-full items-start gap-2 text-left">
@@ -753,7 +777,8 @@ export const MicroDashboardPage = () => {
                 </div>
               ) : leaderboard ? <p className="mt-4 text-sm">No completed scenarios to score.</p> : (
                 <div className="mt-4 rounded-[8px] border border-dashed border-black/20 bg-neo-bg/70 p-4 text-sm text-gray-600">
-                  Select categories or individual scenarios, then start a run. With no selection, Start targets the full suite.
+                  {blockedCount ? 'Choose eligible scenarios to run. Open a quarantined scenario to inspect its board.' :
+                    'Choose scenarios or start the full suite with no selection.'}
                 </div>
               )}
             </div>
@@ -768,7 +793,7 @@ export const MicroDashboardPage = () => {
                     </NeoBadge>
                   ))
                 ) : (
-                  <NeoBadge variant="neutral">Full Suite</NeoBadge>
+                  <NeoBadge variant="neutral">{targetCount ? 'Full Suite' : 'None'}</NeoBadge>
                 )}
               </div>
             </aside>

@@ -48,7 +48,14 @@ def test_catalog_routes_and_missing_scenario(client):
     response = client.get("/micro/scenarios?view=cards", headers={"Accept-Encoding": "gzip"})
     assert response.headers["content-encoding"] == "gzip"
     cards = response.json()
-    schema_validator("micro_scenario.schema.json").evolve(schema={"$ref": "micro_scenario.schema.json#/$defs/catalog"}).validate(cards)
+    validator = schema_validator("micro_scenario.schema.json").evolve(schema={"$ref": "micro_scenario.schema.json#/$defs/catalog"})
+    validator.validate(cards)
+    checked = client.get("/micro/scenarios?view=cards&preflight=true").json()
+    validator.validate(checked)
+    checks = checked.pop("preflight")
+    assert checked == cards
+    assert checks["suites"]["micro-v1"] == client.get("/micro/suites/micro-v1").json()["scenario_ids"]
+    assert VERMONT not in checks["blocked"] and "unowned property" in checks["blocked"][QUARANTINED][0]
     assert cards["suite_ids"] == [suite["suite_id"] for suite in client.get("/micro/suites").json()["suites"]]
     for full, card in zip(payload["scenarios"], cards["scenarios"], strict=True):
         metadata = full.pop("research_metadata")

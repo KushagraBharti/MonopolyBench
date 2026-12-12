@@ -10,13 +10,13 @@ test('compact catalogs need one request and old servers still supply all suite c
   let legacy = false
   const request = t.mock.method(globalThis, 'fetch', async url => {
     if (url === api + '/micro/suites') return Response.json({ suites: ids.map(suite_id => ({ suite_id })) })
-    assert.equal(url, api + '/micro/scenarios?view=cards')
+    assert.equal(url, api + '/micro/scenarios?view=cards&preflight=true')
     return Response.json(legacy ? { scenarios } : { scenarios, suite_ids: ids })
   })
-  assert.deepEqual(await fetchMicroCatalog(api), { scenarios, suiteIds: ids })
+  assert.deepEqual(await fetchMicroCatalog(api), { scenarios, suite_ids: ids })
   assert.equal(request.mock.callCount(), 1)
   legacy = true
-  assert.deepEqual(await fetchMicroCatalog(api), { scenarios, suiteIds: ids })
+  assert.deepEqual(await fetchMicroCatalog(api), { scenarios, suite_ids: ids })
 })
 
 test('a fragmented stream preserves Unicode, event order and a final result without a trailing blank line', async t => {

@@ -334,7 +334,7 @@ def campaign_artifact(request: Request, campaign_id: str, artifact_name: str) ->
 
 
 @reads.get("/micro/scenarios", response_model=dict)
-def micro_scenarios(request: Request, view: Literal["full", "cards"] = "full") -> Response:
+def micro_scenarios(request: Request, view: Literal["full", "cards"] = "full", preflight: bool = False) -> Response:
     catalog = ScenarioCatalog()
     scenarios = catalog.summaries()
     if view == "full":
@@ -343,7 +343,15 @@ def micro_scenarios(request: Request, view: Literal["full", "cards"] = "full") -
         metadata = row.get("research_metadata")
         if metadata is not None:
             row["research_metadata"] = {key: metadata[key] for key in ("target_capability", "expected_failure_modes")}
-    return view_response(request, {"scenarios": scenarios, "suite_ids": [suite["suite_id"] for suite in catalog.suites]})
+    suites = {suite["suite_id"]: suite["scenario_ids"] for suite in catalog.suites}
+    payload: dict[str, Any] = {"scenarios": scenarios, "suite_ids": list(suites)}
+    if preflight:
+        payload["preflight"] = {
+            "schema_version": "v1",
+            "suites": suites,
+            "blocked": catalog.selection_errors(catalog.sources),
+        }
+    return view_response(request, payload)
 
 
 @reads.get("/micro/suites", response_model=dict)

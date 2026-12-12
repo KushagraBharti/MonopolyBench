@@ -95,6 +95,11 @@ export type MicroScenarioCard = Pick<MicroScenario,
 export interface MicroCatalog {
   scenarios: MicroScenarioCard[];
   suite_ids: string[];
+  preflight?: {
+    schema_version: "v1";
+    suites: Record<string, string[]>;
+    blocked: Record<string, string[]>;
+  };
 }
 
 export interface MicroSuite {
