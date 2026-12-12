@@ -6,7 +6,7 @@ from collections.abc import Iterator
 import re
 from typing import Any
 
-from .board import load_board_spec, normalize_space_key
+from .board import normalize_space_key
 from .research_logs import ResearchLogs, Row, episodes, read_logs
 from .run_files import RunFiles
 from .writer_jsonl import read_jsonl_strict, write_jsonl
@@ -56,8 +56,7 @@ def trace_tables(logs: ResearchLogs) -> dict[str, list[Row]]:
     """Build current projections without replacing a saved game's original derived files."""
     traces: list[Row] = []
     failures: list[Row] = []
-    prices = {normalize_space_key(s["name"]): s["price"] for s in load_board_spec()["spaces"] if s.get("price")}
-    for event, name, level, summary, details in _event_signals(logs.events, prices):
+    for event, name, level, summary, details in _event_signals(logs.events, logs.prices):
         traces.append(_finding(logs, event, name, level, summary, details))
     for decision in logs.decisions.values():
         failures.extend(_failures(logs, decision))

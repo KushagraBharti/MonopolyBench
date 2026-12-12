@@ -9,7 +9,7 @@ from pathlib import Path
 import statistics
 from tempfile import TemporaryDirectory
 
-from .board import Holdings, load_board_spec, normalize_space_key
+from .board import Holdings, normalize_space_key
 from .research_logs import ResearchLogs, Row, episodes, read_document, read_logs, status_label, trades, write_csv
 from .summary import DEFAULT_STARTING_CASH
 
@@ -53,10 +53,9 @@ def write_metrics(logs: ResearchLogs, summary: Row, output: Path, *, source: str
                 raise ValueError(f"{event['event_id']}: unknown {field}")
     if any(d.get("player_id") not in ids for d in logs.decisions.values()):
         raise ValueError("Decision outside summary roster")
-    board = load_board_spec()
-    prices = {normalize_space_key(s["name"]): s["price"] for s in board["spaces"] if s["price"] is not None}
+    board = logs.board
     trades = list(_trades(logs.events))
-    auctions = list(_auctions(logs.events, prices))
+    auctions = list(_auctions(logs.events, logs.prices))
     mortgages, acquisitions, holdings = _deeds(logs.events, board)
     sales = [(a["property_space"], a["player_id"], a["amount"]) for a in acquisitions if a["method"] == "AUCTION"]
     awards = [(a["property_space"], a["winner_player_id"], a["winning_bid"]) for a in auctions

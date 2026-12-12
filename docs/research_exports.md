@@ -79,6 +79,27 @@ The last three rows time one export of the same hand-written unit fixture includ
 
 Input counts cover complete reads of the event, action and decision journals, excluding snapshots and other inputs. Product sizes are final logical file lengths before outer packaging. No inference, API, MCP, worker RPC or network traffic is required for these offline jobs. The worker rejects Python socket connections and datagram sends. No claims about physical disk traffic, provider latency or live download sizes follow from these measurements.
 
+### Recheck with v3 validation and figures
+
+The [second set of measurements](research_export_timings_v3.jsonl) uses the same command, machine, process isolation, warm-up and seven repeats as above at `40c19a7fbb799a8796a86f0799133b61d746f063`. It includes the updated handwritten fixture. Compare within this table. The previous set used shorter trade records and a different set of checks. Wall time starts before importing the exporter, after fixture creation and interpreter startup. The loader-only timer starts after imports. Ranges are observed extrema, not estimates of service latency percentiles.
+
+| Workload | Wall ms | Units/s | Peak MiB | Input opens / bytes | Staged bytes |
+|---|---:|---:|---:|---:|---:|
+| Padded, former loaders | 61.9 [56.8, 74.1] | 8,269 [6,909, 9,019] | 148.8 [148.5, 151.6] | 6 / 50,963,304 | 0 |
+| Padded, one full read | 21.0 [20.0, 25.3] | 24,396 [20,253, 25,606] | 66.0 [65.9, 66.2] | 3 / 25,481,652 | 0 |
+| Padded, checks and projection | 31.2 [27.4, 36.3] | 16,434 [14,107, 18,677] | 31.1 [30.8, 31.3] | 3 / 25,481,652 | 0 |
+| Original staging | 1,835 [1,487, 2,054] | 0.54 [0.49, 0.67] | 196.0 [195.4, 197.4] | 16 / 55,845 | 1,946,349 |
+| v3 with earlier figures | 765 [585, 1,248] | 1.31 [0.80, 1.71] | 104.7 [103.7, 105.6] | 12 / 47,954 | 262,692 |
+| v3 with new figures | 629 [574, 888] | 1.59 [1.13, 1.74] | 93.1 [91.8, 99.2] | 12 / 47,954 | 259,832 |
+| v3 with one board read | 642 [524, 747] | 1.56 [1.34, 1.91] | 92.5 [91.5, 98.0] | 10 / 37,518 | 259,832 |
+| v3 tables and ZIP only | 53.2 [48.5, 62.7] | 18.78 [15.94, 20.60] | 30.3 [30.1, 30.7] | 10 / 37,518 | 104,663 |
+
+The export rows count logical reads of **all fixture files and the board** before packaging. Each open of an input is charged its full length. Imports, fonts, output verification and the outer archive are outside the byte counts. Input SHA-256 over the path-to-digest map is `d62bbfbc5beea0cf0ec3b2177878416a8a8931593ddad03567a3879785be24f2`. Padded data uses 512 records. All 21 common projections agree. Journal reads on the export drop from 22,834 bytes to 11,417. The remaining reads include the contract and snapshots.
+
+- Original staging to final v3 reduced median time by 65.0%, peak memory by 52.8%, input bytes by 32.8% and staged bytes by 86.7%. This comparison includes different analysis semantics and a different output set.
+- Within v3, the new plots reduced median time by 17.7%. Across the three v3 staging modes, all 21 non-image exports have identical digests. One board read saved two opens and 10,436 bytes more, with all 14 complete exports identical including PNGs. That last change was 2.0% slower at the medians. Keep it for one consistent board and lower read volume. The tables-only time includes a ZIP and still reflects a large remaining cost from figure generation and imports in a cold process.
+- For the first checkpoint of each observed turn, one row per seat preserves ties. Seats follow the roster in `players.csv`. The turn axis spaces observations equally and labels the recorded indices. Color scales differ by panel. For long games use the tables for exact numbers. The count panels share a zero origin and scale. Call plots separate reported zeros from missing values. All three products describe one game without population uncertainty estimates.
+
 ## Negotiation tactics v3
 
 Use [the offline command](../analysis/analysis_automated.md#focused-exports) with a new destination. The [analyzer](../scripts/analyze_negotiation_tactics.py) answers how often a **recorded participant's submitted offers** contain specified features. Participant IDs define the groups even when display names change. Requested and reported models, attempt numbers, event IDs and public message IDs remain on the offers. Multiple seats sharing a participant model contribute to its pooled count. An observed difference could reflect the positions reached, speaker opportunities, seats, opponents or routes.
