@@ -56,7 +56,7 @@ function Report({ campaign, id }: { campaign: boolean; id: string }) {
   const embedded = data && 'manifest' in data
     ? { ...data, campaign_manifest: data.manifest, campaign_config: data.config } : data
   return <ArchivePage title={campaign ? 'Campaign research' : 'Micro research'} id={id}
-    actions={files.data && <a href="#artifacts" className="bench-link lg:hidden">View files</a>}>
+    actions={files.data && !request.loading && <a href="#artifacts" className="bench-link min-h-10 lg:hidden">View files</a>}>
     <LoadState {...request} label="report" />
     <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
       {data && ('manifest' in data ? <Campaign detail={data} /> : <MicroReport detail={data} />)}
@@ -71,12 +71,12 @@ function Campaign({ detail }: { detail: CampaignDetail }) {
   return <div className="min-w-0 space-y-4">
     <Metrics items={[
       ['Runs', manifest.run_count], ['Completed', manifest.completed_run_count], ['Failed', manifest.failed_run_count],
-      ['Skipped', manifest.skipped_run_count], ['Budget', dollars(manifest.cost_budget)],
+      ['Skipped', manifest.skipped_run_count], ['Budget (USD)', dollars(manifest.cost_budget)],
       ['Runnable', manifest.runnable_with_long_runner_count ?? manifest.runnable_with_current_batch_runner_count],
     ]} />
-    {typeof manifest.execution_status === 'string' && <p className="text-sm font-bold capitalize">{manifest.execution_status.replaceAll('_', ' ')}</p>}
-    <ArchiveTable title="Leaderboard" bounded columns={['Actor', 'Games', 'Win rate', 'Avg net', 'Avg rank']}
-      empty="No leaderboard recorded." rows={records(leaderboard.rows).map(row => [
+    {typeof manifest.execution_status === 'string' && <p className="text-sm">Status <b>{manifest.execution_status.replaceAll('_', ' ')}</b></p>}
+    <ArchiveTable title="Leaderboard" bounded columns={['Actor', 'Games', 'Win rate', 'Avg net (game $)', 'Avg rank']}
+      empty={manifest.planning_only ? 'This plan has no game results.' : 'No leaderboard recorded.'} rows={records(leaderboard.rows).map(row => [
         valueText(row.actor_id), valueText(row.game_count), rate(row.win_rate),
         valueText(row.average_final_net_worth), valueText(row.average_final_rank),
       ])} />
@@ -99,9 +99,9 @@ function MicroReport({ detail }: { detail: MicroResearchReportDetail }) {
     ]} />
     {count != null && reported != null && reported !== count &&
       <p className="border-l-4 border-neo-yellow bg-white p-2 text-xs">The report lists {valueText(reported)} results. The scenarios below account for {valueText(count)}.</p>}
-    <ArchiveTable title="Scenarios" bounded tools={<Filter label="Filter by scenario" value={query} change={setQuery} />}
+    <ArchiveTable title="Scenarios" bounded total={rows.length} tools={<Filter label="Filter by scenario" value={query} change={setQuery} />}
       empty={search ? 'No matching scenarios.' : 'No scenarios recorded.'}
-      columns={staticOnly ? ['Scenario', 'Category', 'Difficulty'] : ['Scenario', 'Results', 'Models', 'Avg score', 'Fallback']}
+      columns={staticOnly ? ['Scenario', 'Category', 'Difficulty'] : ['Scenario', 'Results', 'Models', 'Avg score', 'Fallback rate']}
       rows={visible.map(row => staticOnly
         ? [valueText(row.scenario_id), valueText(row.category), valueText(row.difficulty)]
         : [valueText(row.scenario_id), valueText(row.result_count), valueText(row.model_count), valueText(row.average_score), rate(row.fallback_rate)])} />

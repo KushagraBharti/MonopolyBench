@@ -1,0 +1,61 @@
+.archive-page {
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-page nav [aria-current] {
+  background: var(--color-neo-black);
+  color: var(--color-neo-white);
+  box-shadow: none;
+}
+
+.archive-page :focus-visible {
+  outline: 3px solid var(--color-neo-blue);
+  outline-offset: 2px;
+}
+
+.archive-page :is(pre, [role=region]):focus-visible {
+  outline-offset: -3px;
+}
+
+.archive-page input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.archive-table td:first-child > div {
+  font-weight: normal;
+}
+
+/* The identifier gets its own line. Keep the long cost and average together
+   in the second line of figures rather than wrapping decimals between digits. */
+@container (width < 36rem) {
+  .archive-table[data-columns="4"] tr {
+    grid-template-columns: 1.5fr 1fr 1fr;
+  }
+
+  .archive-table[data-columns="6"] tr {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .archive-table[data-columns="6"] td:not(:first-child) {
+    grid-column: span 2;
+  }
+
+  .archive-table[data-columns="6"] td:nth-child(n+5) {
+    grid-column: span 3;
+  }
+}
+
+/* Leave room for a ten-digit seed and the longer net worth or score headings. */
+@container (22rem <= width < 36rem) {
+  .archive-table[data-columns="5"] tr {
+    grid-template-columns: minmax(calc(10ch + 0.5rem), 1.3fr) 0.9fr 1.9fr 1.5fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .archive-page :is(.bench-link, .brutal-btn) {
+    transition: none;
+    translate: none;
+  }
+}

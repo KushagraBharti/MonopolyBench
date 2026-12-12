@@ -11,6 +11,9 @@ export function ModelDetailPage() {
   const model = request.data
   const [query, setQuery] = useState('')
   const search = query.trim().toLowerCase()
+  const seats = model?.runs.flatMap(run => records(run.players).map(player => ({
+    runId: String(run.run_id ?? ''), player,
+  }))) ?? []
   return <ArchivePage title="Model" id={model?.model_id ?? id}>
     <LoadState {...request} label="model" />
     {model && <>
@@ -18,21 +21,19 @@ export function ModelDetailPage() {
       <Metrics items={[
         ['Games', model.seat_count == null ? model.runs.length : model.game_count],
         ['Wins / seats', valueText(model.win_count) + ' / ' + valueText(model.seat_count ?? model.game_count)],
-        ['Seat win rate', rate(model.win_rate)], ['Avg net worth', model.average_final_net_worth],
+        ['Seat win rate', rate(model.win_rate)], ['Avg net worth (game $)', model.average_final_net_worth],
         ['Reported tokens', model.total_tokens], costMetric({ ...model }),
       ]} />
-      <ArchiveTable title="Seats by run" columns={['Run', 'Player', 'Rank', 'Net worth', 'Fallbacks']}
+      {model.seat_count != null && model.seat_count > model.game_count &&
+        <p className="text-sm">This model occupied multiple seats in some games. Each seat counts toward its win rate.</p>}
+      <ArchiveTable title="Seats by run" total={seats.length} columns={['Run', 'Player', 'Rank', 'Net worth (game $)', 'Fallbacks']}
         tools={<Filter label="Filter by run" value={query} change={setQuery} />}
         empty={search ? 'No matching runs.' : 'No runs found for this model.'}
-        rows={model.runs.flatMap(run => {
-          const runId = String(run.run_id ?? '')
-          if (!runId.toLowerCase().includes(search)) return []
-          return records(run.players).map(player => [
-            <ArchiveLink path="/runs" id={runId} />,
-            valueText(player.player_id), valueText(player.final_rank),
-            valueText(player.final_net_worth_estimate), valueText(player.fallbacks_used),
-          ])
-        })} />
+        rows={seats.filter(({ runId }) => runId.toLowerCase().includes(search)).map(({ runId, player }) => [
+          runId ? <ArchiveLink path="/runs" id={runId} /> : valueText(null),
+          valueText(player.player_id), valueText(player.final_rank),
+          valueText(player.final_net_worth_estimate), valueText(player.fallbacks_used),
+        ])} />
     </>}
   </ArchivePage>
 }
