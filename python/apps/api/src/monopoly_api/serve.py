@@ -11,7 +11,7 @@ from urllib.request import urlopen
 
 from monopoly_arena.execution_policy import data_root
 from monopoly_arena.job_store import JobStore
-from monopoly_arena.worker import writer_lock
+from monopoly_arena.ownership import writer_lock
 from .bootstrap import prepare_runtime
 from .paths import resolve_repo_root
 

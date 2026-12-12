@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import hashlib
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import re
@@ -12,8 +12,9 @@ from typing import Any, Callable
 from fastapi import WebSocket
 
 from monopoly_arena import LlmRunner, OpenRouterClient, PlayerConfig
+from monopoly_arena.ownership import claim_output
 from monopoly_arena.player_config import DEFAULT_SYSTEM_PROMPT, derive_model_display_name, validate_player_entries
-from monopoly_arena.treatment import treatment_fingerprint
+from monopoly_arena.treatment import local_run_id, treatment_fingerprint
 from monopoly_engine import create_initial_state
 from monopoly_telemetry import RunFiles, build_run_files
 from monopoly_telemetry.commit import Recovery, prepare_recovery
@@ -52,14 +53,15 @@ class RunManager:
             validate_player_entries([p.to_status() for p in players], source="Run")
             settings = dict(max_turns=max_turns, max_trade_exchanges=max_trade_exchanges,
                             max_auction_actions=max_auction_actions)
-            run_id = self._generate_run_id(seed, players, **settings)
+            run_id = local_run_id("mock", seed, players, **settings)
             if self._runner and self._run_id == run_id:
                 return run_id
             files = build_run_files(self.saved.root, run_id)
-            if files.run_dir.exists() and any(files.run_dir.iterdir()):
-                raise ValueError("Run already exists. Use recovery or a distinct run id.")
-            await self._stop_run_locked()
-            return await self._launch(files, players, DecisionIndex(files, entries=()), None, seed=seed, **settings)
+            with ExitStack() as owner:
+                owner.enter_context(claim_output(files.run_dir, new_run=True))
+                await self._stop_run_locked()
+                return await self._launch(owner, files, players, DecisionIndex(files, entries=()),
+                                          None, seed=seed, **settings)
 
     async def recover_run(self, run_id: str) -> str:
         async with self._lock:
@@ -70,29 +72,37 @@ class RunManager:
             files = self.saved.files(run_id)
             if files is None:
                 raise FileNotFoundError(f"Run '{run_id}' was not found.")
-            if (files.run_dir / "operator_stop.json").exists():
-                raise ValueError("An operator-stopped game cannot be resumed.")
-            if _metadata(files.run_dir / "completion.json").get("complete"):
-                raise ValueError("Completed runs cannot be recovered as interrupted runs.")
+            with ExitStack() as owner:
+                owner.enter_context(claim_output(files.run_dir))
+                return await self._recover(owner, files)
 
-            config = _metadata(files.run_config_path)
-            if config.get("treatment_fingerprint") != treatment_fingerprint():
-                raise ValueError("Cannot resume under a different executable treatment")
-            if config.get("run_id") != run_id:
-                raise ValueError("Run configuration does not match the requested run id.")
-            settings = _recovery_settings(config)
-            index = DecisionIndex(files, entries=())
-            players, plan = await asyncio.to_thread(_prepare, files, config, index)
-            if re.fullmatch(r"mock--?[0-9]+-[0-9a-f]{8}", run_id) and run_id != self._generate_run_id(
-                settings["seed"], players, max_turns=settings["max_turns"],
-                max_trade_exchanges=settings["max_trade_exchanges"],
-                max_auction_actions=settings["max_auction_actions"],
-            ):
-                raise ValueError("The recorded settings and prompts do not match the local run id.")
-            return await self._launch(files, players, index, plan, **settings)
+    async def _recover(self, owner: ExitStack, files: RunFiles) -> str:
+        run_id = files.run_id
+        if (files.run_dir / ".writer.lock").exists():
+            raise ValueError("Cloud jobs must be recovered from the dashboard.")
+        if (files.run_dir / "operator_stop.json").exists():
+            raise ValueError("An operator-stopped game cannot be resumed.")
+        if _metadata(files.run_dir / "completion.json").get("complete"):
+            raise ValueError("Completed runs cannot be recovered as interrupted runs.")
+
+        config = _metadata(files.run_config_path)
+        if config.get("treatment_fingerprint") != treatment_fingerprint():
+            raise ValueError("Cannot resume under a different executable treatment")
+        if config.get("run_id") != run_id:
+            raise ValueError("Run configuration does not match the requested run id.")
+        settings = _recovery_settings(config)
+        index = DecisionIndex(files, entries=())
+        players, plan = await asyncio.to_thread(_prepare, files, config, index)
+        if re.fullmatch(r"mock--?[0-9]+-[0-9a-f]{8}", run_id) and run_id != local_run_id(
+            "mock", settings["seed"], players, max_turns=settings["max_turns"],
+            max_trade_exchanges=settings["max_trade_exchanges"],
+            max_auction_actions=settings["max_auction_actions"],
+        ):
+            raise ValueError("The recorded settings and prompts do not match the local run id.")
+        return await self._launch(owner, files, players, index, plan, **settings)
 
     async def _launch(
-        self, files: RunFiles, players: list[PlayerConfig], index: DecisionIndex,
+        self, owner: ExitStack, files: RunFiles, players: list[PlayerConfig], index: DecisionIndex,
         plan: Recovery | None, **settings: Any,
     ) -> str:
         client = self._openrouter_factory()
@@ -125,6 +135,17 @@ class RunManager:
         self._snapshot = snapshot
         self._turn_index = snapshot["turn_index"]
         self._runner_task = asyncio.create_task(self._run_loop(runner, files, index))
+        lease = owner.pop_all()
+
+        def finished(task: asyncio.Task[None]) -> None:
+            lease.close()
+            if task.cancelled() and self._runner is runner:
+                # Cancelled before entering the run loop and its cleanup.
+                self._runner = None
+                asyncio.create_task(client.aclose())
+                self._feed.status_changed()
+
+        self._runner_task.add_done_callback(finished)
         self._feed.publish("SNAPSHOT", snapshot)
         self._feed.status_changed()
         return files.run_id
@@ -202,40 +223,6 @@ class RunManager:
 
     async def subscribe(self, websocket: WebSocket, *, status: bool = False) -> None:
         await self._feed.subscribe(websocket, self.get_snapshot(), status=status)
-
-    @staticmethod
-    def _generate_run_id(
-        seed: int,
-        players: list[PlayerConfig],
-        *,
-        max_turns: int | None,
-        max_trade_exchanges: int,
-        max_auction_actions: int,
-    ) -> str:
-        players_blob = [
-            {
-                "player_id": player.player_id,
-                "name": player.name,
-                "openrouter_model_id": player.openrouter_model_id,
-                "system_prompt": player.system_prompt,
-                "provider": player.provider,
-                "reasoning": player.reasoning,
-            }
-            for player in players
-        ]
-        seed_blob = json.dumps(
-            {
-                "seed": seed,
-                "treatment_fingerprint": treatment_fingerprint(),
-                "players": players_blob,
-                "max_turns": max_turns,
-                "max_trade_exchanges": max_trade_exchanges,
-                "max_auction_actions": max_auction_actions,
-            },
-            sort_keys=True,
-        )
-        digest = hashlib.sha1(seed_blob.encode("utf-8")).hexdigest()[:8]
-        return f"mock-{seed}-{digest}"
 
     def get_recent_decisions(self, limit: int) -> list[dict[str, Any]]:
         if self._decision_index is None:

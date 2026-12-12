@@ -7,6 +7,7 @@ import time
 
 from .cloud_campaign import enqueue_cells, create_cell_job
 from .job_store import JobStore, encode
+from .ownership import writer_lock
 
 
 def _check_build(store: JobStore, campaign_id: str) -> None:
@@ -60,7 +61,6 @@ def run_campaign(store: JobStore, campaign_id: str) -> None:
 
 
 def resume_campaign_jobs(store: JobStore, campaign_id: str) -> None:
-    from .worker import writer_lock
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         pending = db.execute("""SELECT job_id,run_id FROM jobs JOIN campaigns USING(campaign_id)
