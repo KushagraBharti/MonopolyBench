@@ -555,6 +555,13 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
     assert rank["total_cost"] is card["usage"]["cost_per_game"] is card["decisions"]["total_decisions"] is None
     assert card["performance"]["win_rate_ci95"] == rank["win_rate_ci95"] is not None
     entries[1]["usage"]["by_model"]["m"] = original
+    # A trailing failed attempt can have a scorecard and a bill. Keep its
+    # spending in the budget, outside the completed-game denominator.
+    entries[1]["status"] = "failed"
+    rank, card, summary = publish()
+    assert rank["game_count"] == 1 and card["seat_count"] == 2
+    assert card["usage"]["total_cost"] == 2 and summary["actual_cost"] == 4
+    entries[1]["status"] = "completed"
 
     # A refreshed game changes source version and withdraws its cost total.
     entries[1]["cost_report"].update(total_actual_cost=None, known_cost_subtotal=0.75)

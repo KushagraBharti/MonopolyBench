@@ -715,8 +715,6 @@ def _samples(run_entries: list[dict[str, Any]]) -> dict[str, _ModelSample]:
         for name in ("scorecard", "usage", "cost_report"):
             if _dict(entry.get(name)).get("run_id", run_id) != run_id:
                 raise ValueError(f"{run_id}: {name} belongs to another game")
-        usage = _dict(entry.get("usage"))
-        report = _dict(entry.get("cost_report"))
         charged: set[str] = set()
         for player in _list(_dict(entry.get("scorecard")).get("players")):
             if not isinstance(player, dict):
@@ -730,16 +728,26 @@ def _samples(run_entries: list[dict[str, Any]]) -> dict[str, _ModelSample]:
                 continue
             charged.add(model_id)
             sample.games.append(entry)
-            receipt = _dict(_dict(usage.get("by_model")).get(model_id))
-            billed = _dict(_dict(report.get("by_model")).get(model_id))
-            cost = nonnegative_amount(receipt.get("cost"))
-            if not receipt and not billed and token_count(usage.get("attempt_count")) == 0 and _run_actual_cost(entry) == 0:
-                receipt = {"decision_count": 0, "total_tokens": 0}
-                cost = 0.0
-            elif cost != nonnegative_amount(billed.get("cost")):
-                cost = None
-            sample.usage.append({**receipt, "cost": cost})
+            sample.usage.append(_participant_receipt(entry, model_id))
     return samples
+
+
+def _participant_receipt(entry: dict[str, Any], model_id: str) -> dict[str, Any]:
+    usage, report = _dict(entry.get("usage")), _dict(entry.get("cost_report"))
+    receipt = _dict(_dict(usage.get("by_model")).get(model_id))
+    billed = _dict(_dict(report.get("by_model")).get(model_id))
+    attempts = usage.get("attempt_count")
+    if (not receipt and not billed and type(attempts) is int and attempts == 0
+            and report.get("attempt_count", 0) == 0 and _run_actual_cost(entry) == 0
+            and batch_cost_coverage([entry]) == "complete" and usage.get("cost_coverage", "complete") == "complete"):
+        return {"cost": 0.0, "decision_count": 0, "total_tokens": 0}
+    cost = nonnegative_amount(receipt.get("cost"))
+    if cost != nonnegative_amount(billed.get("cost")) or any(
+        row.get("missing_cost_attempt_count") or row.get("cost_coverage", "complete") != "complete"
+        for row in (receipt, billed)
+    ):
+        cost = None
+    return {**receipt, "cost": cost}
 
 
 def _ranking_row(model_id: str, sample: _ModelSample) -> dict[str, Any]:
@@ -776,7 +784,9 @@ def _leaderboard(samples: dict[str, _ModelSample]) -> dict[str, Any]:
         key=lambda item: (
             item.get("win_rate") is not None,
             item.get("win_rate") or 0,
+            item.get("average_final_net_worth") is not None,
             item.get("average_final_net_worth") or 0,
+            item.get("total_cost") is not None,
             -(item.get("total_cost") or 0),
         ),
         reverse=True,
@@ -1267,6 +1277,9 @@ def _model_card(
 
 
 def _model_card_markdown(card: dict[str, Any]) -> str:
+    def interval_text(value: dict[str, float] | None) -> str:
+        return f"{value['lower']:.4g} to {value['upper']:.4g}" if value else "unavailable"
+
     usage = card.get("usage", {})
     performance = card.get("performance", {})
     decisions = card.get("decisions", {})
@@ -1281,6 +1294,7 @@ def _model_card_markdown(card: dict[str, Any]) -> str:
             "",
             f"- Model id: `{card.get('model_id')}`",
             f"- Model card version: `{card.get('model_card_version')}`",
+            f"- Metrics version: `{card.get('metrics_version')}`",
             "- Prompt pipeline: unchanged",
             "- Private thoughts: linked via replay/review artifacts, not quoted here",
             "",
@@ -1290,8 +1304,11 @@ def _model_card_markdown(card: dict[str, Any]) -> str:
             f"- Occupied seats: {card.get('seat_count')}",
             f"- Distinct known seeds: {card.get('seed_count')} ({card.get('missing_seed_game_count')} games missing seeds)",
             f"- Win rate per seat: {performance.get('win_rate')}",
+            f"- 95% win interval by seed: {interval_text(performance.get('win_rate_ci95'))}",
             f"- Average rank: {performance.get('average_rank')}",
             f"- Average final net worth: {performance.get('average_final_net_worth')}",
+            f"- Approximate 95% net worth interval by seed: {interval_text(performance.get('final_net_worth_ci95'))}",
+            "- Intervals assume independent seeds and fixed seat assignments.",
             f"- Bankruptcy rate: {performance.get('bankruptcy_rate')}",
             "",
             "## Reliability And Cost",
@@ -1302,6 +1319,7 @@ def _model_card_markdown(card: dict[str, Any]) -> str:
             f"- Fallback rate: {decisions.get('fallback_rate')}",
             f"- Total tokens: {usage.get('total_tokens')}",
             f"- Total cost: {usage.get('total_cost')}",
+            f"- Games with verified cost: {usage.get('games_with_cost')} of {card.get('full_game_count')}",
             f"- Cost per completed game: {usage.get('cost_per_game')}",
             f"- Cost per decision: {usage.get('cost_per_decision')}",
             "",
