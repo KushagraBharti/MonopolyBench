@@ -104,6 +104,53 @@ def test_live_committed_snapshot_batch_and_export_range(cloud, monkeypatch, tmp_
     assert response.status_code == 206 and response.content == bytes(range(10, 20))
 
 
+def test_live_tail_opens_at_one_committed_boundary_then_streams_normally(setup_client):
+    import json
+    from monopoly_arena.cloud_campaign import run_config
+    from monopoly_arena.journal import Journal
+
+    client, store, _ = setup_client
+    job_id = store.create_job(run_config(42, "table", max_turns=5), kind="smoke", key="table")["job_id"]
+    journal = Journal(store, job_id, store.claim(job_id))
+    url = f"wss://testserver/api/jobs/{job_id}/ws"
+    path = store.root / "runs/table/events.jsonl"
+    snapshot = {"run_id": "table", "turn_index": 2}
+    # Include a record that crosses several read boundaries, with UTF-8 text.
+    events = [{"seq": i, "text": "🎲" * 40} for i in range(502)]
+    events[250]["text"] *= 1000
+    with journal.transition("advance", snapshot={**snapshot, "turn_index": 1}):
+        journal.write(path, b"".join((json.dumps(e, ensure_ascii=False) + "\n").encode() for e in events), append=True)
+    with journal.transition("advance", snapshot=snapshot):
+        journal.write(path, b'{"seq":502}\n', append=True)
+    with journal.transition("artifact"):
+        journal.write(store.root / "runs/table/note.txt", b"done")
+
+    with client.websocket_connect(url + "?tail=500") as socket:
+        assert socket.receive_json()["type"] == "HELLO"
+        journal.write(path, b'{"seq":503}\n', append=True)
+        initial = socket.receive_json()
+        assert initial["type"] == "SNAPSHOT" and initial["reset"]
+        assert initial["commit_seq"] == 3 and initial["snapshot"] == snapshot
+        assert initial["events"] == events[3:] + [{"seq": 502}]
+        delta = socket.receive_json()
+        assert delta["type"] == "EVENT" and delta["commit_seq"] == 4
+        assert delta["events"] == [{"seq": 503}]
+
+    with path.open("ab") as handle:
+        handle.write(b'{"seq":504}\n{"seq":')
+    with client.websocket_connect(url + "?tail=1") as socket:
+        assert socket.receive_json()["type"] == "HELLO"
+        assert socket.receive_json()["events"] == [{"seq": 503}]
+    # Legacy viewers still start at the first commit. Resumes never skip a commit.
+    with client.websocket_connect(url) as socket:
+        assert socket.receive_json()["type"] == "HELLO"
+        assert socket.receive_json()["events"] == events
+    with client.websocket_connect(url + "?tail=1&after=1&generation=0") as socket:
+        assert socket.receive_json()["type"] == "HELLO"
+        for commit in (2, 3, 4):
+            assert socket.receive_json()["commit_seq"] == commit
+
+
 def test_decision_pages_and_artifacts_only_expose_committed_bytes(cloud, monkeypatch, tmp_path):
     import json
     from monopoly_arena.cloud_campaign import run_config

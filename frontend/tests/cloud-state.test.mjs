@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mergeCloudView, useCloudStore } from '../src/state/cloud.ts'
+import { liveQuery, mergeCloudView, useCloudStore } from '../src/state/cloud.ts'
 
 const event = (seq, run_id = 'run-a') => ({ seq, run_id, type: 'TURN_STARTED', payload: {} })
 const message = (overrides = {}) => ({ job_id: 'job-a', run_id: 'run-a', commit_seq: 5, recovery_generation: 0, reset: false, snapshot: { run_id: 'run-a', turn_index: 2 }, events: [event(1)], ...overrides })
@@ -45,9 +45,11 @@ test('accepted-envelope signal and separate job caches prevent cross-panel stale
   assert.equal(useCloudStore.getState().views['job-b'].runId, 'run-b')
 })
 
-test('event window stays bounded without using arrival time for ordering', () => {
-  const view = mergeCloudView(undefined, message({ events: Array.from({ length: 600 }, (_, i) => event(599 - i)) }))
+test('first visit requests the visible window, older servers may send more and reconnects resume every commit', () => {
+  assert.equal(new URLSearchParams(liveQuery()).get('tail'), '500')
+  const view = mergeCloudView(undefined, message({ recovery_generation: 2, events: Array.from({ length: 600 }, (_, i) => event(599 - i)) }))
   assert.equal(view.events.length, 500)
   assert.equal(view.events[0].seq, 100)
   assert.equal(view.events.at(-1).seq, 599)
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(liveQuery(view))), { after: '5', generation: '2' })
 })
