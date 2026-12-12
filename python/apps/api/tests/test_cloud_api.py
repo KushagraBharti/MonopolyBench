@@ -80,6 +80,30 @@ def test_smoke_preparation_is_immutable_and_launch_idempotent(cloud, monkeypatch
     assert client.get(f"/api/jobs/{job_id}/artifacts?path=../ledger.sqlite").status_code == 409
 
 
+@pytest.mark.parametrize("kind", ["games", "smoke"])
+def test_review_and_retry_after_interrupted_launch(setup_client, monkeypatch, kind):
+    from test_cloud_dashboard import validate
+    client, store, _ = setup_client
+    monkeypatch.setenv("MB_DEMO", "1")
+    path = "/api/" + kind
+    assert client.get("/api/dashboard?view=cards").json()["status"]["demo"]
+    review = client.post(path + "/prepare?summary=true", json={"count": 2} if kind == "smoke" else {}).json()
+    validate(review, "gameReview")
+    assert review["demo"] and not store.rows("SELECT * FROM jobs")
+    prepared = store.state("prepare:" + review["preparation_id"])
+    assert prepared["configs"] == review["configs"] and prepared["preflight"]["passed"]
+    body = {"preparation_id": review["preparation_id"], "idempotency_key": "retry-launch"}
+    # Simulate the durable prefix left if the request dies after the first insert.
+    first = store.create_job(review["configs"][0], kind="smoke" if kind == "smoke" else "single",
+                             key=f"{prepared['kind']}:{review['preparation_id']}:0")
+    links = client.post(path + "?summary=true", json=body).json()
+    validate(links, "gameLinks")
+    assert links[0]["job_id"] == first["job_id"]
+    full = client.post(path, json=body).json()
+    assert links == [{"job_id": job["job_id"]} for job in full]
+    assert len(store.rows("SELECT * FROM jobs")) == len(links) == len(review["configs"])
+
+
 def test_live_committed_snapshot_batch_and_export_range(cloud, monkeypatch, tmp_path):
     import json
     from monopoly_arena.cloud_campaign import run_config

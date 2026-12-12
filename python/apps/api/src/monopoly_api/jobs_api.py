@@ -204,7 +204,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         store.audit("resume_all", {"waiting_for_worker": waiting, "skipped": [entry["job_id"] for entry in skipped]}, "dashboard")
         return {"ok": True, "waiting_for_worker": waiting, "skipped": skipped}
 
-    def prepare_games(models: list[str], effort: str, max_turns: int | None, count: int, cost_budget: float | None, kind: str):
+    def prepare_games(models: list[str], effort: str, max_turns: int | None, count: int, cost_budget: float | None, kind: str, summary: bool):
         preparation = secrets.token_hex(16)
         configs = [run_config(secrets.randbits(32), f"{kind}-{preparation}-{i}", models, effort, max_turns) for i in range(count)]
         if cost_budget is not None:
@@ -212,17 +212,20 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
                 config["cost_budget"] = cost_budget
         result = {"preparation_id": preparation, "kind": kind, "configs": configs, "created_at": time.time(), "cost_estimate": None, "preflight": store.state("preflight")}
         store.set_state("prepare:"+preparation, result)
+        if summary:
+            return {"preparation_id": preparation, "configs": configs, "created_at": result["created_at"],
+                    "demo": os.getenv("MB_DEMO") == "1"}
         return result
 
     @app.post("/api/smoke/prepare")
-    def prepare(body: Smoke):
-        return prepare_games(body.models, body.effort, body.max_turns, body.count, body.cost_budget, "smoke")
+    def prepare(body: Smoke, summary: bool = False):
+        return prepare_games(body.models, body.effort, body.max_turns, body.count, body.cost_budget, "smoke", summary)
 
     @app.post("/api/games/prepare")
-    def prepare_single(body: SingleGame):
-        return prepare_games(body.models, body.effort, body.max_turns, 1, body.cost_budget, "single")
+    def prepare_single(body: SingleGame, summary: bool = False):
+        return prepare_games(body.models, body.effort, body.max_turns, 1, body.cost_budget, "single", summary)
 
-    def launch_games(body: Launch, kind: str):
+    def launch_games(body: Launch, kind: str, summary: bool):
         prepared = store.state("prepare:"+body.preparation_id)
         if not prepared:
             raise HTTPException(404, "Preparation not found")
@@ -241,15 +244,15 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             db.execute("INSERT OR IGNORE INTO account_state VALUES(?,?,?)", (key, json.dumps(body.preparation_id), time.time()))
         jobs = [store.create_job(config, kind=kind, key=f"{kind}:{body.preparation_id}:{i}") for i, config in enumerate(prepared["configs"])]
         store.audit(kind + "_launch", {"jobs": [j["job_id"] for j in jobs]}, "dashboard")
-        return [detail(job["job_id"]) for job in jobs]
+        return [{"job_id": job["job_id"]} if summary else detail(job["job_id"]) for job in jobs]
 
     @app.post("/api/smoke")
-    def smoke(body: Launch):
-        return launch_games(body, "smoke")
+    def smoke(body: Launch, summary: bool = False):
+        return launch_games(body, "smoke", summary)
 
     @app.post("/api/games")
-    def single(body: Launch):
-        return launch_games(body, "single")
+    def single(body: Launch, summary: bool = False):
+        return launch_games(body, "single", summary)
 
     def campaign_file(campaign_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", campaign_id):
@@ -434,6 +437,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
                 "recent_jobs": jobs_view, "recent_campaigns": campaigns_view,
                 "recent_exports": export_entries(limit=6),
                 "status": {"active_workers": activity["running"], "account_stop": store.state("account_stop"),
+                           **({"demo": os.getenv("MB_DEMO") == "1"} if view == "cards" else {}),
                            "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free,
                            "preflight": connection_summary()}}
 

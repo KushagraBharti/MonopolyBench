@@ -101,6 +101,7 @@ export interface CampaignCards {
   preflight: CloudPreflightState | null
 }
 export interface DashboardCards extends Omit<CloudDashboard, 'recent_jobs' | 'recent_campaigns'> {
+  status: CloudDashboard['status'] & { demo: boolean }
   recent_campaigns: CampaignCard[]
   recent_jobs: (Pick<CloudJob, 'job_id' | 'kind' | 'status' | 'created_at' | 'cell_index' | 'export_status'> & {
     campaign_name: string | null; turn_index: number | null; models: string[]
@@ -119,6 +120,8 @@ export interface GamePrepareRequest {
   models: string[]; effort: 'low' | 'medium' | 'high'; max_turns: number | null; cost_budget: number | null; count?: number
 }
 export interface GamePreparation { preparation_id: string; configs: CloudConfig[]; created_at: number; [key: string]: unknown }
+export type GameReview = Pick<GamePreparation, 'preparation_id' | 'configs' | 'created_at'> & { demo: boolean }
+export type GameLinks = Pick<CloudJob, 'job_id'>[]
 /** POST /api/games and /api/smoke: starts the prepared games. */
 export interface GameStartRequest { preparation_id: string; idempotency_key: string }
 /** POST /api/resume-all preserves manual holds and reports games that could not resume. */

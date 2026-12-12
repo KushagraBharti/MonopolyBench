@@ -189,6 +189,8 @@ const jsonExamples = [
 jsonExamples.push({ file: "cloud_job.example.json", schema: "cloud.schema.json#/$defs/job" });
 jsonExamples.push({ file: "cloud_dashboardCards.example.json", schema: "cloud.schema.json#/$defs/dashboardCards" });
 jsonExamples.push({ file: "cloud_campaignCards.example.json", schema: "cloud.schema.json#/$defs/campaignCards" });
+jsonExamples.push({ file: "cloud_gameReview.example.json", schema: "cloud.schema.json#/$defs/gameReview" });
+jsonExamples.push({ file: "cloud_gameLinks.example.json", schema: "cloud.schema.json#/$defs/gameLinks" });
 jsonExamples.push({ file: "cloud_resumeAllResult.example.json", schema: "cloud.schema.json#/$defs/resumeAllResult" });
 jsonExamples.push({ file: "cloud_exportEntry.example.json", schema: "cloud.schema.json#/$defs/exportEntry" });
 jsonExamples.push({ file: "cloud_campaignPrepareRequest.example.json", schema: "cloud.schema.json#/$defs/campaignPrepareRequest" });

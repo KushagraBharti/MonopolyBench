@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type FormEvent } from 'react'
-import { cloudRequest, type CloudJob, type GamePreparation, type GamePrepareRequest } from '@/net/jobs'
+import { cloudRequest, type GamePrepareRequest } from '@/net/jobs'
+import type { GameReview, GameLinks } from '@contracts/cloud'
 import { BudgetField, BudgetNote, SeatTokens, Shell, Token } from './CloudShell'
 import { EFFORTS, capitalize, errorText, modelInfo, parseBudget, ROSTER, settingsLine, type Effort } from './cloudUi'
 
@@ -7,7 +8,7 @@ type Mode = 'single' | 'smoke'
 const MAX_SINGLE_TURNS = 10000
 
 interface Form { seats: string[]; effort: Effort; fullGame: boolean; turns: number; budget: string; count: number }
-interface Prepared { request: GamePrepareRequest; preparation: GamePreparation; idempotencyKey: string }
+interface Prepared { request: GamePrepareRequest; preparation: GameReview; idempotencyKey: string }
 
 const ENDPOINTS: Record<Mode, { prepare: string; start: string }> = {
   single: { prepare: '/games/prepare', start: '/games' },
@@ -39,7 +40,7 @@ function toRequest(mode: Mode, form: Form): GamePrepareRequest {
  * Two-step setup for games outside a campaign: choose settings, review the prepared games, then start explicitly.
  * Single games play to the end by default; model tests are short and capped at 10 turns.
  */
-function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs: CloudJob[]) => void; onCancel: () => void }) {
+function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs: GameLinks) => void; onCancel: () => void }) {
   const [form, setForm] = useState<Form>({ seats: ROSTER, effort: 'medium', fullGame: true, turns: mode === 'smoke' ? 5 : 200, budget: '', count: 1 })
   const [step, setStep] = useState<'setup' | 'review'>('setup')
   const [prepared, setPrepared] = useState<Prepared | null>(null)
@@ -61,7 +62,7 @@ function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs
     if (prepared && JSON.stringify(prepared.request) === JSON.stringify(request)) { setError(''); setStep('review'); return }
     lock.current = true; setBusy('review'); setError('')
     try {
-      const preparation = await cloudRequest<GamePreparation>(ENDPOINTS[mode].prepare, request)
+      const preparation = await cloudRequest<GameReview>(ENDPOINTS[mode].prepare + '?summary=true', request)
       setPrepared({ request, preparation, idempotencyKey: crypto.randomUUID() })
       setStep('review')
     } catch (err) { setError(errorText(err)) }
@@ -72,7 +73,7 @@ function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs
     if (!prepared || lock.current) return
     lock.current = true; setBusy('start'); setError('')
     try {
-      const jobs = await cloudRequest<CloudJob[]>(ENDPOINTS[mode].start, { preparation_id: prepared.preparation.preparation_id, idempotency_key: prepared.idempotencyKey })
+      const jobs = await cloudRequest<GameLinks>(ENDPOINTS[mode].start + '?summary=true', { preparation_id: prepared.preparation.preparation_id, idempotency_key: prepared.idempotencyKey })
       onStarted(Array.isArray(jobs) ? jobs : [])
     } catch (err) {
       setError(errorText(err))
@@ -84,19 +85,22 @@ function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs
 
   if (step === 'review' && prepared) return <div className="cb-review">
     <h2 className="cb-step-title">Review and start</h2>
-    <p>Nothing has started yet. {mode === 'single' ? 'This game starts' : `These ${configs.length} ${noun} start`} only when you press Start.</p>
+    <p>{configs.length === 1 ? 'The game starts' : `All ${configs.length} test games start`} only when you press Start.</p>
     {configs.map((config, i) => <article className="cb-test-row" key={config.run_id}>
       <strong>{mode === 'single' ? 'Your game' : `Test game ${i + 1}`}</strong>
       <SeatTokens models={config.players.map(p => p.openrouter_model_id)} labelled />
       <small>{settingsLine(config)}</small>
       <small className="cb-meta">Seed <code>{config.seed}</code> · Run <code>{config.run_id}</code></small>
     </article>)}
-    <section className="cb-section">
+    {prepared.preparation.demo ? <section className="cb-section">
+      <h3>Demo mode</h3>
+      <p>Local mock models will play. No provider charges apply.</p>
+    </section> : <section className="cb-section">
       <h3>Billing</h3>
       <p>{mode === 'single' ? 'The game is' : 'Test games are'} paid from your existing provider funding: your OpenRouter balance, or your own provider accounts for any keys connected to OpenRouter. This app makes no purchases. Cost depends on the models, how long the game runs and how much they reason.</p>
       {prepared.request.cost_budget != null ? <p>{mode === 'single' ? 'The game pauses' : 'Each test game pauses'} once its recorded spend reaches ${prepared.request.cost_budget.toFixed(2)}. This is not a hard cap.</p> : <p>No spend pause is set.</p>}
       <BudgetNote />
-    </section>
+    </section>}
     <p className="cb-hint">{mode === 'single' ? 'A single game is not a balanced research campaign: seats don’t rotate and it isn’t paired with other boards. Its moves, prompts and replay files are still saved like any other game.' : 'Test games are excluded from research. Their files are still saved.'}</p>
     {error ? <p className="cb-error" role="alert">{error}</p> : null}
     <div className="cb-actions">
