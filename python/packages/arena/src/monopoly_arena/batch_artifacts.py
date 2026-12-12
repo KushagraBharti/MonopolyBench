@@ -8,13 +8,15 @@ import json
 import math
 import random
 import re
+import sys
 from pathlib import Path
 from statistics import mean, median, stdev
 from typing import Any
 
 from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, usage_calls_jsonl
+from monopoly_telemetry.execution_cost import first_number
 from monopoly_telemetry.run_files import read_json_object
-from monopoly_telemetry.writer_jsonl import read_jsonl_lenient, write_jsonl
+from monopoly_telemetry.writer_jsonl import atomic_write_text, read_jsonl_lenient, write_jsonl
 from monopoly_telemetry.analysis import FAILURE_TAXONOMY_VERSION
 
 from .player_config import PlayerConfig
@@ -165,8 +167,20 @@ def batch_paths(runs_root: Path, batch_id: str) -> dict[str, Path]:
     }
 
 
+def nonnegative_amount(value: Any) -> float | None:
+    """Only finite, nonnegative provider amounts can establish available credit or spend."""
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
 def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root: Path) -> dict[str, Any]:
-    cost_budget = config.get("cost_budget", DEFAULT_BATCH_BUDGET)
+    cost_budget = nonnegative_amount(config.get("cost_budget", DEFAULT_BATCH_BUDGET))
+    if cost_budget is None:
+        raise ValueError("cost_budget must be a finite nonnegative number")
+    policy = str(config.get("budget_policy") or "stop_immediately")
+    if policy not in {"stop_immediately", "report_only"}:
+        raise ValueError("Unknown batch budget_policy")
     concurrency = config.get("concurrency", DEFAULT_BATCH_CONCURRENCY)
     return {
         "schema_version": "v1",
@@ -181,9 +195,9 @@ def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root:
         "max_turns": int(config.get("max_turns") or 200),
         "batch_artifact_dir": str(runs_root / "batches" / batch_id),
         "run_artifact_root": str(runs_root),
-        "cost_budget": float(cost_budget) if isinstance(cost_budget, (int, float)) else DEFAULT_BATCH_BUDGET,
+        "cost_budget": cost_budget,
         "cost_budget_unit": str(config.get("cost_budget_unit") or "usd_openrouter_reported"),
-        "budget_policy": str(config.get("budget_policy") or "stop_immediately"),
+        "budget_policy": policy,
         "token_budget": config.get("token_budget"),
         "concurrency": int(concurrency) if isinstance(concurrency, (int, float)) else DEFAULT_BATCH_CONCURRENCY,
         "resume": bool(config.get("resume", True)),
@@ -227,7 +241,8 @@ def write_batch_static_artifacts(
     _write_json(paths["seed_manifest"], _seed_manifest(config, specs))
     _write_json(paths["seat_manifest"], _seat_manifest(config, specs))
     _write_json(paths["model_pricing_snapshot"], pricing_snapshot)
-    _write_json(paths["budget_report"], _budget_report(config, [], credits_before=credits_before))
+    if not paths["budget_report"].exists():
+        _write_json(paths["budget_report"], _budget_report(config, [], credits_before=credits_before))
 
 
 def write_batch_dynamic_artifacts(
@@ -241,7 +256,7 @@ def write_batch_dynamic_artifacts(
 ) -> None:
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
-    _write_json(paths["run_index"], {"schema_version": "v1", "runs": run_entries})
+    atomic_write_text(paths["run_index"], json.dumps({"schema_version": "v1", "runs": run_entries}, separators=(",", ":")))
     write_jsonl(paths["run_index_jsonl"], run_entries)
     results = [_result_entry(entry) for entry in run_entries]
     write_jsonl(paths["results"], results)
@@ -340,9 +355,9 @@ def batch_actual_cost(run_entries: list[dict[str, Any]]) -> float:
     for entry in run_entries:
         value = _run_actual_cost(entry)
         if value is None:
-            value = _dict(entry.get("cost_report")).get("known_cost_subtotal")
-        if isinstance(value, (int, float)):
-            total += float(value)
+            value = nonnegative_amount(_dict(entry.get("cost_report")).get("known_cost_subtotal"))
+        if value is not None:
+            total += value
     return round(total, 10)
 
 
@@ -351,7 +366,7 @@ def batch_cost_coverage(run_entries: list[dict[str, Any]]) -> str:
         if str(entry.get("status", "")).startswith("not_started"):
             continue
         report = _dict(entry.get("cost_report"))
-        if _run_actual_cost(entry) is None or report.get("cost_coverage") == "partial_or_missing":
+        if _run_actual_cost(entry) is None or report.get("cost_coverage", "complete") != "complete":
             return "partial_or_missing"
     return "complete"
 
@@ -368,13 +383,13 @@ def batch_actual_tokens(run_entries: list[dict[str, Any]]) -> int:
 def _run_actual_cost(entry: dict[str, Any]) -> float | None:
     cost_report = _dict(entry.get("cost_report"))
     value = cost_report.get("total_actual_cost")
-    if isinstance(value, (int, float)):
-        return float(value)
+    if value is not None:
+        return nonnegative_amount(value)
     # Historical baseline reports used null for the sum of an empty attempt list.
     usage = _dict(entry.get("usage"))
     attempt_count = cost_report.get("attempt_count", usage.get("attempt_count"))
     coverage = cost_report.get("cost_coverage", usage.get("cost_coverage"))
-    if attempt_count == 0 and coverage == "complete":
+    if type(attempt_count) is int and attempt_count == 0 and coverage == "complete":
         return 0.0
     return None
 
@@ -403,8 +418,11 @@ def should_stop_for_budget(config: dict[str, Any], run_entries: list[dict[str, A
     if str(config.get("budget_policy") or "stop_immediately") != "stop_immediately":
         return None
     budget = config.get("cost_budget")
-    if isinstance(budget, (int, float)):
-        stop = recorded_cost_stop(float(budget), batch_actual_cost(run_entries),
+    if budget is not None:
+        amount = nonnegative_amount(budget)
+        if amount is None:
+            raise ValueError("cost_budget must be a finite nonnegative number")
+        stop = recorded_cost_stop(amount, batch_actual_cost(run_entries),
                                   complete=batch_cost_coverage(run_entries) == "complete")
         if stop:
             return stop
@@ -729,10 +747,9 @@ def _statistical_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
         turn_count = summary.get("turn_count")
         if isinstance(turn_count, int):
             turn_counts.append(turn_count)
-        cost_report = _dict(entry.get("cost_report"))
-        actual_cost = cost_report.get("total_actual_cost")
-        if isinstance(actual_cost, (int, float)):
-            costs.append(float(actual_cost))
+        actual_cost = _run_actual_cost(entry)
+        if actual_cost is not None:
+            costs.append(actual_cost)
     return {
         "schema_version": "v1",
         "statistical_summary_version": "statistical_summary_v1",
@@ -791,9 +808,9 @@ def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
         totals = _dict(usage.get("totals"))
         run_id = str(entry.get("run_id"))
         by_run[run_id] = {
-            "total_actual_cost": report.get("total_actual_cost"),
-            "input_tokens": totals.get("input_tokens") or totals.get("prompt_tokens"),
-            "output_tokens": totals.get("output_tokens") or totals.get("completion_tokens"),
+            "total_actual_cost": _run_actual_cost(entry),
+            "input_tokens": first_number(totals.get("input_tokens"), totals.get("prompt_tokens")),
+            "output_tokens": first_number(totals.get("output_tokens"), totals.get("completion_tokens")),
             "total_tokens": totals.get("total_tokens"),
             "reasoning_tokens": totals.get("reasoning_tokens"),
             "missing_usage_attempt_count": report.get("missing_usage_attempt_count"),
@@ -814,10 +831,11 @@ def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
                 },
             )
             aggregate["decision_count"] += int(model_row.get("decision_count") or 0)
-            if model_row.get("cost") is None:
+            model_cost = nonnegative_amount(model_row.get("cost"))
+            if model_cost is None:
                 aggregate["cost"] = None
-            elif aggregate["cost"] is not None and isinstance(model_row.get("cost"), (int, float)):
-                aggregate["cost"] += float(model_row["cost"])
+            elif aggregate["cost"] is not None:
+                aggregate["cost"] += model_cost
             for field in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "latency_ms"):
                 value = model_row.get(field)
                 if not isinstance(value, (int, float)) and field == "input_tokens":
@@ -1109,7 +1127,7 @@ def _model_card(
     total_decisions = sum(int(row.get("decision_count") or 0) for row in usage_rows)
     total_cost = (
         sum(float(row["cost"]) for row in usage_rows)
-        if usage_rows and all(isinstance(row.get("cost"), (int, float)) for row in usage_rows)
+        if usage_rows and all(nonnegative_amount(row.get("cost")) is not None for row in usage_rows)
         else None
     )
     total_tokens = _sum_usage_field(usage_rows, "total_tokens")
@@ -1119,10 +1137,12 @@ def _model_card(
     cached_tokens = _sum_usage_field(usage_rows, "cached_tokens")
     wins = sum(1 for row in player_rows if row.get("winner"))
     bankruptcy_count = sum(1 for row in player_rows if row.get("bankrupt"))
-    valid_first_response_count = sum(
-        int(row.get("decision_count") or 0) - int(row.get("retry_count") or row.get("retries_used") or 0)
-        for row in player_rows
+    # Automatic actions and baseline decisions have no model response.
+    valid_first_response_count = (
+        sum(int(row["valid_first_response_count"]) for row in player_rows)
+        if all(type(row.get("valid_first_response_count")) is int for row in player_rows) else None
     )
+    versions = {entry["scorecard"].get("scorecard_version") for entry in model_run_entries}
     retry_count = sum(int(row.get("retry_count") or row.get("retries_used") or 0) for row in player_rows)
     fallback_count = sum(int(row.get("fallback_count") or row.get("fallbacks_used") or 0) for row in player_rows)
     return {
@@ -1136,7 +1156,7 @@ def _model_card(
         "benchmark_version": "monopolybench_common_infra_v1",
         "engine_version": None,
         "contract_version": "v1",
-        "scoring_version": "scorecard_v1",
+        "scoring_version": next(iter(versions)) if len(versions) == 1 else "mixed",
         "failure_taxonomy_version": FAILURE_TAXONOMY_VERSION,
         "prompt_pipeline": {
             "status": "unchanged",
@@ -1156,7 +1176,8 @@ def _model_card(
             "total_decisions": total_decisions,
             "valid_first_response_count": valid_first_response_count,
             "valid_first_response_rate": (
-                valid_first_response_count / total_decisions if total_decisions else None
+                valid_first_response_count / total_decisions
+                if total_decisions and valid_first_response_count is not None else None
             ),
             "retry_count": retry_count,
             "retry_rate": retry_count / total_decisions if total_decisions else None,
@@ -1453,10 +1474,11 @@ def _add_cost_for_model(row: dict[str, Any], entry: dict[str, Any], model_id: st
     cost_report = _dict(entry.get("cost_report"))
     by_model = _dict(cost_report.get("by_model"))
     model_cost = _dict(by_model.get(model_id))
-    if not isinstance(model_cost.get("cost"), (int, float)):
+    amount = nonnegative_amount(model_cost.get("cost"))
+    if amount is None:
         row["total_cost"] = None
     elif row["total_cost"] is not None:
-        row["total_cost"] += float(model_cost["cost"])
+        row["total_cost"] += amount
 
 
 def _append_number(target: list[Any], value: Any) -> None:

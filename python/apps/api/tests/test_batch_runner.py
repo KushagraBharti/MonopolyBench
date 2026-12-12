@@ -75,7 +75,7 @@ def test_batch_runner_writes_index_and_resumes_without_charging_twice(tmp_path: 
     calls = client.calls
     assert calls > 0
     before = index_path.read_bytes()
-    asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+    asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
     assert client.calls == calls and index_path.read_bytes() == before
     batch_dir = tmp_path / "batches" / "batch-test"
     assert index_path == batch_dir / "run_index.jsonl"
@@ -166,6 +166,25 @@ def test_batch_runner_writes_index_and_resumes_without_charging_twice(tmp_path: 
     assert "Private thoughts: linked via replay/review artifacts, not quoted here" in markdown_text
     assert '"private_thought":"test"' not in markdown_text
 
+    # The last run can finish just before the derived index is published.
+    index = batch_dir / "run_index.json"
+    index.unlink()
+    index_path.unlink()
+    asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+    assert client.calls == calls and index_path.read_bytes() == before
+    marker = run_dir / "completion.json"
+    marker.unlink()
+    for indexed in (True, False):
+        if not indexed:
+            index.unlink()
+        with pytest.raises(ValueError, match="incomplete"):
+            asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
+        assert not marker.exists() and index_path.read_bytes() == before
+    index.write_text("{")
+    with pytest.raises(ValueError):
+        asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
+    assert index.read_text() == "{"
+
 
 @pytest.mark.parametrize("budget_policy,expected_runs", [("stop_immediately", 1), ("report_only", 2)])
 def test_batch_failure_continuation_obeys_unknown_cost_budget_guard(tmp_path: Path, budget_policy, expected_runs) -> None:
@@ -219,6 +238,11 @@ def test_batch_budget_preflight_uses_historical_actual_costs() -> None:
     assert preflight["remaining_budget"] == 0.5
     assert preflight["would_exceed_remaining_budget"] is True
     assert should_stop_for_budget(config, entries) == "remaining_budget_0.5_less_than_historical_max_run_cost_0.6"
+    for invalid in (False, -1, float("nan"), float("inf"), 10**400):
+        malformed = {"cost_report": {"total_actual_cost": invalid, "known_cost_subtotal": invalid}}
+        assert should_stop_for_budget(config, [malformed]) == "incomplete_cost_coverage_cannot_verify_remaining_budget"
+        with pytest.raises(ValueError, match="cost_budget"):
+            should_stop_for_budget({"cost_budget": invalid}, [])
 
 
 SCENARIOS = [
@@ -249,6 +273,11 @@ def test_micro_batch_uses_recorded_spend_before_another_scenario(tmp_path, budge
     if rows:
         assert cost["by_model"]["test/model"]["cost"] == total
         assert cost["by_run"][rows[0]["run_id"]]["cost"] == 0.5
+        prior = index.read_bytes()
+        reused = {**config, "model_ids": ["other/model"]}
+        with pytest.raises(FileExistsError):
+            asyncio.run(run_batch(reused, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
+        assert index.read_bytes() == prior
 
 
 def test_mixed_batch_keeps_full_game_expenses_in_the_shared_cap(tmp_path):
@@ -266,6 +295,12 @@ def test_mixed_batch_screens_all_fixtures_before_spending_on_full_games(tmp_path
     config = {"batch_type": "mixed", "seeds": [11], "max_turns": 2,
               "scenario_ids": [SCENARIOS[0], "unknown-fixture"]}
     with pytest.raises(ValueError, match="Quarantined"):
+        asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
+    config.update(scenario_ids=SCENARIOS, model_ids=["test/m", "test_m"])
+    with pytest.raises(ValueError, match="Model IDs"):
+        asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
+    config.update(model_ids=["test/m"], budget_policy="stop_immediatly")
+    with pytest.raises(ValueError, match="budget_policy"):
         asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: pytest.fail("created client")))
 
 

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
 from monopoly_engine import canonical_event_lines, replay_actions
 from monopoly_engine.replay import iter_jsonl, load_jsonl
-from monopoly_telemetry import RunFiles
+from monopoly_telemetry import RunFiles, build_run_files
+from monopoly_telemetry.inventory import file_fingerprint, safe_path
 from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import read_jsonl_lenient, write_jsonl
 
@@ -48,6 +51,92 @@ MAJOR_EVENT_TYPES = {
     "SENT_TO_JAIL",
     "CASH_CHANGED",
 }
+
+
+def completed_run_exists(run_dir: Path) -> bool:
+    """Verify completion evidence before treating an existing run as paid and final."""
+    required = [
+        "summary.json",
+        "scorecard.json",
+        "scorecard_players.json",
+        "replay_report.json",
+        "state_replay_report.json",
+        "artifact_replay_report.json",
+        "trace_summary.json",
+        "failure_summary.json",
+        "artifact_manifest.json",
+        "completion.json",
+        "run_config.json",
+        "usage.json",
+        "cost_report.json",
+    ]
+    try:
+        if not (run_dir / "state").is_dir():
+            return False
+        evidence: dict[str, dict[str, Any]] = {}
+        for name in required:
+            value = json.loads((run_dir / name).read_text(encoding="utf-8"))
+            if not isinstance(value, (dict, list)) or not value:
+                return False
+            if isinstance(value, dict):
+                if value.get("run_id", run_dir.name) != run_dir.name:
+                    return False
+                if name.endswith("replay_report.json") and value.get("status") != "passed":
+                    return False
+                if name in {"completion.json", "summary.json", "artifact_manifest.json"}:
+                    evidence[name] = value
+            elif name != "scorecard_players.json":
+                return False
+        completion = evidence["completion.json"]
+        if (completion.get("run_id") != run_dir.name or completion.get("complete") is not True
+                or completion.get("finalized") is not True or completion.get("replay_status") != "passed"):
+            return False
+        # Replay strictly parses and reconciles all three canonical logs in one pass.
+        events, reports = _verify_logs(build_run_files(run_dir.parent, run_dir.name))
+        if not events or reports["replay_report"]["status"] != "passed":
+            return False
+        terminal = events[-1]
+        summary = evidence["summary.json"]
+        if (summary.get("winner_player_id") != terminal["payload"].get("winner_player_id")
+                or summary.get("reason") != terminal["payload"].get("reason")
+                or summary.get("turn_count") != terminal.get("turn_index")):
+            return False
+        terminal_snapshots = [json.loads(path.read_text(encoding="utf-8"))
+                              for path in (run_dir / "state").glob(f"turn_{terminal['turn_index']:04d}*.json")]
+        if not any(snapshot.get("phase") == "GAME_OVER" for snapshot in terminal_snapshots):
+            return False
+        return _verify_inventory(run_dir, evidence["artifact_manifest.json"]["artifacts"])
+    except (ValueError, OSError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def _verify_inventory(run_dir: Path, artifacts: list[dict[str, Any]]) -> bool:
+    # Human review is post-hoc annotation, outside the frozen execution evidence.
+    mutable = {"review_queue.jsonl", "reviews/review_labels.jsonl", "reviews/review_summary.json"}
+    excluded = mutable | {"artifact_manifest.json", "completion.json"}
+    files = {}
+    for path in run_dir.rglob("*"):
+        if path.is_symlink():
+            return False
+        relative = path.relative_to(run_dir).as_posix()
+        if path.is_file() and not path.name.startswith(".") and relative not in excluded:
+            files[relative] = path
+    for artifact in artifacts:
+        # Legacy Windows manifests used native separators. Validate after normalization.
+        name = safe_path(artifact["relative_path"].replace("\\", "/"))
+        if name in mutable:
+            continue
+        if artifact.get("exists") is False:
+            if (run_dir / name).exists():
+                return False
+            continue
+        # Only open files discovered inside this run. Popping also rejects duplicate entries.
+        member = files.pop(name, None)
+        if artifact.get("exists") is not True or member is None:
+            return False
+        if file_fingerprint(member) != {"bytes": artifact.get("bytes"), "sha256": artifact.get("sha256")}:
+            return False
+    return not files
 
 
 def write_replay_verification_artifacts(run_files: RunFiles) -> dict[str, Any]:

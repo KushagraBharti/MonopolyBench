@@ -9,13 +9,15 @@ from typing import Any, Callable
 
 from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, init_run_files, usage_calls_jsonl
 from monopoly_telemetry.run_files import read_json_object
-from monopoly_telemetry.writer_jsonl import write_jsonl
+from monopoly_telemetry.writer_jsonl import read_jsonl_strict, write_jsonl
 
 from .batch_artifacts import (
     DEFAULT_SEAT_MODE,
+    BatchRunSpec,
     batch_paths,
     build_batch_run_specs,
     build_run_entry,
+    nonnegative_amount,
     normalized_batch_config,
     recorded_cost_stop,
     should_stop_for_budget,
@@ -26,6 +28,7 @@ from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient
 from .paths import default_players_config_path, resolve_repo_path, resolve_repo_root
 from .player_config import build_player_configs
+from .replay_verification import completed_run_exists
 
 
 async def run_batch(
@@ -36,6 +39,7 @@ async def run_batch(
 ) -> Path:
     batch_id = str(config.get("batch_id") or config.get("output_dir") or "batch")
     batch_type = str(config.get("batch_type") or "full_game")
+    runs_root = resolve_repo_path(str(runs_dir)) if runs_dir else resolve_repo_root() / "runs"
     if batch_type in {"micro_suite", "mixed"}:
         # Screen the entire selection before even the full-game component can spend.
         catalog = importlib.import_module("monopoly_microbench.catalog")
@@ -49,10 +53,25 @@ async def run_batch(
         if len(set(selected)) != len(selected):
             raise ValueError("Duplicate scenario IDs would share the same run directory.")
         sources = catalog.preflight_selection(selected)
+        model_configs = _micro_models(config)
+        micro_id = str(config.get("micro_batch_id") or f"{batch_id}-micro-suite") if batch_type == "mixed" else batch_id
+        model_ids = [_safe_micro_id(row["openrouter_model_id"]) for row in model_configs]
+        if len(set(model_ids)) != len(model_ids):
+            raise ValueError("Model IDs would share the same micro run directory.")
+        # A micro run has no resume protocol. Check collisions before full games can spend.
+        for name in dict.fromkeys((batch_id, micro_id)):
+            directory = runs_root / "batches" / name
+            if directory.exists() and any(directory.iterdir()):
+                raise FileExistsError(f"Batch directory already in use: {directory}")
+        for model in model_ids:
+            for scenario in sources:
+                target = runs_root / "micro" / f"{micro_id}-{model}-{scenario}"
+                if target.exists():
+                    raise FileExistsError(f"Micro run already exists: {target}")
         run_component = _run_mixed_batch if batch_type == "mixed" else _run_micro_suite_batch
         return await run_component(
             config, batch_id=batch_id, suite_id=suite_id, sources=sources,
-            runs_dir=runs_dir, openrouter_factory=openrouter_factory,
+            runs_root=runs_root, model_configs=model_configs, openrouter_factory=openrouter_factory,
         )
     seeds = [int(seed) for seed in config.get("seeds", []) if isinstance(seed, (int, float))]
     matches = int(config.get("matches", len(seeds) if seeds else 0))
@@ -71,7 +90,6 @@ async def run_batch(
     if not seeds:
         raise ValueError("Batch config must include a non-empty seeds list.")
 
-    runs_root = resolve_repo_path(str(runs_dir)) if runs_dir else resolve_repo_root() / "runs"
     players = build_player_configs(requested_players=None, config_path=players_file)
     factory = openrouter_factory or OpenRouterClient
     seat_mode = str(config.get("seat_permutation") or DEFAULT_SEAT_MODE)
@@ -101,10 +119,19 @@ async def run_batch(
         max_trade_exchanges=max_trade_exchanges,
         max_auction_actions=max_auction_actions,
     )
-    metadata_client = factory()
-    pricing_snapshot = await _openrouter_metadata_snapshot(metadata_client, method_name="get_models")
-    credits_before = await _openrouter_metadata_snapshot(metadata_client, method_name="get_credits")
-    await _maybe_close(metadata_client)
+    run_entries = _existing_runs(paths["run_index"], runs_root, specs, resume=normalized_config["resume"])
+    seen_run_ids = {entry["run_id"] for entry in run_entries}
+    budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
+    prior_budget = read_json_object(paths["budget_report"]) if run_entries else {}
+    if run_entries:
+        # A later provider quote cannot stand in for the original launch price.
+        pricing_snapshot = read_json_object(paths["model_pricing_snapshot"])
+        credits_before = _dict(prior_budget.get("credits_before"))
+    else:
+        metadata_client = factory()
+        pricing_snapshot = await _openrouter_metadata_snapshot(metadata_client, method_name="get_models")
+        credits_before = await _openrouter_metadata_snapshot(metadata_client, method_name="get_credits")
+        await _maybe_close(metadata_client)
     write_batch_static_artifacts(
         paths=paths,
         config=normalized_config,
@@ -114,9 +141,11 @@ async def run_batch(
         credits_before=credits_before,
     )
 
-    run_entries: list[dict[str, Any]] = _read_existing_run_entries(paths["run_index"]) if normalized_config["resume"] else []
-    seen_run_ids = {str(entry.get("run_id")) for entry in run_entries}
-    budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
+    def publish(credits_after: dict[str, Any]) -> None:
+        write_batch_dynamic_artifacts(
+            paths=paths, config=normalized_config, run_entries=run_entries,
+            credits_before=credits_before, credits_after=credits_after, budget_stop_reason=budget_stop_reason,
+        )
 
     for spec in specs:
         if budget_stop_reason:
@@ -124,20 +153,6 @@ async def run_batch(
         if spec.run_id in seen_run_ids:
             continue
         run_files = init_run_files(runs_root, spec.run_id)
-        if normalized_config["resume"] and run_files.summary_path.exists():
-            entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="completed")
-            run_entries.append(entry)
-            seen_run_ids.add(spec.run_id)
-            budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
-            write_batch_dynamic_artifacts(
-                paths=paths,
-                config=normalized_config,
-                run_entries=run_entries,
-                credits_before=credits_before,
-                credits_after={},
-                budget_stop_reason=budget_stop_reason,
-            )
-            continue
         runner = LlmRunner(
             seed=spec.seed,
             players=spec.players,
@@ -160,38 +175,20 @@ async def run_batch(
             entry = build_run_entry(spec=spec, run_dir=run_files.run_dir, status="failed", error=str(exc))
             if not normalized_config["continue_on_failure"]:
                 run_entries.append(entry)
-                write_batch_dynamic_artifacts(
-                    paths=paths,
-                    config=normalized_config,
-                    run_entries=run_entries,
-                    credits_before=credits_before,
-                    credits_after={},
-                    budget_stop_reason=budget_stop_reason,
-                )
+                budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
+                publish({})
                 raise
         run_entries.append(entry)
-        seen_run_ids.add(spec.run_id)
         budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
-        write_batch_dynamic_artifacts(
-            paths=paths,
-            config=normalized_config,
-            run_entries=run_entries,
-            credits_before=credits_before,
-            credits_after={},
-            budget_stop_reason=budget_stop_reason,
-        )
+        publish({})
 
-    credits_client = factory()
-    credits_after = await _openrouter_metadata_snapshot(credits_client, method_name="get_credits")
-    await _maybe_close(credits_client)
-    write_batch_dynamic_artifacts(
-        paths=paths,
-        config=normalized_config,
-        run_entries=run_entries,
-        credits_before=credits_before,
-        credits_after=credits_after,
-        budget_stop_reason=budget_stop_reason,
-    )
+    if len(run_entries) > len(seen_run_ids):
+        credits_client = factory()
+        credits_after = await _openrouter_metadata_snapshot(credits_client, method_name="get_credits")
+        await _maybe_close(credits_client)
+    else:
+        credits_after = _dict(prior_budget.get("credits_after"))
+    publish(credits_after)
 
     return paths["run_index_jsonl"]
 
@@ -202,11 +199,15 @@ async def _run_mixed_batch(
     batch_id: str,
     suite_id: str,
     sources: dict[str, bytes],
-    runs_dir: Path | None,
+    runs_root: Path,
+    model_configs: list[dict[str, Any]],
     openrouter_factory: Callable[[], Any] | None,
 ) -> Path:
-    runs_root = resolve_repo_path(str(runs_dir)) if runs_dir else resolve_repo_root() / "runs"
     parent_dir = runs_root / "batches" / batch_id
+    micro_id = str(config.get("micro_batch_id") or f"{batch_id}-micro-suite")
+    full_id = str(config.get("full_game_batch_id") or f"{batch_id}-full-game")
+    if len({batch_id, micro_id, full_id}) != 3:
+        raise ValueError("Mixed batch components require distinct batch IDs.")
     parent_dir.mkdir(parents=True, exist_ok=True)
     component_entries: list[dict[str, Any]] = []
     full_budget = None
@@ -214,7 +215,7 @@ async def _run_mixed_batch(
         full_config = {
             **config,
             "batch_type": "full_game",
-            "batch_id": str(config.get("full_game_batch_id") or f"{batch_id}-full-game"),
+            "batch_id": full_id,
         }
         full_index = await run_batch(full_config, runs_dir=runs_root, openrouter_factory=openrouter_factory)
         full_budget = json.loads((full_index.parent / "budget_report.json").read_bytes())
@@ -222,7 +223,7 @@ async def _run_mixed_batch(
     micro_config = {
         **config,
         "batch_type": "micro_suite",
-        "batch_id": str(config.get("micro_batch_id") or f"{batch_id}-micro-suite"),
+        "batch_id": micro_id,
     }
     micro_index = await _run_micro_suite_batch(
         micro_config,
@@ -230,7 +231,8 @@ async def _run_mixed_batch(
         suite_id=suite_id,
         sources=sources,
         full_budget=full_budget,
-        runs_dir=runs_root,
+        runs_root=runs_root,
+        model_configs=model_configs,
         openrouter_factory=openrouter_factory,
     )
     component_entries.append({"component_type": "micro_suite", "run_index_jsonl": str(micro_index)})
@@ -260,28 +262,14 @@ async def _run_micro_suite_batch(
     batch_id: str,
     suite_id: str,
     sources: dict[str, bytes],
-    runs_dir: Path | None,
+    runs_root: Path,
+    model_configs: list[dict[str, Any]],
     openrouter_factory: Callable[[], Any] | None,
 ) -> Path:
-    runs_root = resolve_repo_path(str(runs_dir)) if runs_dir else resolve_repo_root() / "runs"
     paths = batch_paths(runs_root, batch_id)
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
     prompt_condition = str(config.get("prompt_condition") or "live_game")
-    model_configs = _micro_model_configs(config)
-    if not model_configs:
-        players_path = config.get("players")
-        players_file = resolve_repo_path(str(players_path)) if players_path else default_players_config_path()
-        model_configs = [
-            {
-                "openrouter_model_id": player.openrouter_model_id,
-                "model_display_name": player.model_display_name,
-                "reasoning": player.reasoning,
-            }
-            for player in build_player_configs(requested_players=None, config_path=players_file)
-        ]
-    if not model_configs:
-        raise ValueError("Micro-suite batch requires at least one model id.")
     model_ids = [str(row["openrouter_model_id"]) for row in model_configs]
 
     micro_runner = importlib.import_module("monopoly_microbench.runner")
@@ -417,38 +405,83 @@ async def _maybe_close(client: Any) -> None:
         await close()
 
 
-def _read_existing_run_entries(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
-    rows = parsed.get("runs") if isinstance(parsed, dict) else []
-    if not isinstance(rows, list):
-        return []
-    return [row for row in rows if isinstance(row, dict)]
+def _existing_runs(
+    index: Path, runs_root: Path, specs: list[BatchRunSpec], *, resume: bool,
+) -> list[dict[str, Any]]:
+    """Rebuild accounting from run evidence before admitting any more paid work."""
+    prior: dict[str, dict[str, Any]] = {}
+    lines = index.with_suffix(".jsonl")
+    if index.exists() or lines.exists():
+        if not resume:
+            raise FileExistsError(f"Batch index already exists: {index}")
+        if index.exists():
+            payload = json.loads(index.read_bytes())
+            rows = payload.get("runs") if isinstance(payload, dict) else None
+        else:
+            rows = read_jsonl_strict(lines)
+        if not isinstance(rows, list):
+            raise ValueError(f"Invalid batch index: {index}")
+        for row in rows:
+            run_id = row.get("run_id") if isinstance(row, dict) else None
+            if not isinstance(run_id, str) or run_id in prior or row.get("status") not in {"completed", "failed"}:
+                raise ValueError(f"Invalid batch entry: {index}")
+            prior[run_id] = row
+    entries = []
+    for spec in specs:
+        run_dir = runs_root / spec.run_id
+        previous = prior.pop(spec.run_id, None)
+        if previous is None and not run_dir.exists():
+            continue
+        if not resume:
+            raise FileExistsError(f"Run already exists: {run_dir}")
+        config = read_json_object(run_dir / "run_config.json")
+        # Older run IDs did not distinguish provider or reasoning controls.
+        players = config.get("players")
+        if not isinstance(players, list) or len(players) != len(spec.players) or any(
+            not isinstance(row, dict) or row.get("reasoning") != player.reasoning or row.get("provider") != player.provider
+            for row, player in zip(players, spec.players)
+        ):
+            raise ValueError(f"Run configuration missing or changed: {run_dir}")
+        if previous and previous["status"] == "failed" and (run_dir / "failure.json").is_file():
+            entries.append(build_run_entry(spec=spec, run_dir=run_dir, status="failed", error=previous.get("error")))
+        elif completed_run_exists(run_dir):
+            entries.append(build_run_entry(spec=spec, run_dir=run_dir, status="completed"))
+        else:
+            raise ValueError(f"Run evidence is incomplete or inconsistent: {run_dir}")
+    if prior:
+        raise ValueError("Existing batch contains runs outside the requested plan.")
+    return entries
 
 
-def _micro_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
-    values = config.get("model_ids") or config.get("models") or []
-    model_configs: list[dict[str, Any]] = []
-    if isinstance(values, list):
-        for value in values:
-            if isinstance(value, str):
-                model_configs.append({"openrouter_model_id": value, "reasoning": _dict(config.get("reasoning")) or None})
-            elif isinstance(value, dict):
-                model_id = value.get("openrouter_model_id") or value.get("model_id") or value.get("id")
-                if isinstance(model_id, str):
-                    reasoning = value.get("reasoning") if isinstance(value.get("reasoning"), dict) else config.get("reasoning")
-                    model_configs.append(
-                        {
-                            "openrouter_model_id": model_id,
-                            "model_display_name": value.get("model_display_name") or value.get("display_name"),
-                            "reasoning": reasoning if isinstance(reasoning, dict) else None,
-                        }
-                    )
-    return model_configs
+def _micro_models(config: dict[str, Any]) -> list[dict[str, Any]]:
+    values = config.get("model_ids", config.get("models"))
+    if values is None:
+        players_path = config.get("players")
+        players_file = resolve_repo_path(str(players_path)) if players_path else default_players_config_path()
+        return [
+            {
+                "openrouter_model_id": player.openrouter_model_id,
+                "model_display_name": player.model_display_name,
+                "reasoning": player.reasoning,
+            }
+            for player in build_player_configs(requested_players=None, config_path=players_file)
+        ]
+    if not isinstance(values, list) or not values:
+        raise ValueError("Micro-suite batch requires at least one model id.")
+    models = []
+    for value in values:
+        entry = _dict(value)
+        model_id = value if isinstance(value, str) else (
+            entry.get("openrouter_model_id") or entry.get("model_id") or entry.get("id")
+        )
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ValueError("Invalid micro-suite model id.")
+        reasoning = entry.get("reasoning") if isinstance(entry.get("reasoning"), dict) else config.get("reasoning")
+        model = {"openrouter_model_id": model_id, "reasoning": _dict(reasoning) or None}
+        if entry:
+            model["model_display_name"] = entry.get("model_display_name") or entry.get("display_name")
+        models.append(model)
+    return models
 
 
 class _MicroUsage:
@@ -623,19 +656,19 @@ def _run_usage_totals(entry: dict[str, Any]) -> dict[str, Any]:
     totals = _dict(usage.get("totals"))
     row = _empty_usage_totals()
     for key in row:
-        value = totals.get(key)
-        if isinstance(value, (int, float)):
-            row[key] = float(value) if key in {"cost", "known_cost_subtotal"} else int(value)
-    if not isinstance(totals.get("cost"), (int, float)):
-        row["cost"] = None  # Missing or incomplete usage is unknown spending, not zero.
-    if not isinstance(usage.get("known_cost_subtotal"), (int, float)):
-        row["known_cost_subtotal"] = row["cost"] or 0.0
-    else:
-        row["known_cost_subtotal"] = float(usage["known_cost_subtotal"])
-    if not isinstance(totals.get("input_tokens"), (int, float)) and isinstance(totals.get("prompt_tokens"), (int, float)):
-        row["input_tokens"] = int(totals["prompt_tokens"])
-    if not isinstance(totals.get("output_tokens"), (int, float)) and isinstance(totals.get("completion_tokens"), (int, float)):
-        row["output_tokens"] = int(totals["completion_tokens"])
+        if key in {"cost", "known_cost_subtotal"}:
+            continue
+        value = nonnegative_amount(totals.get(key))
+        if value is not None:
+            row[key] = int(value)
+    row["cost"] = nonnegative_amount(totals.get("cost"))
+    known = nonnegative_amount(usage.get("known_cost_subtotal"))
+    if usage.get("cost_coverage", "complete") != "complete":
+        row["cost"] = None
+    row["known_cost_subtotal"] = row["cost"] if row["cost"] is not None else known or 0.0
+    for alias, source in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
+        if nonnegative_amount(totals.get(alias)) is None:
+            row[alias] = row[source]
     return row
 
 

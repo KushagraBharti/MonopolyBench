@@ -20,6 +20,7 @@ from .batch_artifacts import (
     batch_actual_cost,
     batch_cost_coverage,
     budget_preflight_estimate,
+    nonnegative_amount,
     should_stop_for_budget,
 )
 from .llm_runner import LlmRunner
@@ -31,6 +32,7 @@ from .player_config import (
     derive_model_display_name,
     normalize_reasoning,
 )
+from .replay_verification import completed_run_exists as _completed_run_exists
 from .research_registry import (
     EXPECTED_LONG_HORIZON_PLAYERS,
     get_model_roster,
@@ -40,6 +42,7 @@ from .research_registry import (
     validate_campaign_config,
 )
 from monopoly_telemetry import init_run_files
+from monopoly_telemetry.execution_cost import first_number as _first_number
 
 
 LONG_CAMPAIGN_PROTOCOL_VERSION = "long_horizon_campaign_v1"
@@ -106,6 +109,11 @@ def write_campaign_plan(
         else resolve_repo_root() / DEFAULT_RUNS_DIR,
         str(config["campaign_id"]),
     )
+    _write_campaign_plan(plan, paths)
+    return paths["campaign_dir"]
+
+
+def _write_campaign_plan(plan: dict[str, Any], paths: dict[str, Path]) -> None:
     paths["campaign_dir"].mkdir(parents=True, exist_ok=True)
     _write_json(paths["campaign_config"], plan["campaign_config"])
     _write_json(paths["campaign_manifest"], plan["campaign_manifest"])
@@ -122,7 +130,6 @@ def write_campaign_plan(
     )
     _write_json(paths["batch_runner_compatibility"], plan["batch_runner_compatibility"])
     _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
-    return paths["campaign_dir"]
 
 
 async def run_campaign(
@@ -133,7 +140,6 @@ async def run_campaign(
     max_runs: int | None = None,
     force_execute: bool = False,
 ) -> dict[str, Any]:
-    validate_campaign_config(config)
     root = (
         resolve_repo_path(str(runs_dir))
         if runs_dir is not None
@@ -141,7 +147,7 @@ async def run_campaign(
     )
     plan = build_campaign_plan(config)
     paths = campaign_paths(root, str(config["campaign_id"]))
-    write_campaign_plan(config, runs_dir=root)
+    _write_campaign_plan(plan, paths)
     if bool(config.get("dry_run")) and not force_execute:
         result = {
             "schema_version": "v1",
@@ -997,94 +1003,6 @@ def _campaign_players(row: dict[str, Any]) -> list[PlayerConfig]:
             f"Campaign rows must define exactly {EXPECTED_LONG_HORIZON_PLAYERS} players."
         )
     return players
-
-
-def _completed_run_exists(run_dir: Path) -> bool:
-    required = [
-        "events.jsonl",
-        "actions.jsonl",
-        "decisions.jsonl",
-        "summary.json",
-        "scorecard.json",
-        "scorecard_players.json",
-        "replay_report.json",
-        "state_replay_report.json",
-        "artifact_replay_report.json",
-        "trace_summary.json",
-        "failure_summary.json",
-        "artifact_manifest.json",
-        "completion.json",
-        "run_config.json",
-        "usage.json",
-        "cost_report.json",
-    ]
-    try:
-        from monopoly_engine.replay import load_jsonl
-        from monopoly_telemetry import build_run_files
-        from .replay_verification import build_replay_verification_report
-
-        for name in required:
-            path = run_dir / name
-            if not path.is_file() or path.stat().st_size == 0:
-                return False
-            if name.endswith(".jsonl"):
-                if not load_jsonl(path):
-                    return False
-            else:
-                value = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(value, (dict, list)) or not value:
-                    return False
-                if isinstance(value, dict) and value.get("run_id", run_dir.name) != run_dir.name:
-                    return False
-        completion = json.loads((run_dir / "completion.json").read_text(encoding="utf-8"))
-        if (completion.get("run_id") != run_dir.name or completion.get("complete") is not True
-                or completion.get("finalized") is not True or completion.get("replay_status") != "passed"):
-            return False
-        report = build_replay_verification_report(build_run_files(run_dir.parent, run_dir.name))
-        if report.get("status") != "passed":
-            return False
-        events = load_jsonl(run_dir / "events.jsonl")
-        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
-        terminal = events[-1]
-        if (summary.get("winner_player_id") != terminal["payload"].get("winner_player_id")
-                or summary.get("reason") != terminal["payload"].get("reason")
-                or summary.get("turn_count") != terminal.get("turn_index")):
-            return False
-        terminal_snapshots = [json.loads(path.read_text(encoding="utf-8"))
-                              for path in (run_dir / "state").glob(f"turn_{terminal['turn_index']:04d}*.json")]
-        if not any(snapshot.get("phase") == "GAME_OVER" for snapshot in terminal_snapshots):
-            return False
-        manifest = json.loads((run_dir / "artifact_manifest.json").read_text(encoding="utf-8"))
-        inventoried: set[str] = set()
-        excluded = {"artifact_manifest.json", "completion.json"}
-        # Human review is post-hoc annotation, not frozen execution evidence.
-        mutable_review_files = {"review_queue.jsonl", "reviews/review_labels.jsonl", "reviews/review_summary.json"}
-        for artifact in manifest["artifacts"]:
-            relative_path = artifact["relative_path"]
-            if Path(relative_path).as_posix() in mutable_review_files:
-                continue
-            path = (run_dir / relative_path).resolve()
-            if not path.is_relative_to(run_dir.resolve()):
-                return False
-            if artifact.get("exists") is True:
-                if relative_path in inventoried or relative_path in excluded:
-                    return False
-                data = path.read_bytes()
-                if (hashlib.sha256(data).hexdigest() != artifact.get("sha256")
-                        or len(data) != artifact.get("bytes")):
-                    return False
-                inventoried.add(relative_path)
-            elif artifact.get("exists") is not False or path.exists():
-                return False
-        actual_files = {str(path.relative_to(run_dir)) for path in run_dir.rglob("*")
-                        if path.is_file() and not path.name.startswith(".")
-                        and str(path.relative_to(run_dir)) not in excluded
-                        and path.relative_to(run_dir).as_posix() not in mutable_review_files}
-        if inventoried != actual_files:
-            return False
-        return True
-    except (ValueError, OSError, TypeError, KeyError, AttributeError):
-        return False
 
 
 def _run_dir_is_empty(run_dir: Path) -> bool:
@@ -2445,22 +2363,22 @@ def _preflight_gate_stop_reason(
     if payload.get("roster_id") != config.get("model_roster"):
         return "preflight_gate_roster_mismatch"
     verdict = _dict(payload.get("verdict"))
-    if not verdict.get("all_tool_calls_ready"):
+    if verdict.get("all_tool_calls_ready") is not True:
         return "preflight_gate_tool_call_not_ready"
-    if not verdict.get("all_billing_policies_satisfied"):
+    if verdict.get("all_billing_policies_satisfied") is not True:
         return "preflight_gate_billing_policy_not_satisfied"
-    if not verdict.get("openai_byok_ready"):
+    if verdict.get("openai_byok_ready") is not True:
         return "preflight_gate_openai_byok_not_ready"
-    if not verdict.get("all_routes_ready"):
+    if verdict.get("all_routes_ready") is not True:
         return "preflight_gate_route_not_ready"
-    if not verdict.get("paid_pilot_authorized_by_preflight"):
+    if verdict.get("paid_pilot_authorized_by_preflight") is not True:
         return "preflight_gate_not_authorized"
 
     observed_at = payload.get("observed_at_utc")
-    maximum_age = config.get("maximum_preflight_age_hours", 6.0)
+    maximum_age = nonnegative_amount(config.get("maximum_preflight_age_hours", 6.0))
     if not isinstance(observed_at, str):
         return "preflight_gate_timestamp_missing"
-    if not isinstance(maximum_age, (int, float)) or isinstance(maximum_age, bool):
+    if not maximum_age:
         return "preflight_gate_maximum_age_invalid"
     try:
         observed = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
@@ -2468,12 +2386,10 @@ def _preflight_gate_stop_reason(
         return "preflight_gate_timestamp_invalid"
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=timezone.utc)
-    age_hours = max(
-        (datetime.now(timezone.utc) - observed.astimezone(timezone.utc)).total_seconds()
-        / 3600,
-        0.0,
-    )
-    if age_hours > float(maximum_age):
+    age_hours = (datetime.now(timezone.utc) - observed).total_seconds() / 3600
+    if age_hours < 0:
+        return "preflight_gate_timestamp_invalid"
+    if age_hours > maximum_age:
         return f"preflight_gate_stale_age_hours_{round(age_hours, 6)}"
 
     registry_path = resolve_repo_path(
@@ -2487,12 +2403,12 @@ def _preflight_gate_stop_reason(
     if expected_registry_sha != observed_registry_sha:
         return "preflight_gate_roster_registry_hash_mismatch"
 
-    required = config.get("minimum_available_credits")
-    available = _dict(payload.get("credits")).get("available_credits")
-    if isinstance(required, (int, float)) and not isinstance(required, bool):
-        if not isinstance(available, (int, float)) or isinstance(available, bool):
+    if "minimum_available_credits" in config:
+        required = nonnegative_amount(config["minimum_available_credits"])
+        available = nonnegative_amount(_dict(payload.get("credits")).get("available_credits"))
+        if required is None or available is None:
             return "preflight_gate_available_credit_missing"
-        if float(available) < float(required):
+        if available < required:
             return "preflight_gate_available_credit_below_required"
     return None
 
@@ -2501,24 +2417,20 @@ def _credit_gate_stop_reason(
     config: dict[str, Any],
     credits_snapshot: dict[str, Any],
 ) -> str | None:
-    required = config.get("minimum_available_credits")
-    if not isinstance(required, (int, float)) or isinstance(required, bool):
+    if "minimum_available_credits" not in config:
         return None
-    required_value = float(required)
+    required_value = nonnegative_amount(config["minimum_available_credits"])
+    if required_value is None:
+        return "credit_gate_required_value_invalid"
     if credits_snapshot.get("status") != "ok":
         return f"credit_gate_snapshot_unavailable_required_{required_value}"
     response = _dict(credits_snapshot.get("data"))
     credit_data = _dict(response.get("data"))
-    total_credits = credit_data.get("total_credits")
-    total_usage = credit_data.get("total_usage")
-    if (
-        not isinstance(total_credits, (int, float))
-        or isinstance(total_credits, bool)
-        or not isinstance(total_usage, (int, float))
-        or isinstance(total_usage, bool)
-    ):
+    total_credits = nonnegative_amount(credit_data.get("total_credits"))
+    total_usage = nonnegative_amount(credit_data.get("total_usage"))
+    if total_credits is None or total_usage is None:
         return f"credit_gate_accounting_missing_required_{required_value}"
-    available = round(float(total_credits) - float(total_usage), 10)
+    available = round(total_credits - total_usage, 10)
     if available < required_value:
         return f"available_credit_{available}_below_required_{required_value}"
     return None
@@ -2573,12 +2485,9 @@ def _read_json_value(path: Path) -> Any:
 
 
 def _jsonl_line_count(path: Path) -> int:
-    if not path.exists():
-        return 0
     try:
-        return sum(
-            1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
-        )
+        with path.open(encoding="utf-8") as handle:
+            return sum(1 for line in handle if line.strip())
     except OSError:
         return 0
 
@@ -2600,17 +2509,6 @@ def _nested(payload: dict[str, Any], keys: tuple[str, ...]) -> Any:
 
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
-
-
-def _first_number(*values: Any) -> float | int | None:
-    for value in values:
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float) and math.isfinite(value):
-            return value
-    return None
 
 
 def _number(value: Any) -> float:
@@ -2674,8 +2572,7 @@ def _deterministic_int(payload: dict[str, Any]) -> int:
 
 
 def _sha256_short(payload: dict[str, Any], *, length: int = 10) -> str:
-    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:length]
+    return _sha256_hex(payload)[:length]
 
 
 def _sha256_hex(payload: dict[str, Any]) -> str:
@@ -2752,12 +2649,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     campaign_dir = write_campaign_plan(config, runs_dir=args.runs_dir)
-    matrix_path = campaign_dir / "run_matrix.jsonl"
-    run_count = (
-        len(matrix_path.read_text(encoding="utf-8").splitlines())
-        if matrix_path.exists()
-        else 0
-    )
+    run_count = _jsonl_line_count(campaign_dir / "run_matrix.jsonl")
     print(
         json.dumps(
             {

@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,7 @@ import pytest
 from monopoly_arena import OpenRouterResult
 from monopoly_arena.long_campaign import (
     _CampaignBillingGuard,
+    _credit_gate_stop_reason,
     _preflight_gate_stop_reason,
     build_campaign_plan,
     load_campaign_config,
@@ -474,6 +475,21 @@ def test_current_authorized_preflight_shape_opens_the_preflight_gate() -> None:
     }
 
     assert _preflight_gate_stop_reason(config, snapshot) is None
+    payload = snapshot["payload"]
+    for flag in payload["verdict"]:
+        payload["verdict"][flag] = "false"
+        assert _preflight_gate_stop_reason(config, snapshot)
+        payload["verdict"][flag] = True
+    for invalid in (True, float("nan"), float("inf"), -1.0):
+        payload["credits"]["available_credits"] = invalid
+        assert _preflight_gate_stop_reason(config, snapshot) == "preflight_gate_available_credit_missing"
+        for key in ("total_credits", "total_usage"):
+            credits = {"total_credits": 110.0, "total_usage": 0.0, key: invalid}
+            live = {"status": "ok", "data": {"data": credits}}
+            assert _credit_gate_stop_reason(config, live) == "credit_gate_accounting_missing_required_110.0"
+    payload["credits"]["available_credits"] = 110.0
+    payload["observed_at_utc"] = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    assert _preflight_gate_stop_reason(config, snapshot) == "preflight_gate_timestamp_invalid"
 
 
 class _BillingResponseOpenRouter:

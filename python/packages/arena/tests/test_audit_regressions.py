@@ -7,7 +7,7 @@ import pytest
 from monopoly_engine import Engine, canonical_event_lines, replay_actions
 from monopoly_engine.replay import load_jsonl
 from monopoly_arena.baselines import choose_baseline_action
-from monopoly_arena.long_campaign import _completed_run_exists, _resume_key
+from monopoly_arena.long_campaign import _completed_run_exists, _jsonl_line_count, _resume_key
 from monopoly_telemetry import init_run_files
 from monopoly_telemetry.commit import write_commit, repair_committed_tails
 from monopoly_telemetry.usage import _normalize_usage, _totals
@@ -45,6 +45,8 @@ def test_baseline_auction_and_mortgages_replay_exactly():
 
 def test_strict_records_and_empty_completion(tmp_path):
     path = tmp_path / "events.jsonl"
+    path.write_text('{"message":"a\u2028b"}\n\n{"seq":2}\n', encoding="utf-8")
+    assert _jsonl_line_count(path) == len(load_jsonl(path)) == 2
     path.write_text('{"seq":1}\n{"bad":\n')
     with pytest.raises(ValueError, match="invalid JSON"):
         load_jsonl(path)
@@ -260,6 +262,10 @@ def test_human_reviews_do_not_invalidate_completed_campaign_cell(completed_run):
     original = {path: path.read_bytes() for path in (files.events_path, files.actions_path, files.decisions_path)}
     append_review_label(files, {"notes": "Reviewed the action", "selected_labels": ["legal"]})
     append_jsonl(files.review_queue_path, {"queue_item_id": "manual", "decision_id": "d"})
+    manifest = json.loads(files.artifact_manifest_path.read_text())
+    for entry in manifest["artifacts"]:
+        entry["relative_path"] = entry["relative_path"].replace("/", "\\")
+    files.artifact_manifest_path.write_text(json.dumps(manifest))
     assert _completed_run_exists(files.run_dir)
     def no_client():
         raise AssertionError("A completed reviewed cell must not run again")
@@ -512,9 +518,12 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
         (run / "trace_findings.jsonl").write_text('{"model_id":"m","finding_type":"trade","severity":"low"}\n')
         group = {"cost": cost, "decision_count": 2}
         entries.append({"run_id": run.name, "run_dir": str(run), "run_index": index,
-            "status": "completed", "scorecard": {"players": [
-            {"player_id": p, "openrouter_model_id": "m", "final_net_worth_estimate": 1000} for p in ["p1", "p2"]]},
-            "usage": {"by_model": {"m": group}},
+            "status": "completed", "scorecard": {"scorecard_version": "scorecard_v4", "players": [
+            {"player_id": p, "openrouter_model_id": "m", "final_net_worth_estimate": 1000,
+             "decision_count": 3, "valid_first_response_count": int(p == "p1")} for p in ["p1", "p2"]]},
+            "usage": {"by_model": {"m": group}, "totals": {
+                "input_tokens": 0 if index == 0 else None, "output_tokens": 0 if index == 0 else None,
+                "prompt_tokens": 7, "completion_tokens": 9}},
             "cost_report": {"total_actual_cost": cost, "by_model": {"m": group}}})
     paths = batch_paths(tmp_path, "test")
     write_batch_dynamic_artifacts(paths=paths, config={"batch_id": "test"}, run_entries=entries,
@@ -523,6 +532,9 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
     expected = 4.0 if second_cost is not None else None
     assert leaderboard["rankings"][0]["total_cost"] == expected
     card = json.loads((paths["model_cards_dir"] / "m.json").read_text())
+    assert card["scoring_version"] == "scorecard_v4"
+    assert card["decisions"]["valid_first_response_count"] == 2
+    assert card["decisions"]["valid_first_response_rate"] == 0.5
     assert card["behavior"]["failure_taxonomy_counts"] == {"timeout": 2}
     assert json.loads(paths["failure_leaderboard"].read_text())["rankings"][0]["total_failures"] == 2
     assert [r["finding_type"] for r in load_jsonl(paths["top_findings"])] == ["timeout", "timeout", "trade", "trade"]
@@ -530,6 +542,9 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
     summary = json.loads(paths["usage_summary"].read_text())
     assert summary["actual_cost"] == expected
     assert summary["cost_report"]["by_model"]["m"]["cost"] == expected
+    by_run = summary["cost_report"]["by_run"]
+    assert [by_run[key]["input_tokens"] for key in ("game-0", "game-1")] == [0, 7]
+    assert [by_run[key]["output_tokens"] for key in ("game-0", "game-1")] == [0, 9]
     if expected is None:
         assert leaderboard["rankings"][0]["cost_adjusted_score"] is None
         assert card["usage"]["cost_per_game"] is None
