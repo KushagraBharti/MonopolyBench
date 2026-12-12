@@ -5,14 +5,14 @@ from statistics import median
 
 from monopoly_arena.financing import OUTPUT_CAP
 
-from .funding import decode, money, require
+from .funding import decode, require
 
 FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "cached_tokens")
 
 
 def tokens(data, field):
     v = data.get(field) if isinstance(data, dict) else None
-    return v if type(v) is int and v >= 0 else None
+    return v if type(v) is int and 0 <= v < 2**63 else None
 
 
 def step_record(row, body, raw, result):
@@ -55,14 +55,14 @@ def distribution(values):
 
 
 def summarize(steps):
-    costs = [money(r["charge_usd"]) for r in steps if r["charge_usd"] is not None]
+    costs = [Decimal(r["charge_usd"]) for r in steps if r["charge_usd"] is not None]
     verified = str(sum(costs, Decimal(0)))
     return {
         "attempts": len(steps), "retries": 0, "receipts": sum(r["http_status"] is not None for r in steps),
         "http_responses": sum(bool(r["http_status"]) for r in steps),
         "status": dict(Counter(r["status"] for r in steps)), "verified_usd": verified,
         "total_usd": verified if len(costs) == len(steps) else None, "unverified": len(steps) - len(costs),
-        "held_usd": str(sum((money(r["held_usd"]) for r in steps), Decimal(0))),
+        "held_usd": str(sum((Decimal(r["held_usd"]) for r in steps), Decimal(0))),
         "above_requested_output": sum(r["completion_tokens"] is not None and r["completion_tokens"] > OUTPUT_CAP
                                       for r in steps),
         "measurements": {field: distribution([r[field] for r in steps])

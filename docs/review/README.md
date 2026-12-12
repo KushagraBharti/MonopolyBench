@@ -97,6 +97,8 @@ For example, G12 d190 starts with $53 against $500. The $130 of immediate princi
 
 ## Cost and performance
 
+The [historical receipt audit](receipt_totals.md) distinguishes actual charges from score eligibility. Under the original payer rule, 193 of 256 replication slots passed. The amended count was 249. Both use the same physical calls and just eight portfolios. No new model result follows.
+
 On one Apple M5 Pro running macOS 27.3, CPython 3.14.7, six rotated fresh-process runs per mode regraded identical pre-generated cases. Values are median [min, max]. Timers cover reading, scoring, serialization and writing through close. They exclude interpreter startup, digest checks, tracing, sampling and resampling. An earlier overlapping run also favored streaming (3.52 to 1.93 seconds). Background load varied. Do not extrapolate these savings to inference.
 
 | Regrade mode | Wall seconds | Portfolios/s | Peak RSS MiB |
