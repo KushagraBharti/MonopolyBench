@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "b96ba5e04ab629bdfbce0be75df3baac74a90869"
 BEFORE_PLOTS = "728cba134fc0d0fd8e10d73feb2e3ea989f99137"
 AFTER_PLOTS = "69653c2672e03fab64a17f6fce1546c9e78557a4"
-MATCHED = ("cloud-prior", "cloud-plots", "cloud-current")
+SHARED_BOARD = "40c19a7fbb799a8796a86f0799133b61d746f063"
+MATCHED = ("cloud-prior", "cloud-plots", "cloud-shared")
 LOGS = ("events.jsonl", "actions.jsonl", "decisions.jsonl")
 SRC = Path("python/packages/telemetry/src")
 
@@ -35,7 +36,9 @@ def _pad(directory: Path) -> None:
             key = str(i)
             header = dict(run_id="io", player_id="seat", decision_id=key, turn_index=i, decision_type="record")
             action = dict(action="record", decision_id=key, args={})
-            print(json.dumps(dict(seq=i, event_id="e"+key, type="record", run_id="io", payload={})), file=events)
+            for offset, kind in enumerate(("LLM_DECISION_REQUESTED", "LLM_DECISION_RESPONSE")):
+                print(json.dumps(dict(seq=2*i+offset, event_id=("e" if offset else "r")+key, type=kind,
+                                      run_id="io", turn_index=i, payload={"decision_id": key})), file=events)
             print(json.dumps(dict(decision_id=key, actor_player_id="seat", action=action)), file=actions)
             print(json.dumps(dict(header, phase="decision_started", padding="X"*16384)), file=decisions)
             print(json.dumps(dict(header, phase="decision_resolved", final_action=action, applied=True,
@@ -99,10 +102,11 @@ def _worker(mode: str, home: Path, folder: Path) -> dict:
         units, digest = 1, None
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     output = folder.parent / "tables" if mode == "tables" else folder
-    # Digest outside the timer. All v3 revisions must preserve the complete non-PNG product.
+    # Digest outside the timer. Only compare byte identity across the two
+    # pinned optimizations. Subsequent releases can change the table schema.
     product = {p.relative_to(output).as_posix(): p for p in output.rglob("*") if p.is_file() and run not in p.parents}
     all_files = None
-    if mode in MATCHED:
+    if mode in MATCHED or mode == "cloud-current":
         mapping = {k: sha256(v.read_bytes()).hexdigest() for k, v in product.items()}
         if "analysis/manifest.json" not in mapping:
             raise ValueError("No analysis product")
@@ -130,7 +134,8 @@ def main() -> None:
     with TemporaryDirectory(dir=out) as tmp:
         scratch = Path(tmp)
         _pad(scratch / "bytes/run")
-        refs = {"cloud-original": BASE, "cloud-prior": BEFORE_PLOTS, "cloud-plots": AFTER_PLOTS}
+        refs = {"cloud-original": BASE, "cloud-prior": BEFORE_PLOTS, "cloud-plots": AFTER_PLOTS,
+                "cloud-shared": SHARED_BOARD}
         homes = {m: scratch / m for m in refs}
         if not args.io_only:
             for mode, ref in refs.items():
@@ -139,7 +144,7 @@ def main() -> None:
                 with tarfile.open(fileobj=BytesIO(tree)) as archive:
                     archive.extractall(homes[mode], filter="data")
             factory = runpy.run_path(str(ROOT / "python/packages/telemetry/tests/test_expanded_metrics.py"))["_make_saved_game"]
-            modes += ["cloud-original", *MATCHED, "tables"]
+            modes += ["cloud-original", *MATCHED, "cloud-current", "tables"]
         fixtures = set()
         samples = defaultdict(list)
         for i in range(args.repeat + 1):
@@ -169,12 +174,14 @@ def main() -> None:
                 raise ValueError("Rendering changed the non-PNG export")
             if len({r["product_sha256"] for m in MATCHED[1:] for r in samples[m]}) != 1:
                 raise ValueError("Sharing the board changed the export")
+            if len({r["product_sha256"] for r in samples["cloud-current"]}) != 1:
+                raise ValueError("Repeated exports of the same inputs differ")
         metrics = ("seconds", "units_per_second", "peak_mib", "journal_opens", "journal_bytes", "input_opens",
                    "input_bytes", "product_bytes")
         summary = {m: {k: [func(r[k] for r in samples[m]) for func in (min, statistics.median, max)]
                        for k in metrics} for m in modes}
         print(json.dumps({"python": platform.python_version(), "platform": platform.platform(), "base": BASE,
-                          "before_plots": BEFORE_PLOTS, "after_plots": AFTER_PLOTS,
+                          "before_plots": BEFORE_PLOTS, "after_plots": AFTER_PLOTS, "shared_board": SHARED_BOARD,
                           "input_sha256": next(iter(fixtures), None),
                           "min_median_max": summary, "samples": samples}, indent=2))
 

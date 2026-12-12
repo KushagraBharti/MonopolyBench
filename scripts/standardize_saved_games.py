@@ -253,7 +253,8 @@ data when importing CSV. Keep these reports private until reviewed for disclosur
 - state_by_turn_player, property_holdings_by_turn and bank_inventory_by_turn distinguish the first saved
   checkpoint per turn (canonical) from a later terminal observation. End balances also appear in players.
   Estimated wealth is cash plus list prices and construction costs minus outstanding principal.
-- Trace, failure, flow, thread and review_queue tables are regenerated. Any prior_review_queue contains
+- Trace, failure, flow, thread and review_queue tables are regenerated. Review paths in review_queue.csv
+  are relative to this export's tables directory and use its finding IDs. Any prior_review_queue contains
   manual or earlier-version items only. Do not join old labels by row order. Expanded metrics have their
   own definitions and denominators. Generated flags are leads for review, never ground truth.
 """

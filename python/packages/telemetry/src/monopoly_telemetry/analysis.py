@@ -17,10 +17,6 @@ REVIEW_LABEL_VERSION = "review_label_v1"
 BUILDINGS = {"HOUSE_BUILT", "HOTEL_BUILT", "HOUSE_SOLD", "HOTEL_SOLD"}
 LOANS = {"PROPERTY_MORTGAGED", "PROPERTY_UNMORTGAGED"}
 ASSETS = BUILDINGS | LOANS | {"PROPERTY_PURCHASED", "PROPERTY_TRANSFERRED"}
-REVIEW_PATHS = {
-    "events": "events.jsonl", "decisions": "decisions.jsonl", "replay": "replay_steps.jsonl",
-    "trace_findings": "trace_findings.jsonl", "failure_findings": "failure_findings.jsonl",
-}
 
 
 def write_trace_failure_artifacts(run_files: RunFiles) -> Row:
@@ -35,7 +31,12 @@ def write_trace_failure_artifacts(run_files: RunFiles) -> Row:
     logs = read_logs(run_files.run_dir, actions=False, review=True)
     if logs.run_id != run_files.run_id:
         raise ValueError("Run directory and trace identity differ")
-    tables = trace_tables(logs)
+    paths = {"events": run_files.events_path.name, "trace_findings": run_files.trace_findings_path.name,
+             "failure_findings": run_files.failure_findings_path.name}
+    for name, path in (("decisions", run_files.decisions_path), ("replay", run_files.replay_steps_path)):
+        if path.is_file():
+            paths[name] = path.name
+    tables = trace_tables(logs, paths)
     # Reviewers can add queue items through the API. Preserve them on re-finalization.
     manual = [r for r in read_jsonl_strict(run_files.review_queue_path) if r.get("origin") != TRACE_ANALYZER_VERSION]
     tables["review_queue"].extend(manual)
@@ -52,7 +53,7 @@ def write_trace_failure_artifacts(run_files: RunFiles) -> Row:
     }
 
 
-def trace_tables(logs: ResearchLogs) -> dict[str, list[Row]]:
+def trace_tables(logs: ResearchLogs, review_paths: dict[str, str]) -> dict[str, list[Row]]:
     """Build current projections without replacing a saved game's original derived files."""
     traces: list[Row] = []
     failures: list[Row] = []
@@ -66,7 +67,7 @@ def trace_tables(logs: ResearchLogs) -> dict[str, list[Row]]:
             row["finding_id"] = f"{kind}-v2-{i:06d}"
     return {
         "trace_findings": traces, "failure_findings": failures,
-        "review_queue": _review_queue(logs, traces + failures),
+        "review_queue": _review_queue(logs, traces + failures, review_paths),
         "behavioral_flags": [row for row in traces if row["human_review_required"]],
         "negotiation_threads": list(_threads(logs, "TRADE_PROPOSED")),
         "auction_threads": list(_threads(logs, "AUCTION_STARTED")),
@@ -248,8 +249,7 @@ def _text_candidates(logs: ResearchLogs, decision: Row) -> Iterator[Row]:
                        details, candidate=True)
 
 
-
-def _review_queue(logs: ResearchLogs, findings: list[Row]) -> list[Row]:
+def _review_queue(logs: ResearchLogs, findings: list[Row], paths: dict[str, str]) -> list[Row]:
     queue: list[Row] = []
     queued: set[str] = set()
 
@@ -261,7 +261,7 @@ def _review_queue(logs: ResearchLogs, findings: list[Row]) -> list[Row]:
             "model_id": source.get("model_id", source.get("openrouter_model_id")), "finding_ids": [],
             "failure_ids": [], "severity": source.get("severity", "low"), "reason_for_review": label,
             "suggested_labels": [label], "status": "unreviewed", "reviewer_id": "local_reviewer",
-            "review_mode": "human_only", "artifact_paths": REVIEW_PATHS,
+            "review_mode": "human_only", "artifact_paths": paths,
         }
         queue.append(row)
         return row

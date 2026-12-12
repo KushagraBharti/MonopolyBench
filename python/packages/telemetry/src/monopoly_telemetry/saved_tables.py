@@ -297,7 +297,9 @@ def saved_tables(run: Path, logs: ResearchLogs, summary: Row, hashes: dict[str, 
     }
     if stats.get("total_decisions", len(decisions)) != len(decisions):
         raise ValueError("Summary decision count differs from the journals")
-    traces = trace_tables(logs)
+    # An exported queue must point at its own findings. The raw run can
+    # contain older analyzer IDs and need not be included with the tables.
+    traces = trace_tables(logs, {k: k + ".csv" for k in ("events", "decisions", "trace_findings", "failure_findings")})
     if (run / "review_queue.jsonl").is_file():
         prior = read_rows(run, "review_queue.jsonl", hashes)
         traces["prior_review_queue"] = [r for r in prior if r.get("origin") != TRACE_ANALYZER_VERSION]

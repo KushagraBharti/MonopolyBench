@@ -145,6 +145,8 @@ def _check_archive(saved: Path, out: Path) -> None:
     d, = _csv(tables / "decisions.csv")
     assert (d["selected_action_type"], d["latency_ms"], d["source_line"]) == ("propose_trade", "0", "3")
     assert all("do not print" not in p.read_text() for p in tables.glob("*.csv"))
+    queue = _csv(tables / "review_queue.csv")
+    assert queue and all((tables / p).is_file() for p in json.loads(queue[0]["artifact_paths"]).values())
     counter, = [e for e in _csv(tables / "events.csv") if e["event_type"] == "TRADE_COUNTERED"]
     assert counter["player_id"] == "B"
     a, *_ = _csv(tables / "model_usage.csv")
