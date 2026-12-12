@@ -36,7 +36,7 @@ class Account:
 
     def report(self):
         return {"attempts": self.attempted, "verified_usd": str(self.charges), "held_usd": str(self.held),
-                "billing_complete": not self.held}
+                "status": dict(self.statuses), "billing_complete": not self.held}
 
 
 def assignments(design, routes):
@@ -143,7 +143,7 @@ def freeze(folder, config, ceiling, accepted=None, opening=None):
             "Cumulative ceiling cannot cover one full reservation on each route in turn")
     destination = folder / "collection"
     destination.mkdir(mode=0o700, exist_ok=False)
-    plan = {"design_sha256": design_sha, "config": config, "prior_usd": str(prior),
+    plan = {"schema": "financing-collection/v2", "design_sha256": design_sha, "config": config, "prior_usd": str(prior),
             "ceiling_usd": str(ceiling), "pilot_sha256": accepted, "httpx": httpx.__version__,
             "frozen_utc": ledger.utc()}
     identity = publish(destination / "plan.json", plan)
@@ -156,7 +156,8 @@ def load(folder):
     raw = (folder / "collection/plan.json").read_bytes()
     plan = json.loads(raw, object_pairs_hook=unique_object)
     check_routes(plan["config"])
-    require(raw == encode(plan) + b"\n" and plan["design_sha256"] == design_sha
+    require(plan["schema"] == "financing-collection/v2"
+            and raw == encode(plan) + b"\n" and plan["design_sha256"] == design_sha
             and plan["pilot_sha256"] == design["record"]["accepted_pilot"]
             and plan["httpx"] == httpx.__version__, "Plan, environment or design mismatch")
     require(Path(financing.__file__).resolve() == ROOT / "python/packages/arena/src/monopoly_arena/financing.py",
