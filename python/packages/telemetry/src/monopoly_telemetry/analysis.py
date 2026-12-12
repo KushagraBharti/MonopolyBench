@@ -8,9 +8,9 @@ from typing import Any
 
 from .board import normalize_space_key
 from .research_logs import ResearchLogs, Row, episodes, read_logs
-from .review import review_lock
+from .review import read_review_labels, read_review_queue, review_lock
 from .run_files import RunFiles
-from .writer_jsonl import read_jsonl_strict, write_jsonl
+from .writer_jsonl import iter_jsonl_strict, write_jsonl
 
 TRACE_ANALYZER_VERSION = "trace_analyzer_v3"
 FAILURE_TAXONOMY_VERSION = "failure_taxonomy_v4"
@@ -42,25 +42,57 @@ def write_trace_failure_artifacts(run_files: RunFiles) -> Row:
     documents = _indexes(logs, tables["trace_findings"] + tables["failure_findings"])
     for kind in ("trace", "failure"):
         documents[kind + "_summary"] = _summary(logs, kind, tables[kind + "_findings"])
-    for name, rows in tables.items():
-        write_jsonl(getattr(run_files, name + "_path"), rows)
-    for name, doc in documents.items():
-        run_files.write_json_artifact(getattr(run_files, name + "_path"), doc)
     # Read only after acquiring the same lock as API appends. The queue itself
     # is atomically replaced, so locking its old inode would lose late reviews.
     with review_lock(run_files):
-        generated = {row["queue_item_id"] for row in queue}
-        for row in read_jsonl_strict(run_files.review_queue_path):
-            if row.get("origin") in {"trace_analyzer_v2", TRACE_ANALYZER_VERSION}:
-                continue
-            if row.get("queue_item_id") in generated:
-                raise ValueError("Generated review ID conflicts with a saved review.")
-            queue.append(row)
+        _preserve_reviews(run_files, queue, tables)
+        for name, rows in tables.items():
+            write_jsonl(getattr(run_files, name + "_path"), rows)
+        for name, doc in documents.items():
+            run_files.write_json_artifact(getattr(run_files, name + "_path"), doc)
         write_jsonl(run_files.review_queue_path, queue)
     return {
         "trace_summary": documents["trace_summary"], "failure_summary": documents["failure_summary"],
         "review_queue_count": len(queue), "timeline_event_count": len(documents["timeline"]["items"]),
     }
+
+
+def _preserve_reviews(files: RunFiles, queue: list[Row], tables: dict[str, list[Row]]) -> None:
+    """Keep human work and reject a changed target before publishing any derived files."""
+    generated = {row["queue_item_id"]: row for row in queue}
+    labeled = {label.get("queue_item_id") for label in read_review_labels(files)}
+    previous = {row["queue_item_id"]: row for row in read_review_queue(files)}
+    if (labeled & generated.keys()) - previous.keys():
+        raise ValueError("Cannot attach a saved label to a new review item.")
+    referenced: set[str] = set()
+    for key, row in previous.items():
+        automatic = row.get("origin") in ("trace_analyzer_v2", TRACE_ANALYZER_VERSION)
+        if automatic and key not in labeled:
+            continue
+        if key in labeled:
+            referenced.update(row.get("finding_ids", []))
+            referenced.update(row.get("failure_ids", []))
+        if key not in generated:
+            queue.append(row)
+        elif not automatic or any(row.get(k) != generated[key].get(k) for k in (
+            "origin", "decision_id", "event_seq", "turn_index", "player_id", "model_id",
+            "finding_ids", "failure_ids", "reason_for_review", "sampling",
+        )):
+            raise ValueError("Generated review ID conflicts with a saved review.")
+
+    # Finding numbers are positional. Two attempts in the same decision can
+    # otherwise trade places while their queue rows still look identical.
+    if referenced:
+        for name in ("trace_findings", "failure_findings"):
+            current = {f["finding_id"]: f for f in tables[name] if f["finding_id"] in referenced}
+            if not current:
+                continue
+            for old in iter_jsonl_strict(getattr(files, name + "_path")):
+                new = current.pop(old["finding_id"], None)
+                if new is not None and old != new:
+                    raise ValueError("A labeled finding would point to different evidence.")
+            if current:
+                raise ValueError("Missing original evidence for a labeled finding.")
 
 
 def trace_tables(logs: ResearchLogs, review_paths: dict[str, str]) -> dict[str, list[Row]]:

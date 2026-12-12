@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from monopoly_telemetry import RunFiles, build_review_summary, read_review_labels
+from monopoly_telemetry.review import read_review_queue
 from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import iter_jsonl_strict
 from .saved_runs import snapshot_names
@@ -157,7 +158,7 @@ def replay_view(files: RunFiles) -> dict[str, Any]:
         "flagged_steps": [row["step_index"] for row in flags if type(row.get("step_index")) is int],
         "trace": _findings(files.trace_findings_path, files.run_id),
         "failures": _findings(files.failure_findings_path, files.run_id),
-        "queue": list(_rows(files.review_queue_path, files.run_id)),
+        "queue": read_review_queue(files),
         "labeled_items": sorted({label["queue_item_id"] for label in labels if label.get("queue_item_id")}),
         "summary": build_review_summary(files, labels), "report": report,
     }

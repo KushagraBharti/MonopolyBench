@@ -73,6 +73,12 @@ def test_finalization_cannot_erase_a_concurrent_manual_review(tmp_path, client, 
     legacy = {"queue_item_id": "legacy", "turn_index": 1}
     append_jsonl(files.review_queue_path, legacy)
     url = "/runs/run/review/queue"
+    # Upgrading the analyzer must not discard evidence referenced by a human vote.
+    earlier = {"origin": "trace_analyzer_v2", "run_id": "run", "queue_item_id": "review-trace-v2-000001"}
+    append_jsonl(files.review_queue_path, earlier)
+    assert client.post("/runs/run/review/labels", json={
+        "queue_item_id": earlier["queue_item_id"], "selected_labels": ["inspect"],
+    }).is_success
     item = {"queue_item_id": "mine", "turn_index": 1}
     publishing, resume, submitting = Event(), Event(), Event()
     write, lock = analysis.write_jsonl, saved_runs.review_lock
@@ -104,12 +110,25 @@ def test_finalization_cannot_erase_a_concurrent_manual_review(tmp_path, client, 
 
     analysis.write_trace_failure_artifacts(files)
     queue = client.get(url).json()["queue"]
-    assert queue.count(legacy) == queue.count(receipt) == 1
+    assert queue.count(legacy) == queue.count(receipt) == queue.count(earlier) == 1
     assert client.post(url, json=item).json()["queue_item"] == receipt
     assert client.post(url, json=dict(item, turn_index=2)).status_code == 409
     assert client.post(url, json={"queue_item_id": "review-trace-v3-000007"}).status_code == 409
     assert client.get(url).json()["queue"] == queue
     assert not list(files.run_dir.rglob("*.lock"))
+
+    generated, = [row for row in queue if row.get("origin") == analysis.TRACE_ANALYZER_VERSION]
+    assert client.post("/runs/run/review/labels", json={
+        "queue_item_id": generated["queue_item_id"], "selected_labels": ["confirmed"],
+    }).is_success
+    analysis.write_trace_failure_artifacts(files)
+    saved = {p: p.read_bytes() for p in (files.review_queue_path, files.review_labels_path, files.trace_findings_path)}
+    # Same positional finding ID, same turn and player, different underlying event.
+    event = json.loads(files.events_path.read_bytes())
+    files.events_path.write_text(json.dumps(dict(event, event_id="replacement")) + "\n")
+    with pytest.raises(ValueError, match="different evidence"):
+        analysis.write_trace_failure_artifacts(files)
+    assert all(path.read_bytes() == data for path, data in saved.items())
 
 
 def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, client, monkeypatch):
@@ -133,9 +152,33 @@ def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, cli
     assert client.post(review + "labels", json={**label, "notes": "changed"}).status_code == 409
     assert files.review_labels_path.read_bytes() == prior
     assert client.get("/runs/run/replay-view").json()["labeled_items"] == ["q1"]
+    for suffix in ("labels", "summary"):
+        assert client.get(review + suffix).is_success
     files.review_labels_path.write_bytes(prior + b'{"partial":')
+    for suffix in ("labels", "summary"):
+        assert client.get(review + suffix).status_code == 409
     assert client.post(review + "labels", json={"selected_labels": ["more"]}).status_code == 409
     assert files.review_labels_path.read_bytes() == prior + b'{"partial":'
+
+
+def test_review_refuses_foreign_or_duplicate_receipts_without_modifying_the_files(client, tmp_path):
+    files = init_run_files(tmp_path, "run")
+    path = "/runs/run/review/"
+    item = {"queue_item_id": "manual", "turn_index": 0}
+    label = {"label_id": "vote", "queue_item_id": "manual", "selected_labels": ["inspect"]}
+    assert client.post(path + "queue", json=item).is_success
+    assert client.post(path + "labels", json=label).is_success
+    for suffix, file, body in (("queue", files.review_queue_path, item), ("labels", files.review_labels_path, label)):
+        original = file.read_bytes()
+        foreign = json.dumps({**json.loads(original), "run_id": "other"}).encode() + b'\n'
+        for bad in (foreign, original * 2, original + b'{"partial":'):
+            file.write_bytes(bad)
+            assert client.get(path + suffix).status_code == 409
+            assert client.get("/runs/run/replay-view").status_code == 409
+            assert client.post(path + suffix, json=body).status_code == 409
+            assert client.post(path + "labels", json=label).status_code == 409
+            assert file.read_bytes() == bad
+        file.write_bytes(original)
 
 
 def test_replay_links_legacy_and_flat_events_to_their_recorded_checkpoints(client, tmp_path):

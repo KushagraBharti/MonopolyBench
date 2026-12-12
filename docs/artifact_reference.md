@@ -76,6 +76,8 @@ See [research export versions and join rules](research_exports.md) before compar
 
 For local review writes, retry with the original `queue_item_id` or `label_id` and identical data. A retry reuses the receipt and can rebuild a missing summary. Reusing an ID with different contents returns HTTP 409. Clients that omit IDs keep server-assigned IDs. New API queue entries carry `origin: manual`. Leave the origin unknown for historical entries without one. Cloud archive review stays read-only.
 
+Finalization shares a per-run lock with review saves. Regeneration keeps manual, unmarked and previously labeled items. It stops before replacing findings if a saved label would move to different evidence. Review endpoints and playback return HTTP 409 for incomplete records, duplicate IDs or records from another run. Inspect the original journals before retrying.
+
 ## Batches and micro decisions
 
 Arena writes `runs/batches/<batch_id>/`. Inspect `batch_config.json` first.
