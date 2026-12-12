@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from .engine import Engine
 
@@ -10,9 +10,13 @@ UNCAPPED_MAX_AUTO_STEPS = 10_000
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    return list(iter_jsonl(path))
+
+
+def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    """Validate each replay record without retaining earlier rows in memory."""
     if not path.exists():
-        return []
-    entries: list[dict[str, Any]] = []
+        return
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
             if not line.strip():
@@ -23,8 +27,7 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(f"{path.name}:{line_number}: invalid JSON") from exc
             if not isinstance(parsed, dict):
                 raise ValueError(f"{path.name}:{line_number}: expected an object")
-            entries.append(parsed)
-    return entries
+            yield parsed
 
 
 def replay_actions(

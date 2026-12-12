@@ -61,12 +61,11 @@ def test_pending_append_cannot_bless_corrupt_committed_prefix(tmp_path, monkeypa
     journal = Journal(store, job["job_id"], execution)
     target = store.root / "runs" / job["run_id"] / "events.jsonl"
     journal.write(target, b'{"x":1}\n', append=True)
-    apply = journal._apply
-    monkeypatch.setattr(journal, "_apply", lambda record: (_ for _ in ()).throw(RuntimeError("crash")))
-    with pytest.raises(RuntimeError):
-        journal.write(target, b'{"x":2}\n', append=True)
-    monkeypatch.setattr(journal, "_apply", apply)
     target.write_bytes(b'{"x":9}\n')
+    # The live write and subsequent recovery must both reject same-length corruption.
+    with pytest.raises(ValueError, match="contradiction"):
+        journal.write(target, b'{"x":2}\n', append=True)
+    assert len(read_jsonl_strict(journal.path)) == 2
     with pytest.raises(ValueError, match="contradiction"):
         journal.recover()
     assert target.read_bytes() == b'{"x":9}\n'
@@ -807,13 +806,8 @@ def test_failed_replay_verdict_survives_a_raised_finalization(tmp_path, monkeypa
     store, job, execution = setup_job(tmp_path, monkeypatch)
     use_transport(monkeypatch, mock_transport())
     asyncio.run(play(store, job["job_id"], execution))
-    build = replay_verification.build_replay_verification_reports
-    def failing(run_files):
-        reports = build(run_files)
-        for report in reports.values():
-            report["status"] = "failed"
-        return reports
-    monkeypatch.setattr(replay_verification, "build_replay_verification_reports", failing)
+    # Exercise the actual mismatch reports, including their propagation into the ledger.
+    monkeypatch.setattr(replay_verification, "replay_actions", lambda **kwargs: [])
     asyncio.run(finalize(store, job["job_id"]))
     final = store.job(job["job_id"])
     assert (final["status"], final["replay_status"]) == ("failed", "failed")

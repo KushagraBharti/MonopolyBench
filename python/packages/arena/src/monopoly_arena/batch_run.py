@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, init_run_files, usage_calls_jsonl
+from monopoly_telemetry.run_files import read_json_object
+from monopoly_telemetry.writer_jsonl import write_jsonl
 
 from .batch_artifacts import (
     DEFAULT_SEAT_MODE,
@@ -238,7 +240,7 @@ async def _run_mixed_batch(
     )
     component_entries.append({"component_type": "micro_suite", "run_index_jsonl": str(micro_index)})
     parent_index = parent_dir / "run_index.jsonl"
-    _write_jsonl(parent_index, component_entries)
+    write_jsonl(parent_index, component_entries)
     _write_json(
         parent_dir / "batch_config.json",
         {
@@ -464,7 +466,7 @@ def _micro_should_stop_for_budget(config: dict[str, Any], entries: list[dict[str
         actual_tokens = 0
         for entry in entries:
             usage_path = Path(str(entry.get("run_dir"))) / "usage.json"
-            usage = _read_json(usage_path)
+            usage = read_json_object(usage_path)
             totals = usage.get("totals") if isinstance(usage.get("totals"), dict) else {}
             total_tokens = totals.get("total_tokens") if isinstance(totals, dict) else None
             if isinstance(total_tokens, (int, float)):
@@ -483,8 +485,8 @@ def _write_micro_batch_dynamic(
     budget_stop_reason: str | None,
 ) -> None:
     _write_json(paths["run_index"], {"schema_version": "v1", "runs": entries})
-    _write_jsonl(paths["run_index_jsonl"], entries)
-    _write_jsonl(paths["results"], entries)
+    write_jsonl(paths["run_index_jsonl"], entries)
+    write_jsonl(paths["results"], entries)
     leaderboard = _micro_leaderboard(entries)
     _write_json(paths["leaderboard"], leaderboard)
     _write_json(paths["category_breakdown"], _micro_category_breakdown(entries))
@@ -499,7 +501,7 @@ def _write_micro_batch_dynamic(
         entries=entries,
     )
     _write_json(paths["review_cost_aggregate"], review_cost_aggregate)
-    _write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
+    write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
     _write_json(
         paths["budget_report"],
         {
@@ -653,7 +655,7 @@ def _micro_usage_by_key(entries: list[dict[str, Any]], key: str) -> dict[str, An
 
 
 def _run_usage_totals(entry: dict[str, Any]) -> dict[str, Any]:
-    usage = _read_json(Path(str(entry.get("run_dir"))) / "usage.json")
+    usage = read_json_object(Path(str(entry.get("run_dir"))) / "usage.json")
     totals = usage.get("totals") if isinstance(usage.get("totals"), dict) else {}
     row = _empty_usage_totals()
     if not isinstance(totals, dict):
@@ -753,16 +755,6 @@ def _safe_micro_id(value: str) -> str:
     return "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in value) or "model"
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -770,14 +762,6 @@ def _dict(value: Any) -> dict[str, Any]:
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=True), encoding="utf-8")
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows),
-        encoding="utf-8",
-    )
 
 
 def _load_config(path: Path) -> dict[str, Any]:

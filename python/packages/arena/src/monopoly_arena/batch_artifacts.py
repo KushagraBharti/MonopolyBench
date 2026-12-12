@@ -13,6 +13,8 @@ from statistics import mean, median, stdev
 from typing import Any
 
 from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, usage_calls_jsonl
+from monopoly_telemetry.run_files import read_json_object
+from monopoly_telemetry.writer_jsonl import read_jsonl_lenient, write_jsonl
 from monopoly_telemetry.analysis import FAILURE_TAXONOMY_VERSION
 
 from .player_config import PlayerConfig
@@ -240,9 +242,9 @@ def write_batch_dynamic_artifacts(
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
     _write_json(paths["run_index"], {"schema_version": "v1", "runs": run_entries})
-    _write_jsonl(paths["run_index_jsonl"], run_entries)
+    write_jsonl(paths["run_index_jsonl"], run_entries)
     results = [_result_entry(entry) for entry in run_entries]
-    _write_jsonl(paths["results"], results)
+    write_jsonl(paths["results"], results)
     leaderboard = _leaderboard(run_entries)
     model_cards = _write_model_cards(paths["model_cards_dir"], run_entries, leaderboard)
     _write_json(paths["leaderboard"], leaderboard)
@@ -261,10 +263,10 @@ def write_batch_dynamic_artifacts(
         entries=run_entries,
     )
     _write_json(paths["review_cost_aggregate"], review_cost_aggregate)
-    _write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
+    write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
     _write_json(paths["model_failure_breakdown"], _model_failure_breakdown(run_entries))
     _write_json(paths["failure_leaderboard"], _failure_leaderboard(run_entries))
-    _write_jsonl(paths["top_findings"], _top_findings(run_entries))
+    write_jsonl(paths["top_findings"], _top_findings(run_entries))
     _write_json(paths["model_trace_breakdown"], _model_trace_breakdown(run_entries))
     _write_json(paths["failure_trace_breakdown"], _failure_trace_breakdown(run_entries))
     _write_json(
@@ -277,7 +279,7 @@ def write_batch_dynamic_artifacts(
             stop_reason=budget_stop_reason,
         ),
     )
-    _write_jsonl(paths["review_queue"], _batch_review_queue(run_entries))
+    write_jsonl(paths["review_queue"], _batch_review_queue(run_entries))
     _write_json(paths["batch_manifest"], _batch_manifest(config, run_entries, paths, model_cards))
     _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
 
@@ -289,16 +291,16 @@ def build_run_entry(
     status: str,
     error: str | None = None,
 ) -> dict[str, Any]:
-    summary = _read_json(run_dir / "summary.json")
-    scorecard = _read_json(run_dir / "scorecard.json")
-    usage = _read_json(run_dir / "usage.json")
-    cost_report = _read_json(run_dir / "cost_report.json")
-    replay_report = _read_json(run_dir / "replay_report.json")
-    state_replay_report = _read_json(run_dir / "state_replay_report.json")
-    artifact_replay_report = _read_json(run_dir / "artifact_replay_report.json")
-    trace_summary = _read_json(run_dir / "trace_summary.json")
-    failure_summary = _read_json(run_dir / "failure_summary.json")
-    seat_assignment = _read_json(run_dir / "seat_assignment.json")
+    summary = read_json_object(run_dir / "summary.json")
+    scorecard = read_json_object(run_dir / "scorecard.json")
+    usage = read_json_object(run_dir / "usage.json")
+    cost_report = read_json_object(run_dir / "cost_report.json")
+    replay_report = read_json_object(run_dir / "replay_report.json")
+    state_replay_report = read_json_object(run_dir / "state_replay_report.json")
+    artifact_replay_report = read_json_object(run_dir / "artifact_replay_report.json")
+    trace_summary = read_json_object(run_dir / "trace_summary.json")
+    failure_summary = read_json_object(run_dir / "failure_summary.json")
+    seat_assignment = read_json_object(run_dir / "seat_assignment.json")
     return {
         "schema_version": "v1",
         "batch_protocol_version": BATCH_PROTOCOL_VERSION,
@@ -952,7 +954,7 @@ def _model_failure_breakdown(run_entries: list[dict[str, Any]]) -> dict[str, Any
     by_model: dict[str, dict[str, Any]] = {}
     for entry in run_entries:
         run_dir = Path(str(entry.get("run_dir")))
-        for finding in _read_jsonl(run_dir / "failure_findings.jsonl"):
+        for finding in read_jsonl_lenient(run_dir / "failure_findings.jsonl"):
             model_id = str(finding.get("model_id") or "unknown")
             row = by_model.setdefault(model_id, {"model_id": model_id, "total_failures": 0, "by_finding_type": {}, "by_severity": {}})
             row["total_failures"] += 1
@@ -988,7 +990,7 @@ def _top_findings(run_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for entry in run_entries:
         run_dir = Path(str(entry.get("run_dir")))
         for path_name in ("failure_findings.jsonl", "trace_findings.jsonl"):
-            for finding in _read_jsonl(run_dir / path_name):
+            for finding in read_jsonl_lenient(run_dir / path_name):
                 row = dict(finding)
                 row["batch_run_id"] = entry.get("run_id")
                 row["batch_run_index"] = entry.get("run_index")
@@ -1008,7 +1010,7 @@ def _model_trace_breakdown(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     by_model: dict[str, dict[str, Any]] = {}
     for entry in run_entries:
         run_dir = Path(str(entry.get("run_dir")))
-        for finding in _read_jsonl(run_dir / "trace_findings.jsonl"):
+        for finding in read_jsonl_lenient(run_dir / "trace_findings.jsonl"):
             model_id = str(finding.get("model_id") or "unknown")
             row = by_model.setdefault(model_id, {"model_id": model_id, "total_findings": 0, "by_finding_type": {}, "by_severity": {}})
             row["total_findings"] += 1
@@ -1076,7 +1078,7 @@ def _batch_review_queue(run_entries: list[dict[str, Any]]) -> list[dict[str, Any
     for entry in run_entries:
         run_dir = Path(str(entry.get("run_dir")))
         review_path = run_dir / "review_queue.jsonl"
-        for item in _read_jsonl(review_path):
+        for item in read_jsonl_lenient(review_path):
             item = dict(item)
             seat_assignment = _dict(entry.get("seat_assignment"))
             item["batch_id"] = item.get("batch_id") or seat_assignment.get("batch_id")
@@ -1336,7 +1338,7 @@ def _failure_counts_for_model(run_entries: list[dict[str, Any]], model_id: str) 
     counts: dict[str, int] = {}
     for entry in run_entries:
         run_dir = Path(str(entry.get("run_dir")))
-        for finding in _read_jsonl(run_dir / "failure_findings.jsonl"):
+        for finding in read_jsonl_lenient(run_dir / "failure_findings.jsonl"):
             if finding.get("model_id") != model_id:
                 continue
             finding_type = str(finding.get("finding_type") or "unknown")
@@ -1536,38 +1538,6 @@ def _list(value: Any) -> list[Any]:
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=True), encoding="utf-8")
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
-    path.write_text(text, encoding="utf-8")
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            rows.append(parsed)
-    return rows
 
 
 def _relative_path(root: Path, path: Path) -> str:
