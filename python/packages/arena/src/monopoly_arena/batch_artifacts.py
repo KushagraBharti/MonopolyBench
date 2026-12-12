@@ -224,7 +224,7 @@ def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root:
     for key in ("resume", "continue_on_failure"):
         if key in config and not isinstance(config[key], bool):
             raise ValueError(f"{key} must be a boolean")
-    return {
+    normalized: dict[str, Any] = {
         "schema_version": "v1",
         "batch_protocol_version": BATCH_PROTOCOL_VERSION,
         "batch_id": artifact_id(batch_id),
@@ -253,6 +253,10 @@ def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root:
             "note": "Batch orchestration does not change prompt construction, content, tools, or retry behavior.",
         },
     }
+    if batch_type == "full_game":
+        normalized["max_trade_exchanges"] = positive_integer(config, "max_trade_exchanges", 20)
+        normalized["max_auction_actions"] = positive_integer(config, "max_auction_actions", 200)
+    return normalized
 
 
 def write_batch_static_artifacts(
@@ -268,13 +272,16 @@ def write_batch_static_artifacts(
     batch_dir.mkdir(parents=True, exist_ok=True)
     paths["model_cards_dir"].mkdir(parents=True, exist_ok=True)
     _write_json(paths["batch_config"], config)
-    _write_json(paths["model_config"], _model_config(players))
+    models = [player.to_record() for player in players]
+    _write_json(paths["model_config"], {
+        "schema_version": "v1", "model_config_version": "model_config_v1", "models": models,
+    })
     _write_json(
         paths["experiment_manifest"],
         build_experiment_manifest(
             experiment_id=str(config.get("batch_id") or "batch"),
             benchmark_tracks=["full_game"],
-            models=_model_config(players)["models"],
+            models=models,
             reasoning_policy=None,
             batch_type=str(config.get("batch_type") or "full_game"),
             run_count=len(specs),
@@ -605,23 +612,20 @@ def _deterministic_int(payload: dict[str, Any]) -> int:
     return int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], 16)
 
 
-def _model_config(players: list[PlayerConfig]) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "model_config_version": "model_config_v1",
-        "models": [
-            {
-                "player_id": player.player_id,
-                "name": player.name,
-                "openrouter_model_id": player.openrouter_model_id,
-                "model_display_name": player.model_display_name,
-                "reasoning": player.reasoning,
-                "provider": player.provider,
-                "system_prompt_logged": False,
-            }
-            for player in players
-        ],
-    }
+def check_batch_plan(
+    paths: dict[str, Path], config: dict[str, Any], specs: list[BatchRunSpec],
+) -> None:
+    # Launch manifests predate the first paid call. The derived run index may
+    # still be absent when a worker dies just after completing a game.
+    for name, build in (("seed_manifest", _seed_manifest), ("seat_manifest", _seat_manifest)):
+        path = paths[name]
+        if not path.exists():
+            continue
+        saved = read_json_object(path)
+        assignments = saved.get("assignments")
+        if (saved.get("batch_id") != config["batch_id"] or not isinstance(assignments, list)
+                or not assignments or assignments != build(config, specs[:len(assignments)])["assignments"]):
+            raise ValueError(f"Saved {path.name} does not match the requested batch plan.")
 
 
 def _seed_manifest(config: dict[str, Any], specs: list[BatchRunSpec]) -> dict[str, Any]:

@@ -54,7 +54,7 @@ def assert_batch_inventory(directory: Path) -> set[str]:
 
 def test_batch_runner_writes_index_and_resumes_without_charging_twice(tmp_path: Path) -> None:
     config = {"batch_id": "batch-test", "seeds": [11, 12], "seat_permutation": "latin_square",
-              "batch_seed": 0, "max_turns": 2}
+              "batch_seed": 0, "max_turns": 2, "max_trade_exchanges": 4, "max_auction_actions": 8}
     client = DeterministicOpenRouter()
     index_path = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
     assert client.calls > 0
@@ -72,7 +72,8 @@ def test_batch_runner_writes_index_and_resumes_without_charging_twice(tmp_path: 
         return json.loads((batch_dir / name).read_bytes())
 
     assert report("seed_manifest.json")["batch_seed"] == 0
-    assert report("batch_config.json")["max_turns"] == 2
+    saved = report("batch_config.json")
+    assert config.items() <= saved.items()
     entries = read_jsonl_strict(index_path)
     assert len(entries) == 2 and entries == report("run_index.json")["runs"]
     seat_manifest = report("seat_manifest.json")
@@ -112,7 +113,14 @@ def test_batch_runner_writes_index_and_resumes_without_charging_twice(tmp_path: 
     index = batch_dir / "run_index.json"
     index.unlink()
     index_path.unlink()
-    asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=no_client))
+    with pytest.raises(ValueError, match="plan"):
+        asyncio.run(run_batch({**saved, "max_auction_actions": 200}, openrouter_factory=no_client))
+    assert report("batch_config.json") == saved
+    # Legacy v1 configs omitted both limits. The original seat manifest still has them.
+    legacy = {k: v for k, v in saved.items() if k not in {"max_auction_actions", "max_trade_exchanges"}}
+    (batch_dir / "batch_config.json").write_text(json.dumps(legacy))
+    asyncio.run(run_batch(legacy, openrouter_factory=no_client))
+    assert report("batch_config.json") == saved
     assert index_path.read_bytes() == before
     marker = run_dir / "completion.json"
     marker.unlink()
@@ -151,6 +159,8 @@ def test_batch_failure_continuation_obeys_unknown_cost_budget_guard(tmp_path: Pa
     assert budget["known_cost_subtotal"] == 0
     if budget_policy == "stop_immediately":
         assert budget["stop_reason"] == "incomplete_cost_coverage_cannot_verify_remaining_budget"
+    with pytest.raises(ValueError, match="previous game failed"):
+        asyncio.run(run_batch({**config, "continue_on_failure": False}, runs_dir=tmp_path, openrouter_factory=no_client))
     assert (batch_dir / "artifact_manifest.json").exists()
 
 

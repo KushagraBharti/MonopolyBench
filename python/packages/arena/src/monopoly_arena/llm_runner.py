@@ -446,7 +446,8 @@ class LlmRunner:
     def _write_static_run_artifacts(self) -> None:
         if self._run_files is None:
             return
-        players_payload = _players_payload(self._players)
+        players_payload = {"schema_version": "v1", "players_version": "players_v1",
+                           "players": [player.to_record() for player in self._players]}
         self._run_files.write_json_artifact(self._run_files.run_dir / "recovery_prompts.json",
                                             {player.player_id: player.system_prompt for player in self._players})
         seat_assignment = _seat_assignment_payload(
@@ -543,25 +544,6 @@ class LlmRunner:
         if self._resume_event.is_set():
             return
         await self._resume_event.wait()
-
-
-def _players_payload(players: list[PlayerConfig]) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "players_version": "players_v1",
-        "players": [
-            {
-                "player_id": player.player_id,
-                "name": player.name,
-                "openrouter_model_id": player.openrouter_model_id,
-                "model_display_name": player.model_display_name,
-                "reasoning": player.reasoning,
-                "provider": player.provider,
-                "system_prompt_logged": False,
-            }
-            for player in players
-        ],
-    }
 
 
 def _seat_assignment_payload(

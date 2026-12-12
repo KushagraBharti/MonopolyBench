@@ -15,11 +15,12 @@ from .batch_artifacts import (
     BatchRunSpec,
     batch_artifact_manifest,
     batch_paths,
+    batch_type_for,
     build_batch_run_specs,
     build_run_entry,
+    check_batch_plan,
     nonnegative_amount,
     normalized_batch_config,
-    positive_integer,
     recorded_cost_stop,
     recorded_token_stop,
     should_stop_for_budget,
@@ -30,9 +31,31 @@ from .batch_artifacts import (
 )
 from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient, read_openrouter_metadata
-from .paths import artifact_id, default_players_config_path, resolve_repo_path, resolve_repo_root
+from .paths import artifact_id, default_players_config_path, resolve_repo_path
 from .player_config import build_player_configs, default_provider_for_model, normalize_provider, normalize_reasoning
 from .replay_verification import completed_run_exists
+from .treatment import treatment_fingerprint
+
+
+def _resume_settings(config: dict[str, Any], paths: dict[str, Path]) -> dict[str, Any]:
+    if not paths["batch_config"].exists():
+        return config
+    saved = read_json_object(paths["batch_config"])
+    if saved.get("batch_type") != "full_game" or saved.get("batch_id") != paths["batch_dir"].name:
+        raise ValueError("Existing batch configuration is unreadable or belongs to a different batch.")
+    if config.get("resume") is False:
+        raise FileExistsError(f"Batch already exists: {paths['batch_dir']}")
+    # Older launchers saved these limits only alongside the permutation inputs.
+    if "max_trade_exchanges" not in saved or "max_auction_actions" not in saved:
+        seats = read_json_object(paths["seat_manifest"]).get("assignments")
+        if isinstance(seats, list) and seats:
+            material = _dict(_dict(seats[0]).get("permutation_seed_material"))
+            for key in ("max_trade_exchanges", "max_auction_actions"):
+                if key in material:
+                    saved.setdefault(key, material[key])
+    # Keep the recorded caps on a retry unless the caller explicitly supplies new ones.
+    limits = ("max_trade_exchanges", "max_auction_actions", "max_turns", "cost_budget", "token_budget")
+    return {**{key: saved[key] for key in limits if key in saved}, **config}
 
 
 async def run_batch(
@@ -42,7 +65,13 @@ async def run_batch(
     openrouter_factory: Callable[[], Any] | None = None,
 ) -> Path:
     batch_id = artifact_id(config.get("batch_id", config.get("output_dir", "batch")))
-    runs_root = resolve_repo_path(str(runs_dir)) if runs_dir else resolve_repo_root() / "runs"
+    root = str(runs_dir) if runs_dir is not None else config.get("run_artifact_root", "runs")
+    if not isinstance(root, str) or not root.strip():
+        raise ValueError("run_artifact_root must name a runs directory.")
+    runs_root = resolve_repo_path(root)
+    paths = batch_paths(runs_root, batch_id)
+    if batch_type_for(config) == "full_game":
+        config = _resume_settings(config, paths)
     normalized_config = normalized_batch_config(config, batch_id=batch_id, runs_root=runs_root)
     batch_type = normalized_config["batch_type"]
     if batch_type in {"micro_suite", "mixed"}:
@@ -82,8 +111,8 @@ async def run_batch(
         )
     players_path = config.get("players")
     max_turns = normalized_config["max_turns"]
-    max_trade_exchanges = positive_integer(config, "max_trade_exchanges", 20)
-    max_auction_actions = positive_integer(config, "max_auction_actions", 200)
+    max_trade_exchanges = normalized_config["max_trade_exchanges"]
+    max_auction_actions = normalized_config["max_auction_actions"]
     players_file = (
         resolve_repo_path(str(players_path))
         if players_path
@@ -93,7 +122,6 @@ async def run_batch(
     normalized_config["players"] = str(players_file)
     players = build_player_configs(requested_players=None, config_path=players_file)
     factory = openrouter_factory or OpenRouterClient
-    paths = batch_paths(runs_root, batch_id)
     specs = build_batch_run_specs(
         batch_id=batch_id,
         seeds=normalized_config["seeds"],
@@ -105,7 +133,10 @@ async def run_batch(
         max_trade_exchanges=max_trade_exchanges,
         max_auction_actions=max_auction_actions,
     )
+    check_batch_plan(paths, normalized_config, specs)
     run_entries = _existing_runs(paths["run_index"], runs_root, specs, resume=normalized_config["resume"])
+    if not normalized_config["continue_on_failure"] and any(row["status"] == "failed" for row in run_entries):
+        raise ValueError("A previous game failed. Check its evidence before continuing the batch.")
     seen_run_ids = {entry["run_id"] for entry in run_entries}
     budget_stop_reason = should_stop_for_budget(normalized_config, run_entries)
     prior_budget = read_json_object(paths["budget_report"]) if run_entries else {}
@@ -385,17 +416,15 @@ def _existing_runs(
         if not resume:
             raise FileExistsError(f"Run already exists: {run_dir}")
         config = read_json_object(run_dir / "run_config.json")
-        # Older run IDs did not distinguish provider or reasoning controls.
-        players = config.get("players")
-        if not isinstance(players, list) or len(players) != len(spec.players) or any(
-            not isinstance(row, dict) or row.get("reasoning") != player.reasoning or row.get("provider") != player.provider
-            for row, player in zip(players, spec.players)
-        ):
+        if (config.get("run_id") != spec.run_id or config.get("seed") != spec.seed
+                or config.get("players") != [player.to_record() for player in spec.players]):
             raise ValueError(f"Run configuration missing or changed: {run_dir}")
-        if previous and previous["status"] == "failed" and (run_dir / "failure.json").is_file():
-            entries.append(build_run_entry(spec=spec, run_dir=run_dir, status="failed", error=previous.get("error")))
-        elif completed_run_exists(run_dir):
+        if config.get("treatment_fingerprint") != treatment_fingerprint():
+            raise ValueError(f"Cannot resume a batch under a different executable treatment: {run_dir}")
+        if completed_run_exists(run_dir):
             entries.append(build_run_entry(spec=spec, run_dir=run_dir, status="completed"))
+        elif previous and previous["status"] == "failed" and (run_dir / "failure.json").is_file():
+            entries.append(build_run_entry(spec=spec, run_dir=run_dir, status="failed", error=previous.get("error")))
         else:
             raise ValueError(f"Run evidence is incomplete or inconsistent: {run_dir}")
     if prior:
@@ -730,8 +759,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     config_path = resolve_repo_path(args.config)
-    runs_dir = resolve_repo_path(args.runs_dir) if args.runs_dir else None
     config = _load_config(config_path)
+    runs_dir = resolve_repo_path(args.runs_dir) if args.runs_dir else None
     asyncio.run(run_batch(config, runs_dir=runs_dir))
     return 0
 
