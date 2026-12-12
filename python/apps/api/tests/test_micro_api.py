@@ -158,18 +158,22 @@ def test_failed_model_remains_visible_without_diluting_completed_scores(client, 
     assert scored["average_score"] == sum(row["score_total"] for row in saved["results"]) / 2 == 1
 
 
-def test_stream_preflights_all_waves_before_constructing_a_client(client, monkeypatch, tmp_path):
-    calls = []
-    monkeypatch.setattr(api_micro, "OpenRouterClient", lambda **kw: calls.append(kw))
+def test_direct_and_streamed_batches_screen_the_whole_selection_before_submission(client, monkeypatch, tmp_path):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Provider client constructed before fixture preflight")
+
+    monkeypatch.setattr(api_main, "OpenRouterClient", unexpected)
+    monkeypatch.setattr(api_micro, "OpenRouterClient", unexpected)
     monkeypatch.setattr(api_micro, "MICRO_BATCH_PARALLEL_LIMIT", 1)
-    events = _events(client.post("/micro/batches/stream", json={
-        "openrouter_model_ids": [MODEL], "scenario_ids": [VERMONT, QUARANTINED],
-    }))
-    assert not calls and not (tmp_path / "runs").exists()
+    request = {"openrouter_model_ids": [MODEL], "scenario_ids": [VERMONT, QUARANTINED]}
+    direct = client.post("/micro/batches", json=request)
+    assert direct.status_code == 400 and QUARANTINED in direct.json()["detail"]
+    events = _events(client.post("/micro/batches/stream", json=request))
+    assert not (tmp_path / "runs").exists()
     assert len(events) == 1 and events[0][0] == "error"
     assert QUARANTINED in events[0][1]["message"]
     empty = _events(client.post("/micro/batches/stream", json={"openrouter_model_ids": [MODEL], "scenario_ids": []}))
-    assert not calls and empty[0][0] == "error" and "at least one scenario" in empty[0][1]["message"]
+    assert empty[0][0] == "error" and "at least one scenario" in empty[0][1]["message"]
 
 
 @pytest.mark.parametrize(("mode", "disconnect"), [

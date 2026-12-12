@@ -125,7 +125,7 @@ node contracts/validate-contracts.mjs
 From `python/`:
 
 ```powershell
-uv run pytest packages/microbench/tests/test_catalog_scorer_runner.py::test_micro_research_catalog_validates_bias_safety_counterfactual_and_campaign_overlays packages/microbench/tests/test_catalog_scorer_runner.py::test_micro_research_human_review_queue_is_human_review_only packages/microbench/tests/test_catalog_scorer_runner.py::test_micro_research_counterfactual_and_campaign_references_are_first_class packages/microbench/tests/test_catalog_scorer_runner.py::test_micro_research_static_report_writes_paper_facing_artifacts -q
+uv run pytest packages/microbench/tests/test_catalog_scorer_runner.py -k micro_research -q
 ```
 
 ```powershell
