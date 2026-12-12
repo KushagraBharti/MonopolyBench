@@ -50,6 +50,13 @@ def checks(path):
             stats["mixed_or_hard"] += not passed(row, "either")
             stats["both_targets_uncovered"] += all(
                 not a["displays"]["original"]["either"]["success"] for a in row["audit"].values())
+            for target in row["audit"].values():
+                original = target["displays"]["original"]
+                reverse = target["displays"]["reversed"]
+                stats["targets_covered"] += original["either"]["success"]
+                for policy, result in original.items():
+                    if result["success"] != reverse[policy]["success"]:
+                        stats["flips_" + policy] += 1
     return groups
 
 

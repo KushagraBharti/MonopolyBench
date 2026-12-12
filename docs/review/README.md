@@ -18,7 +18,7 @@ We tested the measurement itself. A protected-deed task asks for payment, keepin
 | Try up to three, then greedy | 1,000 | 935 |
 | Exact enumeration | 1,024 | 1,024 |
 
-The primary contrast is 74.3 percentage points [71.8, 76.9], a 95% percentile range from 10,000 whole-batch resamples. On the 1,024 expanded portfolios, 761 had at least one uncovered target and 301 had two. Post hoc, dropping unaffordable deeds and then taking obviously forced ones raises coverage first to 271 and then 275. Counting each ownership set once leaves 1,019/1,019 and 263/1,024. No trajectories were discarded or retried. The 16 pilot portfolios scored 8/8 and 2/8 and are excluded.
+The primary contrast is 74.3 percentage points [71.8, 76.9], a 95% percentile range from 10,000 whole-batch resamples. On the 1,024 expanded portfolios, 761 had at least one uncovered target and 301 had two. Scoring targets separately gives 986/2,048. Reversing the display changed no take-or-omit grade. Only the first-action policy flipped any target grades, 703 in the small arm and 327 in the expanded arm. Post hoc, dropping unaffordable deeds and then taking obviously forced ones raises coverage first to 271 and then 275. Counting each ownership set once leaves 1,019/1,019 and 263/1,024. No trajectories were discarded or retried. The 16 pilot portfolios scored 8/8 and 2/8 and are excluded.
 
 ### Strongest objections
 
@@ -51,9 +51,9 @@ One row in `rows.jsonl` contains the case, both targets, every feasible subset s
 
 ## Original evidence
 
-The original paper's [six checks](../research_raw/paper_finalization_2026-11-14/integrated/README.md) regenerate the same 79 data and section files at `8591a7eb7`. Its release ZIP SHA-256 is `0ac5a332817bc5f9350282277c3c441571d8af3bed0c38a84831baec5ec77c37`. Independent joins from saved actions, decisions and events reproduced 188 debt episodes, 128 payments and 920 offers, 918 with acceptance legal. There were 101 retries among 338 liquidation decisions and zero liquidation fallbacks. These observations share twenty games across five seed blocks. We treat them as a census. The previously reported bargaining contrast was composition-sensitive. Its 30.5-point estimate fell to 16.7 [−3.8, 31.9] after excluding the Grok configuration.
+The original paper's [six checks](../research_raw/paper_finalization_2026-11-14/integrated/README.md) regenerate the same 79 data and section files at `8591a7eb7`. Its release ZIP SHA-256 is `0ac5a332817bc5f9350282277c3c441571d8af3bed0c38a84831baec5ec77c37`. Independent joins from saved actions, decisions and events reproduced 188 debt episodes, 128 payments and 920 offers, 918 with acceptance legal. There were 101 retries among 338 liquidation decisions and zero liquidation fallbacks. These observations share twenty games across five seed blocks. We treat them as a census. The previously reported bargaining contrast was composition-sensitive. Its 30.5-point estimate fell to 16.7 [−3.8, 31.9] after excluding offers authored by Grok. The contrast is the rejection rate on opening swaps completing only the proposer’s color group minus the rate on swaps completing neither side.
 
-Recheck all 50,918 historical events, the 60 elimination certificates and the additional Game 7 opening search using the pinned historical engine. The original certificate starts one decision later. The first three commands below also work independently of the new sampler once the project environment is installed.
+Recheck all 50,918 historical events, the 60 elimination certificates and the additional Game 7 opening search using the pinned historical engine. The original certificate starts one decision later. Of the 60 eliminations, 56 ended with an explicit declaration and four followed a final mortgage (G7 d338, G9 d194, G18 d344 and G19 d224 identify the episode starts). This split differs from the 56 upper-bound impossibilities, three positive witnesses and one hotel lock.
 
 ```sh
 A=docs/research_raw/paper_adversarial_2026-10-29/executable_audit
