@@ -332,6 +332,9 @@ class SavedRuns:
         with review_lock(files):
             queue = read_review_queue(files)
             ids = {item["queue_item_id"] for item in queue}
+            # A previous finalizer may have replaced the queue after a vote.
+            # Its ID still belongs to that vote, even when its row is missing.
+            ids.update(label.get("queue_item_id") for label in read_review_labels(files))
             queue_id = payload.get("queue_item_id")
             if queue_id and not queue_id.strip():
                 raise ValueError("A review item ID cannot be blank.")

@@ -130,7 +130,11 @@ def _review_rows(files: RunFiles, path: Path, key: str, *string_arrays: str) -> 
         if queue_id is not None and (not isinstance(queue_id, str) or not queue_id.strip()):
             raise ValueError("Invalid review queue reference.")
         for field in string_arrays:
-            values = row.get(field, [])
+            # Legacy queue rows can omit suggestions and references. A vote
+            # without its selected labels cannot be displayed or counted.
+            if key == "queue_item_id" and field not in row:
+                continue
+            values = row.get(field)
             if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
                 raise ValueError(f"Invalid {field} in {path.name}.")
     return rows
