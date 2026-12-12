@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 
 from monopoly_engine.board import normalize_space_key
 from monopoly_telemetry import RunFiles
+from monopoly_telemetry.writer_jsonl import decode_json
 from monopoly_telemetry.execution_cost import generation_id_from_response, reported_amount, token_count
 
 from .action_validation import validate_action_payload
@@ -301,7 +302,7 @@ class SharedDecisionResolver:
             physical_attempt = 0
             while path.exists():
                 remaining_paths.discard(path)
-                saved = json.loads(path.read_text(encoding="utf-8"))
+                saved = decode_json(path.read_bytes())
                 if saved["request_hash"] != request_hash:
                     raise RuntimeError("Recovered request differs from durable call intent")
                 if saved.get("status") == "received":
@@ -944,8 +945,8 @@ def tool_call_to_action(
     arguments = tool_call.get("arguments")
     if isinstance(arguments, str):
         try:
-            args_payload = json.loads(arguments)
-        except json.JSONDecodeError:
+            args_payload = decode_json(arguments)
+        except (ValueError, RecursionError):
             return None, "Tool call arguments are not valid JSON"
     elif isinstance(arguments, dict):
         args_payload = arguments

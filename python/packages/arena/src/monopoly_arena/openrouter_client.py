@@ -10,6 +10,8 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
 
+from monopoly_telemetry.writer_jsonl import decode_json
+
 from .player_config import normalize_provider, normalize_reasoning
 
 
@@ -203,8 +205,8 @@ def _json_result(response: httpx.Response, payload: str | None = None) -> OpenRo
     error: str | None
     error_type: str | None
     try:
-        data = response.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        data = decode_json(response.content)
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
         data = None
@@ -252,8 +254,8 @@ async def _read_stream(
                 break
             raw_chunks.append(data)
             try:
-                chunk = json.loads(data)
-            except json.JSONDecodeError:
+                chunk = decode_json(data)
+            except (ValueError, RecursionError):
                 chunk = None
             if not isinstance(chunk, dict):
                 stream.malformed = True

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from .execution_cost import call_cost, generation_id_from_response, reported_amount, token_count
 from .run_files import RunFiles, evidence_paths
-from .writer_jsonl import read_jsonl_strict, write_jsonl
+from .writer_jsonl import decode_json, read_jsonl_strict, write_jsonl
 
 
 USAGE_ACCOUNTING_VERSION = "usage_accounting_v3"
@@ -63,7 +62,7 @@ def _all_attempt_usage_rows(run_files: RunFiles, decisions: list[dict[str, Any]]
     accounted_calls = {row["call_id"] for row in rows if row.get("call_id")}
     legacy_accounted = {(row["decision_id"], row["attempt_index"]) for row in rows if not row.get("call_id")}
     for path in evidence_paths(run_files.run_dir / "calls"):
-        call = json.loads(path.read_text(encoding="utf-8"))
+        call = decode_json(path.read_bytes())
         if call["call_id"] in accounted_calls or (call["decision_id"], call["attempt_index"]) in legacy_accounted:
             continue
         result = _dict(call.get("result"))

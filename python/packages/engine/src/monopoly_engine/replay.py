@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from .engine import Engine
 
 UNCAPPED_MAX_AUTO_STEPS = 10_000
+
+
+def _finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite replay value")
+    return value
+
+
+_decoder = json.JSONDecoder(parse_float=_finite_float, parse_constant=_finite_float)
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -17,13 +28,13 @@ def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
     """Validate each replay record without retaining earlier rows in memory."""
     if not path.exists():
         return
-    with path.open(encoding="utf-8") as handle:
+    with path.open("rb") as handle:
         for line_number, line in enumerate(handle, 1):
             if not line.strip():
                 continue
             try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError as exc:
+                parsed = _decoder.decode(line.decode("utf-8"))
+            except (ValueError, RecursionError) as exc:
                 raise ValueError(f"{path.name}:{line_number}: invalid JSON") from exc
             if not isinstance(parsed, dict):
                 raise ValueError(f"{path.name}:{line_number}: expected an object")

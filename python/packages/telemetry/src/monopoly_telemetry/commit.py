@@ -4,12 +4,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import hashlib
-import json
 from pathlib import Path
 from typing import Any
 
 from .run_files import RunFiles, evidence_paths
-from .writer_jsonl import append_jsonl, iter_jsonl_strict
+from .writer_jsonl import decode_json, append_jsonl, iter_jsonl_strict
 
 
 def write_commit(files: RunFiles, action: dict[str, Any], decision: dict[str, Any],
@@ -17,7 +16,7 @@ def write_commit(files: RunFiles, action: dict[str, Any], decision: dict[str, An
     key = hashlib.sha256(action["decision_id"].encode()).hexdigest()
     path = files.run_dir / "commits" / f"{key}.json"
     record = {"action": action, "decision": decision, "events": events}
-    if path.exists() and json.loads(path.read_text(encoding="utf-8")) != record:
+    if path.exists() and decode_json(path.read_bytes()) != record:
         raise ValueError("Conflicting durable action commit")
     files.write_json_artifact(path, record)
 
@@ -38,7 +37,7 @@ def prepare_recovery(files: RunFiles, on_decision: Callable[[dict[str, Any]], No
     """Validate all three journals. Project prompt-heavy rows once, keeping only replay inputs."""
     result = Recovery()
     try:
-        commits = [json.loads(path.read_bytes()) for path in evidence_paths(files.run_dir / "commits")]
+        commits = [decode_json(path.read_bytes()) for path in evidence_paths(files.run_dir / "commits")]
         commits.sort(key=lambda commit: commit["events"][0]["seq"])
         for commit in commits:
             if (commit["decision"]["decision_id"] != commit["action"]["decision_id"]
