@@ -76,12 +76,13 @@ function BatchResults({ batch }: { batch: BatchDashboard }) {
       ['Artifacts passed', replayPass(replay, 'artifact')],
     ]} />}
     <ArchiveTable title="Leaderboard" empty="No leaderboard available."
-      columns={micro ? ['Model', 'Scenarios', 'Done', 'Finish rate', 'Avg score'] : ['Model', 'Seats', 'Win rate', 'Avg net', 'Cost']}
+      columns={micro ? ['Model', 'Scenarios', 'Done', 'Finish rate', 'Avg score'] : ['Model', 'Games', 'Seats', 'Wins / seat', 'Avg net', 'Cost']}
       rows={rows.map(row => micro ? [
         valueText(row.model_id), valueText(row.scenario_count), valueText(row.completed_count),
         rate(row.completion_rate), valueText(row.average_score),
       ] : [
-        valueText(row.model_id), valueText(row.game_count), rate(row.win_rate),
+        valueText(row.model_id), valueText(row.seat_count == null ? null : row.game_count),
+        valueText(row.seat_count ?? row.game_count), rate(row.win_rate),
         valueText(row.average_final_net_worth), dollars(row.total_cost),
       ])} />
     {!micro && <div className="grid gap-4 md:grid-cols-2">

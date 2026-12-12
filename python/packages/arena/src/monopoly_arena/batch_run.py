@@ -13,6 +13,7 @@ from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import atomic_write_text, decode_json, read_jsonl_strict, write_jsonl
 
 from .batch_artifacts import (
+    BatchReports,
     BatchRunSpec,
     batch_artifact_manifest,
     batch_paths,
@@ -186,8 +187,11 @@ async def _run_full_batch(
         credits_before=credits_before,
     )
 
+    reports = BatchReports()
+
     def publish(credits_after: dict[str, Any]) -> None:
         write_batch_dynamic_artifacts(
+            reports=reports,
             paths=paths, config=normalized_config, run_entries=run_entries,
             credits_before=credits_before, credits_after=credits_after, budget_stop_reason=budget_stop_reason,
         )

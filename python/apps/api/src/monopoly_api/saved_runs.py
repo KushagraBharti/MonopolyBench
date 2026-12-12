@@ -4,12 +4,11 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from threading import Lock
 from typing import Any, Literal
 
 from monopoly_arena.batch_artifacts import batch_paths
 from monopoly_telemetry import RunFiles, build_run_files, build_review_summary, read_review_labels
-from monopoly_telemetry.review import save_review_label
+from monopoly_telemetry.review import read_review_queue, review_lock, save_review_label
 from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import append_jsonl, read_jsonl_strict
 
@@ -88,7 +87,6 @@ def snapshot_names(files: RunFiles) -> list[str]:
 class SavedRuns:
     def __init__(self, root: Path):
         self.root = root
-        self._review_lock = Lock()
 
     def directory(self, owner: Owner, name: str) -> Path | None:
         if not _safe_id(name) or (owner == "run" and name in _RESERVED):
@@ -320,25 +318,25 @@ class SavedRuns:
             files.review_queue_path, files.reviews_dir, files.review_labels_path, files.review_summary_path,
         )):
             return None
-        # Each API process has one writer. Serialize ID allocation and summary
-        # publication with the append so simultaneous tabs cannot race.
-        with self._review_lock:
-            if payload is None:
-                if kind == "summary":
-                    return build_review_summary(files)
-                if kind == "labels":
-                    return {"run_id": run_id, "labels": read_review_labels(files)}
-                if not files.review_queue_path.is_file():
-                    return None
-                return {"run_id": run_id, "queue": read_jsonl_strict(files.review_queue_path, allow_partial_tail=True)}
-            queue = read_jsonl_strict(files.review_queue_path)
-            ids = {item.get("queue_item_id") for item in queue}
-            queue_id = payload.get("queue_item_id")
+        if payload is None:
+            if kind == "summary":
+                return build_review_summary(files)
             if kind == "labels":
-                if queue_id is not None and queue_id not in ids:
-                    raise ValueError("The selected review item no longer exists.")
-                label, summary = save_review_label(files, payload)
-                return {"run_id": run_id, "label": label, "summary": summary}
+                return {"run_id": run_id, "labels": read_review_labels(files)}
+            if not files.review_queue_path.is_file():
+                return None
+            return {"run_id": run_id, "queue": read_review_queue(files)}
+        if kind == "labels":
+            label, summary = save_review_label(files, payload)
+            return {"run_id": run_id, "label": label, "summary": summary}
+        with review_lock(files):
+            queue = read_review_queue(files)
+            ids = {item["queue_item_id"] for item in queue}
+            queue_id = payload.get("queue_item_id")
+            if queue_id and not queue_id.strip():
+                raise ValueError("A review item ID cannot be blank.")
+            if queue_id and queue_id not in ids and re.fullmatch(r"review-(?:trace|failure|calibration)-v3-[0-9]+", queue_id):
+                raise ValueError("This review item ID is reserved for analysis.")
             if not queue_id:
                 index = len(queue)
                 while f"review-{index:06d}" in ids:

@@ -6,6 +6,14 @@
   "additionalProperties": true,
   "$defs": {
     "count": { "type": "integer", "minimum": 0 },
+    "interval": {
+      "type": ["object", "null"],
+      "required": ["lower", "upper", "margin"],
+      "properties": {
+        "lower": { "type": "number" }, "upper": { "type": "number" },
+        "margin": { "type": "number", "minimum": 0 }
+      }
+    },
     "counts": { "type": "object", "additionalProperties": { "$ref": "#/$defs/count" } },
     "rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
     "cost": { "type": ["number", "null"], "minimum": 0 },
@@ -175,8 +183,13 @@
         "required": ["missing_usage_ledger_count", "by_model", "by_run", "by_player", "by_decision_type", "by_turn"],
         "properties": {
           "missing_usage_ledger_count": { "$ref": "#/$defs/count" },
+          "missing_decision_ledger_count": { "$ref": "#/$defs/count" },
+          "review_metrics_version": { "const": "review_metrics_v2" },
+          "eligible_review_items": { "$ref": "#/$defs/count" },
+          "omitted_review_items": { "$ref": "#/$defs/count" },
           "totals": { "$ref": "#/$defs/costTotals" },
           "by_model": { "$ref": "#/$defs/costGroups" },
+          "by_participant": { "$ref": "#/$defs/costGroups" },
           "by_run": { "$ref": "#/$defs/costGroups" },
           "by_player": { "$ref": "#/$defs/costGroups" },
           "by_decision_type": { "$ref": "#/$defs/costGroups" },
@@ -539,6 +552,14 @@
     "modelCard": {
       "type": "object",
       "additionalProperties": true,
+      "if": { "required": ["metrics_version"] },
+      "then": {
+        "required": ["full_game_count", "seat_count", "seed_count", "missing_seed_game_count"],
+        "properties": {
+          "usage": { "type": "object", "required": ["cost_per_game", "games_with_cost"] },
+          "performance": { "type": "object", "required": ["outcome_unit", "cluster_unit", "win_rate_ci95", "final_net_worth_ci95"] }
+        }
+      },
       "required": [
         "schema_version",
         "model_card_version",
@@ -556,21 +577,61 @@
       "properties": {
         "schema_version": { "type": "string", "const": "v1" },
         "model_card_version": { "type": "string", "const": "model_card_v1" },
+        "metrics_version": { "const": "seed_blocks_v2" },
+        "full_game_count": { "$ref": "#/$defs/count" },
+        "seat_count": { "$ref": "#/$defs/count" },
+        "seed_count": { "$ref": "#/$defs/count" },
+        "missing_seed_game_count": { "$ref": "#/$defs/count" },
         "model_id": { "type": "string" },
         "benchmark_version": { "type": "string" },
         "scoring_version": { "type": ["string", "null"] },
+        "failure_taxonomy_version": { "type": "string" },
+        "trace_analyzer_version": { "type": "string" },
         "decisions": {
           "type": "object",
           "properties": {
-            "total_decisions": { "$ref": "#/$defs/count" },
+            "total_decisions": { "type": ["integer", "null"], "minimum": 0 },
             "valid_first_response_count": { "type": ["integer", "null"], "minimum": 0 },
             "valid_first_response_rate": { "$ref": "#/$defs/rate" }
           }
         },
         "prompt_pipeline": { "$ref": "research_registry.schema.json#/$defs/promptPipelineMarker" },
-        "usage": { "type": "object", "additionalProperties": true },
-        "performance": { "type": "object", "additionalProperties": true },
-        "behavior": { "type": "object", "properties": { "failure_taxonomy_counts": { "$ref": "#/$defs/counts" } } },
+        "usage": {
+          "type": "object",
+          "properties": {
+            "games_with_cost": { "$ref": "#/$defs/count" },
+            "cost_per_game": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "performance": {
+          "type": "object",
+          "properties": {
+            "outcome_unit": { "const": "seat" }, "cluster_unit": { "const": "seed" },
+            "win_rate": { "$ref": "#/$defs/rate" },
+            "win_rate_ci95": { "$ref": "#/$defs/interval" },
+            "final_net_worth_ci95": { "$ref": "#/$defs/interval" }
+          }
+        },
+        "behavior": {
+          "type": "object",
+          "properties": {
+            "failure_taxonomy_counts": { "$ref": "#/$defs/counts" },
+            "missing_failure_run_ids": { "type": "array", "items": { "type": "string" } },
+            "failure_sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["failure_taxonomy_version", "trace_analyzer_version", "run_count", "by_finding_type"],
+                "properties": {
+                  "failure_taxonomy_version": { "type": "string" },
+                  "trace_analyzer_version": { "type": "string" },
+                  "run_count": { "type": "integer", "minimum": 1 },
+                  "by_finding_type": { "$ref": "#/$defs/counts" }
+                }
+              }
+            }
+          }
+        },
         "failures": { "type": "object", "additionalProperties": true }
       }
     }

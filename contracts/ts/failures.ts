@@ -4,7 +4,7 @@ export type FindingKind = "failure" | "trace";
 
 export interface FailureTaxonomy {
   schema_version: "v1";
-  failure_taxonomy_version: "failure_taxonomy_v2";
+  failure_taxonomy_version: "failure_taxonomy_v2" | "failure_taxonomy_v3" | "failure_taxonomy_v4";
   labels: {
     label_id: string;
     label_name: string;

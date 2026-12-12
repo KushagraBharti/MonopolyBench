@@ -283,9 +283,14 @@ export type ReviewCostAggregate = ReviewCostBase & (
   | { review_cost_aggregate_version: "review_cost_aggregate_v1"; totals: Record<string, unknown> }
   | {
       review_cost_aggregate_version: "review_cost_aggregate_v2";
+      review_metrics_version?: "review_metrics_v2";
       missing_usage_ledger_count: number;
+      missing_decision_ledger_count?: number;
+      eligible_review_items?: number;
+      omitted_review_items?: number;
       totals: CostTotals;
       by_model: Record<string, CostTotals>;
+      by_participant?: Record<string, CostTotals>;
       by_run: Record<string, CostTotals>;
       by_player: Record<string, CostTotals>;
       by_decision_type: Record<string, CostTotals>;
@@ -390,22 +395,45 @@ export interface BatchArtifactIndex {
   }[];
 }
 
+type SeedInterval = { lower: number; upper: number; margin: number } | null;
+
 export interface ModelCard {
   schema_version: "v1";
   model_card_version: "model_card_v1";
+  metrics_version?: "seed_blocks_v2";
+  full_game_count?: number;
+  seat_count?: number;
+  seed_count?: number;
+  missing_seed_game_count?: number;
   model_id: string;
   benchmark_version: string;
   scoring_version?: string | null;
+  failure_taxonomy_version?: string;
+  trace_analyzer_version?: string;
   prompt_pipeline: PromptPipelineMarker & Record<string, unknown>;
   decisions?: {
-    total_decisions: number;
+    total_decisions: number | null;
     valid_first_response_count: number | null;
     valid_first_response_rate: number | null;
     [key: string]: unknown;
   };
-  usage: Record<string, unknown>;
-  performance: Record<string, unknown>;
-  behavior: Record<string, unknown> & { failure_taxonomy_counts?: Record<string, number> };
+  usage: Record<string, unknown> & { games_with_cost?: number; cost_per_game?: number | null };
+  performance: Record<string, unknown> & {
+    outcome_unit?: "seat";
+    cluster_unit?: "seed";
+    win_rate_ci95?: SeedInterval;
+    final_net_worth_ci95?: SeedInterval;
+  };
+  behavior: Record<string, unknown> & {
+    failure_taxonomy_counts?: Record<string, number>;
+    failure_sources?: {
+      failure_taxonomy_version: string;
+      trace_analyzer_version: string;
+      run_count: number;
+      by_finding_type: Record<string, number>;
+    }[];
+    missing_failure_run_ids?: string[];
+  };
   failures?: Record<string, unknown>;
   [key: string]: unknown;
 }

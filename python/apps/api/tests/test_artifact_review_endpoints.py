@@ -1,5 +1,6 @@
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from threading import Event
 
 import pytest
 
@@ -62,6 +63,87 @@ def test_review_keeps_queue_and_evidence_links_across_concurrent_saves(client, t
     assert client.post(base + "/review/queue", json={"queue_item_id": "review-000001"}).status_code == 409
 
 
+def test_finalization_cannot_erase_a_concurrent_manual_review(tmp_path, client, monkeypatch):
+    from monopoly_api import saved_runs
+    from monopoly_telemetry import analysis
+
+    files = init_run_files(tmp_path, "run")
+    files.write_event({"run_id": "run", "seq": 0, "turn_index": 1, "event_id": "e0",
+                       "type": "GAME_ENDED", "actor": {"player_id": None}, "payload": {"reason": "MAX_TURNS"}})
+    legacy = {"queue_item_id": "legacy", "turn_index": 1}
+    append_jsonl(files.review_queue_path, legacy)
+    url = "/runs/run/review/queue"
+    # Upgrading the analyzer must not discard evidence referenced by a human vote.
+    earlier = {"origin": "trace_analyzer_v2", "run_id": "run", "queue_item_id": "review-trace-v2-000001"}
+    append_jsonl(files.review_queue_path, earlier)
+    assert client.post("/runs/run/review/labels", json={
+        "queue_item_id": earlier["queue_item_id"], "selected_labels": ["inspect"],
+    }).is_success
+    item = {"queue_item_id": "mine", "turn_index": 1}
+    publishing, resume, submitting = Event(), Event(), Event()
+    write, lock = analysis.write_jsonl, saved_runs.review_lock
+
+    def before_replace(path, rows):
+        if path == files.review_queue_path:
+            publishing.set()
+            assert resume.wait(5)
+        write(path, rows)
+
+    def before_submit(run):
+        submitting.set()
+        return lock(run)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(2) as pool:
+        patch.setattr(analysis, "write_jsonl", before_replace)
+        patch.setattr(saved_runs, "review_lock", before_submit)
+        final = pool.submit(analysis.write_trace_failure_artifacts, files)
+        try:
+            assert publishing.wait(5)
+            post = pool.submit(client.post, url, json=item)
+            assert submitting.wait(5)
+            with pytest.raises(FutureTimeout):
+                post.result(timeout=0.1)
+        finally:
+            resume.set()
+        final.result()
+        receipt = post.result().json()["queue_item"]
+
+    analysis.write_trace_failure_artifacts(files)
+    queue = client.get(url).json()["queue"]
+    assert queue.count(legacy) == queue.count(receipt) == queue.count(earlier) == 1
+    assert client.post(url, json=item).json()["queue_item"] == receipt
+    assert client.post(url, json=dict(item, turn_index=2)).status_code == 409
+    assert client.post(url, json={"queue_item_id": "review-trace-v3-000007"}).status_code == 409
+    assert client.get(url).json()["queue"] == queue
+    assert not list(files.run_dir.rglob("*.lock"))
+
+    generated, = [row for row in queue if row.get("origin") == analysis.TRACE_ANALYZER_VERSION]
+    assert client.post("/runs/run/review/labels", json={
+        "queue_item_id": generated["queue_item_id"], "selected_labels": ["confirmed"],
+    }).is_success
+    analysis.write_trace_failure_artifacts(files)
+    saved = {p: p.read_bytes() for p in (files.review_queue_path, files.review_labels_path, files.trace_findings_path)}
+    # A new projection can omit a finding entirely. Keeping only the old
+    # queue row would still erase the evidence behind the confirmed label.
+    project = analysis.trace_tables
+
+    def without_finding(*args):
+        return {**project(*args), "trace_findings": [], "review_queue": []}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(analysis, "trace_tables", without_finding)
+        with pytest.raises(ValueError, match="different evidence"):
+            analysis.write_trace_failure_artifacts(files)
+    assert all(path.read_bytes() == data for path, data in saved.items())
+
+    # Same positional finding ID, same turn and player, different underlying event.
+    event = json.loads(files.events_path.read_bytes())
+    files.events_path.write_text(json.dumps(dict(event, event_id="replacement")) + "\n")
+    with pytest.raises(ValueError, match="different evidence"):
+        analysis.write_trace_failure_artifacts(files)
+    assert all(path.read_bytes() == data for path, data in saved.items())
+
+
 def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, client, monkeypatch):
     files = init_run_files(tmp_path, "run")
     review = "/runs/run/review/"
@@ -83,9 +165,33 @@ def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, cli
     assert client.post(review + "labels", json={**label, "notes": "changed"}).status_code == 409
     assert files.review_labels_path.read_bytes() == prior
     assert client.get("/runs/run/replay-view").json()["labeled_items"] == ["q1"]
+    for suffix in ("labels", "summary"):
+        assert client.get(review + suffix).is_success
     files.review_labels_path.write_bytes(prior + b'{"partial":')
+    for suffix in ("labels", "summary"):
+        assert client.get(review + suffix).status_code == 409
     assert client.post(review + "labels", json={"selected_labels": ["more"]}).status_code == 409
     assert files.review_labels_path.read_bytes() == prior + b'{"partial":'
+
+
+def test_review_refuses_foreign_or_duplicate_receipts_without_modifying_the_files(client, tmp_path):
+    files = init_run_files(tmp_path, "run")
+    path = "/runs/run/review/"
+    item = {"queue_item_id": "manual", "turn_index": 0}
+    label = {"label_id": "vote", "queue_item_id": "manual", "selected_labels": ["inspect"]}
+    assert client.post(path + "queue", json=item).is_success
+    assert client.post(path + "labels", json=label).is_success
+    for suffix, file, body in (("queue", files.review_queue_path, item), ("labels", files.review_labels_path, label)):
+        original = file.read_bytes()
+        foreign = json.dumps({**json.loads(original), "run_id": "other"}).encode() + b'\n'
+        for bad in (foreign, original * 2, original + b'{"partial":'):
+            file.write_bytes(bad)
+            assert client.get(path + suffix).status_code == 409
+            assert client.get("/runs/run/replay-view").status_code == 409
+            assert client.post(path + suffix, json=body).status_code == 409
+            assert client.post(path + "labels", json=label).status_code == 409
+            assert file.read_bytes() == bad
+        file.write_bytes(original)
 
 
 def test_replay_links_legacy_and_flat_events_to_their_recorded_checkpoints(client, tmp_path):

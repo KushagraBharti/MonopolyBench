@@ -67,6 +67,8 @@ For newly written `usage.json`, check `token_coverage` and `missing_token_attemp
 
 ### Review and trace
 
+See [research export versions and join rules](research_exports.md) before comparing derived tables across runs.
+
 | Files | Purpose |
 | --- | --- |
 | `trace_findings.jsonl`, `trace_summary.json`, `failure_findings.jsonl`, `failure_summary.json` | Evidence, severity, candidate status and findings by type |
@@ -77,6 +79,8 @@ For newly written `usage.json`, check `token_coverage` and `missing_token_attemp
 | `reviews/review_labels.jsonl`, `reviews/review_summary.json` | Human labels and their rollup. Join by run as well as decision |
 
 For local review writes, retry with the original `queue_item_id` or `label_id` and identical data. A retry reuses the receipt and can rebuild a missing summary. Reusing an ID with different contents returns HTTP 409. Clients that omit IDs keep server-assigned IDs. New API queue entries carry `origin: manual`. Leave the origin unknown for historical entries without one. Cloud archive review stays read-only.
+
+Finalization shares a per-run lock with review saves. Regeneration keeps manual, unmarked and previously labeled items. It stops before replacing findings if a retained review would lose its evidence or point to different evidence. Review endpoints and playback return HTTP 409 for incomplete records, duplicate IDs or records from another run. Inspect the original journals before retrying.
 
 ## Batches and micro decisions
 

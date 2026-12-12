@@ -1,6 +1,11 @@
 {
   "schema_version": "v1",
   "model_card_version": "model_card_v1",
+  "metrics_version": "seed_blocks_v2",
+  "full_game_count": 1,
+  "seat_count": 2,
+  "seed_count": 1,
+  "missing_seed_game_count": 0,
   "model_id": "openrouter/example",
   "model_display_name": "Example Model",
   "openrouter_route": "openrouter/example",
@@ -8,7 +13,8 @@
   "benchmark_version": "monopolybench_common_infra_v1",
   "contract_version": "v1",
   "scoring_version": "scorecard_v4",
-  "failure_taxonomy_version": "failure_taxonomy_v2",
+  "failure_taxonomy_version": "failure_taxonomy_v4",
+  "trace_analyzer_version": "trace_analyzer_v3",
   "prompt_pipeline": {
     "status": "unchanged",
     "markdown_private_thought_policy": "links_only_no_private_thought_excerpts"
@@ -22,14 +28,29 @@
     "source": "openrouter_actuals_only",
     "local_tokenizer_estimates_used": false,
     "total_tokens": 0,
+    "games_with_cost": 1,
+    "cost_per_game": 0,
     "total_cost": 0
   },
   "performance": {
+    "outcome_unit": "seat",
+    "cluster_unit": "seed",
+    "win_rate_ci95": null,
+    "final_net_worth_ci95": null,
     "win_rate": 0,
     "average_final_net_worth": 1500
   },
   "behavior": {
     "auction_metrics": {},
-    "failure_taxonomy_counts": {}
+    "failure_taxonomy_counts": {},
+    "failure_sources": [
+      {
+        "failure_taxonomy_version": "failure_taxonomy_v4",
+        "trace_analyzer_version": "trace_analyzer_v3",
+        "run_count": 1,
+        "by_finding_type": {}
+      }
+    ],
+    "missing_failure_run_ids": []
   }
 }
