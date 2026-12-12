@@ -82,7 +82,12 @@ def open_debt(case, run_id="financing-fixture"):
     events = []
     decision = engine._request_payment(payer, payment, events, turn_index=0, rolled_double=False)
     check(decision is not None, "Fixture already covers the bill")
-    engine._activate_debt_decision(decision, events)
+    # The recorded engine had a debt-specific hook. Current engines share
+    # the same activation path across decision types. Let each emit its event.
+    activate = getattr(engine, "_request_decision", None) or engine._activate_debt_decision
+    activate(decision, events)
+    check(events[-1]["type"] == "LLM_DECISION_REQUESTED"
+          and events[-1]["payload"]["decision_id"] == decision["decision_id"], "Missing opening request")
     return engine, events
 
 
