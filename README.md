@@ -15,7 +15,7 @@ Historical runs used earlier treatments and remain exploratory evidence.
 
 ## Research paper
 
-**December 2026 research update.** [Four mortgages, one deed left out](paper/financing.pdf) tests what a successful financing sequence can tell us about planning. A rule that checks at most two deeds to take or leave out solved 1,024 of 1,024 small portfolios and 263 of 1,024 larger ones. These are offline rule evaluations. The [interactive figure](paper/financing.html) and [review guide](docs/review/README.md) include the counterexample, exact controls and reproduction commands.
+**December 2026 research update.** [Four mortgages, one deed left out](paper/financing.pdf) tests what a successful financing sequence can tell us about planning. Two simple policies paid the same 131 historical bills, yet preserved buildings in 30 versus one of 30 eligible cases. A rule that checks at most two deeds to take or leave out solved 1,024 of 1,024 small portfolios and 263 of 1,024 larger ones. These are offline rule evaluations. The [interactive figure](paper/financing.html) and [review guide](docs/review/README.md) include the counterexample, exact controls and reproduction commands.
 
 ### Historical preprint
 

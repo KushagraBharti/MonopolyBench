@@ -61,8 +61,24 @@ D=$(mktemp -d)
 python/.venv/bin/python -B "$A/run_audit.py" --output "$D/reproduced.json"
 cmp "$A/results.json" "$D/reproduced.json"
 python/.venv/bin/python -B "$A/test_certificates.py"
-python/.venv/bin/python -B analysis/financing/check_history.py > "$D/g7.json"
+python/.venv/bin/python -B analysis/financing/check_history.py > "$D/branches.json"
+echo "e9dd27a2df9f4c8ed48dae9adbc85e9b7d92945c2c26ed20f1a8ab311dc2114b  $D/branches.json" | shasum -a 256 -c -
 ```
+
+### Opposite priorities, identical payment sets
+
+As an exploratory check after confirmation, we copied the frozen engine at each of 188 episode openings. Finance one move at a time using the first listed mortgage before any sale, or the first available single-level sale before any mortgage. On each branch, stop on payment, elimination or exhaustion of atomic financing choices. Eight entries have no such choice. Do not interpret a failed atomic path as proof of impossibility. The elimination certificates independently classify those cases.
+
+| Outcome on the same entries | Recorded actions | Mortgage first | Sale first |
+|---|---:|---:|---:|
+| Paid out of 131 payable | 128 | 131 | 131 |
+| Paid out of 57 unpayable | 0 | 0 | 0 |
+| Kept all buildings when initial mortgages sufficed, out of 30 | 28 | 30 | 1 |
+| Same, among 29 with a sale option | 27 | 29 | 0 |
+
+The two rules paid exactly the observed payments plus G12 d190, G12 d249 and G17 d234. They executed 758 and 834 atomic moves respectively across all states, including pursuing unpayable debts. Their action counts are incomparable to agents allowed bundled sales and early declaration. The 30 cases were selected using entry information. Preserving buildings is neither a utility score nor evidence of a strategic preference.
+
+For example, G12 d190 starts with $53 against $500. The $130 of immediate principal and $225 of building salvage leave the borrower $92 short. The mortgage-first branch pledges Baltic, Oriental and Vermont, sells one house each on Kentucky, Indiana and Illinois, then borrows $110 against Kentucky. The resulting $518 triggers automatic payment and leaves $18. The recorded player declared at entry. Find the decision ID in the historical census and use it as the key under `branches.mortgage_property` in the new report. The output includes actions and emitted events. The separate `g7` field preserves the full opening graph. No hypothetical suffix replaces a historical one.
 
 ## Cost and performance
 
