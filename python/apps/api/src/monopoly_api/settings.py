@@ -6,7 +6,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-from monopoly_api.paths import (
+from monopoly_arena.paths import (
     default_players_config_path,
     resolve_repo_path,
     resolve_repo_root,

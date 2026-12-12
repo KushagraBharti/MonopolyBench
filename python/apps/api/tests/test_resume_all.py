@@ -39,40 +39,33 @@ def test_account_pauses_recover_and_operator_pauses_stay(setup_client):
     assert client.get(f"/api/jobs/{operator}").json()["allowed_actions"] == ["resume", "cancel"]
 
 
-def test_paused_campaign_children_stay_paused_and_resumable(setup_client):
+def test_resume_all_distinguishes_running_held_and_individually_started_games(setup_client):
     client, store, _ = setup_client
+    _, running = campaign_jobs(client, key="running-campaign")
     path, jobs = campaign_jobs(client)
-    account, held = jobs[:2]
-    store.pause(account, "account_error", "401")
+    stalled, held, individual, other = jobs
+    store.pause(stalled, "provider_unavailable", "503")
     assert client.post(path + "/pause", json={}).status_code == 200
-    assert store.job(held)["pause_reason"] == "campaign_operator"
-    assert store.job(account)["pause_reason"] == "account_error"
-    body, skipped = resume_all(client)
-    assert store.state("account_stop") is None
-    # Neither child becomes an unadmittable 'recovering' job under a paused campaign.
-    assert set(skipped) == set(jobs) and body["waiting_for_worker"] == []
-    for cell in client.get(path + "?view=cards").json()["cells"]:
-        assert cell["job_status"] == "paused" and cell["allowed_actions"] == ["resume", "cancel"]
-        assert not store.state("individual_start:" + cell["job_id"])
-    assert client.post(f"/api/jobs/{account}/resume", json={}).status_code == 200
-    assert store.job(account)["status"] == "recovering" and store.state("individual_start:" + account)
-    assert client.post(path + "/run", json={}).status_code == 200
-    assert store.job(held)["status"] == "recovering"
-
-
-def test_running_or_individually_started_campaign_jobs_recover(setup_client):
-    client, store, _ = setup_client
-    _, running = campaign_jobs(client)
-    path, held = campaign_jobs(client, key="resume-all-second")
-    assert client.post(path + "/pause").is_success
     assert client.post(path + "/cells/2/start").is_success
     store.pause(running[0], "account_error", "401")
     store.pause(running[1], "credit_admission", "in flight")
-    store.pause(held[2], "account_error", "401")
-    _, skipped = resume_all(client)
-    assert set(skipped) == set(held) - {held[2]}
+    store.pause(individual, "account_error", "401")
+    assert store.job(held)["pause_reason"] == "campaign_operator"
+    assert store.job(stalled)["pause_reason"] == "provider_unavailable"
+    body, skipped = resume_all(client)
+    assert store.state("account_stop") is None
+    assert set(skipped) == {stalled, held, other} and body["waiting_for_worker"] == []
     recovering = store.rows("SELECT job_id FROM jobs WHERE status='recovering'")
-    assert {j["job_id"] for j in recovering} == {running[0], running[1], held[2]}
+    assert {j["job_id"] for j in recovering} == {running[0], running[1], individual}
+    for cell in client.get(path + "?view=cards").json()["cells"]:
+        if cell["job_id"] == individual:
+            continue
+        assert cell["job_status"] == "paused" and cell["allowed_actions"] == ["resume", "cancel"]
+        assert not store.state("individual_start:" + cell["job_id"])
+    assert client.post(f"/api/jobs/{stalled}/resume", json={}).status_code == 200
+    assert store.job(stalled)["status"] == "recovering" and store.state("individual_start:" + stalled)
+    assert client.post(path + "/run", json={}).status_code == 200
+    assert store.job(held)["status"] == "recovering"
 
 
 def test_drain_disk_and_code_mismatch_keep_games_paused(setup_client, monkeypatch):

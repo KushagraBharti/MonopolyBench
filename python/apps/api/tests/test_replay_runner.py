@@ -3,7 +3,7 @@ import json
 
 from runner_scripts import Script, engine, runner, tool, validator
 
-from monopoly_api.action_validation import validate_action_payload
+from monopoly_arena.action_validation import validate_action_payload
 from monopoly_arena.replay_verification import write_replay_verification_artifacts
 from monopoly_engine import load_jsonl
 from monopoly_telemetry import init_run_files
@@ -53,6 +53,15 @@ def test_illegal_bid_retries_against_the_same_auction_then_settles(tmp_path):
                     "drop_out", "drop_out", "drop_out", "end_turn")
     files, _, final = _play_turn(tmp_path, router)
     assert final["board"][9]["owner_id"] == "p2" and final["players"][1]["cash"] == 1475
+
+    # Only the action belongs to the client. Check the real accepted bid at
+    # this boundary rather than maintaining a separate synthetic payload.
+    bid = next(row["action"] for row in load_jsonl(files.actions_path) if row["action"]["action"] == "bid_auction")
+    assert validate_action_payload(bid)[0]
+    assert not validate_action_payload({**bid, "args": {"bid_amount": "25"}})[0]
+    assert not validate_action_payload({**bid, "public_message": None})[0]
+    assert not validate_action_payload({**bid, "decision_meta": {"valid": True}})[0]
+    assert not validate_action_payload({**bid, "action": "win_auction"})[0]
 
     first_bid, retry, next_bid = router.calls[1:4]
     params = {t["function"]["name"]: t["function"]["parameters"] for t in first_bid["tools"]}

@@ -6,8 +6,8 @@ from fastapi.testclient import TestClient
 
 import monopoly_api.main as api_main
 from monopoly_api.main import app
-from monopoly_api.player_config import build_player_configs
 from monopoly_api.run_manager import RunManager
+from monopoly_arena import build_player_configs
 
 
 def test_start_validates_the_roster_and_limits_before_creating_a_client(tmp_path, monkeypatch):

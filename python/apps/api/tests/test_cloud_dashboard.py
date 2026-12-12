@@ -59,18 +59,24 @@ def test_dashboard_counts_all_rows_and_separates_sections(setup_client):
 
 def test_export_library_survives_refresh_and_downloads_verified_packages(setup_client, tmp_path):
     client, store, _ = setup_client
-    path = campaign_path(client)
+    path = campaign_path(client, name="Archive")
     exports = [client.post(path + "/export", json={}).json()["export_id"] for _ in range(2)]
     refreshed = client.get(path).json()
     assert [row["revision"] for row in refreshed["exports"]] == [2, 1]
     assert {row["export_id"] for row in refreshed["exports"]} == set(exports)
+    other = campaign_path(client, name="Next", key="save-another-campaign")
+    game = client.post(other + "/cells/0/start").raise_for_status().json()
+    job_id, = [cell["job_id"] for cell in game["cells"] if cell["job_id"]]
+    client.post(f"/api/jobs/{job_id}/cancel").raise_for_status()
+    asyncio.run(finalize(store, job_id))
     for kind in ["single", "smoke"]:
         job = store.create_job(run_config(42, f"export-{kind}", max_turns=5), kind=kind, key=f"export-{kind}")
         assert client.post(f"/api/jobs/{job['job_id']}/cancel").json()["status"] == "cancelled"
         # Diagnostic finalization has no provider client/calls. Never finalize a live writer.
         asyncio.run(finalize(store, job["job_id"]))
     library = client.get("/api/exports").json()
-    assert len(library) == 4 and {entry["run_kind"] for entry in library} == {"single", "smoke", "campaign"}
+    assert len(library) == 5 and {entry["run_kind"] for entry in library} == {"single", "smoke", "campaign"}
+    assert [e["display_name"] for e in library if e["run_kind"] == "campaign"] == ["Game 1 · Next", "Archive", "Archive"]
     assert all("campaign_config_json" not in row for row in library)
     for index, entry in enumerate(library):
         assert entry["display_name"]
@@ -89,7 +95,10 @@ def test_export_library_survives_refresh_and_downloads_verified_packages(setup_c
         assert unpack_verified(archive, tmp_path / f"verified-{index}")["tree_sha256"] == entry["manifest_sha256"]
     overview = client.get("/api/dashboard").json()
     validate(overview, "dashboard")
-    assert overview["totals"]["exports"] == 4 and overview["recent_exports"] == library
+    assert overview["totals"]["exports"] == 5 and overview["recent_exports"] == library
+    cards = client.get("/api/dashboard?view=cards").json()["recent_campaigns"]
+    assert [c["display_name"] for c in cards] == ["Next", "Archive"]
+    assert [cell["job_id"] for c in cards for cell in c["cells"] if cell["job_id"]] == [job_id]
     oldest = library[-1]
     assert oldest["export_id"] == exports[0]
     (store.root / "exports" / f"{oldest['export_id']}.zip").unlink()

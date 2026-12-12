@@ -69,7 +69,8 @@ def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_
     for actual, expected in zip(frozen["cells"], prepared["cells"], strict=True):
         assert all(actual[k] == expected[k] for k in ["cell_index", "seed", "run_id", "execution_rank"])
         assert json.loads(actual["seat_order_json"]) == expected["models_by_seat"]
-    export = client.post(f"/api/campaigns/{frozen['campaign_id']}/export", json={}).json()
+    path = f"/api/campaigns/{frozen['campaign_id']}"
+    export = client.post(path + "/export").json()
     archive = tmp_path / "export.zip"
     archive.write_bytes(client.get(f"/api/exports/{export['export_id']}/download").content)
     unpack_verified(archive, tmp_path / "unpacked")
@@ -81,6 +82,13 @@ def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_
     assert manifest["registry_sha256"]["seed_exclusions.json"] == expected
     for record in frozen["config"]["research_freeze"].values():
         assert hashlib.sha256(encode(record["content"]).encode()).hexdigest() == record["sha256"]
+
+    cancelled = client.post(path + "/cancel").raise_for_status().json()
+    assert all(cell["status"] == "cancelled" and not cell["allowed_actions"] for cell in cancelled["cells"])
+    assert not store.rows("SELECT * FROM jobs")
+    assert cancelled["config_sha256"] == frozen["config_sha256"]
+    assert client.post(path + "/amend", json={"seeds": [123], "reason": "Extend"}).status_code == 409
+    assert client.get(path).json()["cells"] == cancelled["cells"]
 
 
 def test_preparations_reserve_distinct_seeds_and_enforce_bounds(setup_client):
@@ -184,19 +192,6 @@ def test_campaign_and_individual_pause_resume_and_cancel(setup_client):
     assert client.post(path + "/run", json={}).status_code == 409
     assert client.post(f"{path}/cells/{cell_index}/start", json={}).status_code == 409
     assert not store.rows("SELECT * FROM calls")
-
-
-def test_cancel_unstarted_campaign_keeps_records_and_creates_no_jobs(setup_client):
-    client, store, _ = setup_client
-    saved = save(client, prepare(client)).json()
-    path = f"/api/campaigns/{saved['campaign_id']}"
-    response = client.post(path + "/cancel", json={})
-    assert response.status_code == 200
-    assert all(cell["status"] == "cancelled" and not cell["allowed_actions"] for cell in response.json()["cells"])
-    assert not store.rows("SELECT * FROM jobs")
-    assert response.json()["config_sha256"] == saved["config_sha256"]
-    assert client.post(path + "/amend", json={"seeds": [123], "reason": "Extend"}).status_code == 409
-    assert client.get(path).json()["cells"] == response.json()["cells"]
 
 
 def test_smoke_settings_and_budget_validation(setup_client):

@@ -72,13 +72,7 @@ async def run_micro_scenario(
     review: bool = False,
 ) -> dict[str, Any]:
     run = await run_fixture(
-        MicroRunConfig(
-            scenario_id=request.scenario_id,
-            openrouter_model_id=request.openrouter_model_id,
-            name=request.name,
-            reasoning=request.reasoning,
-            prompt_condition=request.prompt_condition,
-        ),
+        MicroRunConfig(**request.model_dump()),
         load_scenario(request.scenario_id),
         runs_dir=settings.runs_dir,
         openrouter_factory=openrouter_factory,

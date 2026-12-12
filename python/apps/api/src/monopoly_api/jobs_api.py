@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
@@ -20,13 +21,14 @@ from monopoly_arena.campaign_controls import pause_campaign, run_campaign, cance
 from monopoly_arena.budget import BudgetStatus, account_cost, budget_status, campaign_budget_statuses
 from monopoly_arena.cloud_preflight import preflight
 from monopoly_arena.execution_policy import MODELS, MAX_ACTIVE_GAMES, data_root, matches_provider_mode, provider_mode
-from monopoly_arena.job_store import JobStore
+from monopoly_arena.job_store import JobStore, read_state
+from monopoly_arena.paths import resolve_repo_root
 from monopoly_telemetry.inventory import file_fingerprint
 from .auth import Auth, COOKIE, SESSION_SECONDS
 from .live import live, LiveHub
 from .cloud_readers import CloudReaders
-from .job_views import allowed_actions, committed_snapshot, job_card, read_jobs
-from .paths import resolve_repo_root
+from .job_views import allowed_actions, job_card, read_jobs
+from .workspace import campaign_cards, campaign_summary, connection_summary, export_entries, recent_job_cards
 from .responses import view_response
 
 
@@ -274,36 +276,28 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             raise HTTPException(400, "Invalid campaign id")
         return resolve_repo_root() / "campaigns" / f"{campaign_id}.json"
 
-    def connection_summary():
-        report = store.state("preflight")
-        return {key: report[key] for key in ("passed", "created_at") if key in report} if report else None
-
-    def campaign_card(row: dict):
-        # The lists need tile state, not the game, its controls or its ledger.
-        key = row["campaign_id"]
-        cells = [] if row["status"] == "draft" else store.rows("""SELECT c.cell_index,c.execution_rank,c.status,c.job_id,c.not_started_reason,
-            j.status AS job_status FROM cells c LEFT JOIN jobs j ON c.job_id=j.job_id
-            WHERE c.campaign_id=? ORDER BY c.execution_rank""", (key,))
-        card = {"campaign_id": key, "status": row["status"], "cells": cells,
-                "display_name": json.loads(row["config_json"]).get("study_label") or key}
-        if row["status"] == "frozen" or (row["status"] != "running" and any(not c["job_id"] for c in cells)):
-            card["readiness"] = readiness(store, row)
-        return card
+    def campaign_records(db: sqlite3.Connection, *, recent: bool = False) -> list[dict]:
+        order = " ORDER BY frozen_at DESC,campaign_id DESC LIMIT 4" if recent else ""
+        records = {row["campaign_id"]: {**row, "config": json.loads(row["config_json"])}
+                   for row in db.execute("SELECT * FROM campaigns" + order)}
+        if not recent:
+            for path in (resolve_repo_root() / "campaigns").glob("*.json"):
+                config = json.loads(path.read_text())
+                if config.get("campaign_config_version") == "long_horizon_campaign_config_v2":
+                    key = config["campaign_id"]
+                    records.setdefault(key, {"campaign_id": key, "status": "draft", "config": config, "cells": []})
+        return list(records.values())
 
     @app.get("/api/campaigns")
     def campaigns(summary: bool = False, view: str = ""):
-        frozen = {row["campaign_id"]: row for row in store.rows("SELECT * FROM campaigns")}
-        for path in (resolve_repo_root() / "campaigns").glob("*.json"):
-            config = json.loads(path.read_text())
-            if config.get("campaign_config_version") == "long_horizon_campaign_config_v2":
-                frozen.setdefault(config["campaign_id"], {"campaign_id": config["campaign_id"], "status": "draft", "config_json": json.dumps(config)})
-        if summary:
-            return [{"campaign_id": key, "status": row["status"],
-                     "display_name": json.loads(row["config_json"]).get("study_label") or key}
-                    for key, row in frozen.items()]
-        if view == "cards":
-            return {"campaigns": [campaign_card(row) for row in frozen.values()], "preflight": connection_summary()}
-        return [campaign(campaign_id) for campaign_id in frozen]
+        with store.connect() as db:
+            db.execute("BEGIN")
+            records = campaign_records(db)
+            if summary:
+                return [campaign_summary(row) for row in records]
+            if view == "cards":
+                return {"campaigns": campaign_cards(store, db, records), "preflight": connection_summary(db)}
+        return [campaign(row) for row in records]
 
     @app.post("/api/campaigns/prepare")
     def campaign_prepare(body: CampaignSettings, request: Request, summary: bool = False):
@@ -316,11 +310,11 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
     @app.post("/api/campaigns/create")
     def campaign_create(body: Launch, summary: bool = False):
         campaign_id = create_campaign(store, body.preparation_id, body.idempotency_key)
-        return {"campaign_id": campaign_id} if summary else campaign(campaign_id)
+        return {"campaign_id": campaign_id} if summary else campaign(campaign_record(campaign_id))
 
     @app.get("/api/campaigns/{campaign_id}")
     def campaign_page(campaign_id: str, request: Request, view: str = ""):
-        result = campaign(campaign_id)
+        result = campaign(campaign_record(campaign_id))
         if view != "cards":
             return result
         result.pop("config_json", None)
@@ -335,44 +329,50 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
     def campaign_record(campaign_id: str):
         rows = store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))
         if rows:
-            return rows[0]
+            return {**rows[0], "config": json.loads(rows[0]["config_json"])}
         path = campaign_file(campaign_id)
         if not path.exists():
             raise KeyError(campaign_id)
         return {"campaign_id": campaign_id, "status": "draft", "config": json.loads(path.read_text()), "cells": []}
 
-    def campaign(campaign_id: str):
-        result = campaign_record(campaign_id)
+    def campaign(result: dict):
+        campaign_id = result["campaign_id"]
         if result["status"] != "draft":
-            result["config"] = json.loads(result["config_json"])
             result["cells"] = store.rows("SELECT * FROM cells WHERE campaign_id=? ORDER BY execution_rank", (campaign_id,))
             result["amendments"] = store.rows("SELECT * FROM campaign_amendments WHERE campaign_id=?", (campaign_id,))
-        result["display_name"] = result["config"].get("study_label") or campaign_id
+        result.update(campaign_summary(result))
         games = {}
         ids = tuple(cell["job_id"] for cell in result["cells"] if cell["job_id"])
         if ids:
             marks = ",".join("?" for _ in ids)
             current, _ = read_jobs(store, f"jobs.job_id IN ({marks})", ids)
             games = {job["job_id"]: job for job in current}
+        finished = result["status"] in {"done", "cancelled"}
         for cell in result["cells"]:
             cell["models_by_seat"] = json.loads(cell["seat_order_json"])
-            cell["game"] = games[cell["job_id"]] if cell["job_id"] else None
-            cell["job_status"] = cell["game"]["status"] if cell["game"] else None
-            cell["allowed_actions"] = cell["game"]["allowed_actions"] if cell["game"] else (["start"] if cell["status"] != "cancelled" and result["status"] not in {"done", "cancelled"} else [])
+            game = games[cell["job_id"]] if cell["job_id"] else None
+            cell["game"] = game
+            cell["job_status"] = game["status"] if game else None
+            can_start = not finished and cell["status"] != "cancelled"
+            cell["allowed_actions"] = game["allowed_actions"] if game else (["start"] if can_start else [])
         budgets = {key: job["budget"] for key, job in games.items()}
         result["readiness"] = readiness(store, result, budgets=budgets)
-        result["allowed_actions"] = [] if result["status"] in {"draft", "done", "cancelled"} else ["run", "pause", "cancel"]
-        result["exports"] = export_entries(campaign_id)
+        result["allowed_actions"] = [] if finished or result["status"] == "draft" else ["run", "pause", "cancel"]
+        with store.connect() as db:
+            result["exports"] = export_entries(db, campaign_id)
         return result
+
+    def require_ready(current: dict) -> None:
+        check = readiness(store, current)
+        if not check["can_start"]:
+            raise HTTPException(409, " ".join(check["reasons"]))
 
     @app.post("/api/campaigns/{campaign_id}/cells/{cell_index}/start")
     def campaign_cell_start(campaign_id: str, cell_index: int, request: Request, view: str = ""):
         current = campaign_record(campaign_id)
         if current["status"] in {"draft", "done", "cancelled"}:
             raise HTTPException(409, "This campaign cannot start games.")
-        check = readiness(store, current)
-        if not check["can_start"]:
-            raise HTTPException(409, " ".join(check["reasons"]))
+        require_ready(current)
         start_cell(store, campaign_id, cell_index)
         return campaign_page(campaign_id, request, view)
 
@@ -385,22 +385,20 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
     @app.post("/api/campaigns/{campaign_id}/amend")
     def amend_campaign(campaign_id: str, body: Amendment):
         amend(store, campaign_id, body.seeds, body.reason)
-        return campaign(campaign_id)
+        return campaign(campaign_record(campaign_id))
 
     @app.post("/api/campaigns/{campaign_id}/{action}")
     def campaign_control(campaign_id: str, action: str, request: Request, view: str = ""):
         current = campaign_record(campaign_id)
+        if action == "export" and current["status"] != "draft":
+            from monopoly_arena.campaign_export import export_campaign
+            return {"export_id": export_campaign(store, campaign_id)}
         if action not in {"run", "pause", "cancel"} or current["status"] == "draft":
-            if action == "export" and current["status"] != "draft":
-                from monopoly_arena.campaign_export import export_campaign
-                return {"export_id": export_campaign(store, campaign_id)}
             raise HTTPException(409, "Freeze the campaign before running it")
         if current["status"] in {"done", "cancelled"}:
             raise HTTPException(409, "This campaign has finished or was cancelled.")
         if action == "run":
-            check = readiness(store, current)
-            if not check["can_start"]:
-                raise HTTPException(409, " ".join(check["reasons"]))
+            require_ready(current)
             run_campaign(store, campaign_id)
         elif action == "pause":
             pause_campaign(store, campaign_id)
@@ -418,74 +416,34 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
 
     @app.get("/api/exports")
     def exports():
-        return export_entries()
-
-    def export_entries(campaign_id: str | None = None, limit: int = -1):
-        rows = store.rows("""SELECT exports.*,jobs.kind AS job_kind,jobs.run_id,jobs.cell_index,
-            COALESCE(jobs.campaign_id,CASE WHEN exports.scope='campaign' THEN exports.scope_id END) AS campaign_id,
-            campaigns.config_json AS campaign_config_json
-            FROM exports LEFT JOIN jobs ON exports.scope='job' AND exports.scope_id=jobs.job_id
-            LEFT JOIN campaigns ON campaigns.campaign_id=COALESCE(jobs.campaign_id,CASE WHEN exports.scope='campaign' THEN exports.scope_id END)
-            WHERE (? IS NULL OR (exports.scope='campaign' AND exports.scope_id=?))
-            ORDER BY exports.created_at DESC,exports.export_id DESC LIMIT ?""", (campaign_id, campaign_id, limit))
-        for row in rows:
-            config_json = row.pop("campaign_config_json")
-            campaign_name = json.loads(config_json).get("study_label") if config_json else None
-            if row["scope"] == "campaign":
-                row["display_name"] = campaign_name or row["scope_id"]
-                row["run_kind"] = "campaign"
-                row["source_url"] = "/campaigns/" + row["scope_id"]
-            else:
-                row["run_kind"] = row["job_kind"]
-                if row["job_kind"] == "campaign":
-                    number = row["cell_index"] + 1 if row["cell_index"] is not None else ""
-                    row["display_name"] = f"Game {number}" + (f" · {campaign_name}" if campaign_name else "")
-                else:
-                    row["display_name"] = "Model test" if row["job_kind"] == "smoke" else "Single game"
-                row["source_url"] = "/games/" + row["scope_id"]
-            row["download_url"] = "/api/exports/" + row["export_id"] + "/download"
-        return rows
-
-    def recent_job_cards():
-        rows = store.rows("""SELECT j.job_id,j.kind,j.cell_index,j.status,j.created_at,j.export_status,j.config_json,
-            c.config_json AS campaign_config, j.campaign_id, j.run_id, latest.snapshot_path, latest.snapshot_sha256
-            FROM jobs j LEFT JOIN campaigns c ON c.campaign_id=j.campaign_id
-            LEFT JOIN commits latest ON latest.rowid=(
-                SELECT rowid FROM commits WHERE job_id=j.job_id ORDER BY commit_seq DESC LIMIT 1
-            )
-            WHERE j.archived=0 ORDER BY j.created_at DESC,j.job_id DESC LIMIT 6""")
-        for row in rows:
-            run_id, path, digest = row.pop("run_id"), row.pop("snapshot_path"), row.pop("snapshot_sha256")
-            board = committed_snapshot(store, run_id, path, digest) if path else None
-            row["turn_index"] = board.get("turn_index") if board else None
-            row["models"] = [p["openrouter_model_id"] for p in json.loads(row.pop("config_json"))["players"]]
-            campaign_id = row.pop("campaign_id")
-            row["campaign_name"] = json.loads(row.pop("campaign_config") or "{}").get("study_label") or campaign_id
-        return rows
+        with store.connect() as db:
+            db.execute("BEGIN")
+            return export_entries(db)
 
     @app.get("/api/dashboard")
     def dashboard(view: str = ""):
-        groups = store.rows("SELECT kind,status,COUNT(*) AS count FROM jobs WHERE archived=0 GROUP BY kind,status")
-        totals = {"games": sum(g["count"] for g in groups if g["kind"] == "single"),
-                  "tests": sum(g["count"] for g in groups if g["kind"] == "smoke"),
-                  "campaigns": store.rows("SELECT COUNT(*) AS count FROM campaigns")[0]["count"],
-                  "exports": store.rows("SELECT COUNT(*) AS count FROM exports")[0]["count"]}
-        activity = {name: sum(g["count"] for g in groups if g["status"] == name)
-                    for name in ("running", "queued", "paused", "finalizing", "recovering")}
-        recent_campaigns = store.rows("SELECT * FROM campaigns ORDER BY frozen_at DESC,campaign_id DESC LIMIT 4")
-        if view == "cards":
-            jobs_view = recent_job_cards()
-            campaigns_view = [campaign_card(row) for row in recent_campaigns]
-        else:
-            jobs_view, _ = read_jobs(store, "archived=0 ORDER BY jobs.created_at DESC,jobs.job_id DESC LIMIT 6")
-            campaigns_view = [campaign(row["campaign_id"]) for row in recent_campaigns]
-        return {"totals": totals, "activity": activity,
-                "recent_jobs": jobs_view, "recent_campaigns": campaigns_view,
-                "recent_exports": export_entries(limit=6),
-                "status": {"active_workers": activity["running"], "account_stop": store.state("account_stop"),
-                           **({"demo": provider_mode() == "demo"} if view == "cards" else {}),
-                           "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free,
-                           "preflight": connection_summary()}}
+        with store.connect() as db:
+            db.execute("BEGIN")
+            groups = db.execute("SELECT kind,status,COUNT(*) AS count FROM jobs WHERE archived=0 GROUP BY kind,status").fetchall()
+            totals = {"games": sum(g["count"] for g in groups if g["kind"] == "single"),
+                      "tests": sum(g["count"] for g in groups if g["kind"] == "smoke"),
+                      "campaigns": db.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0],
+                      "exports": db.execute("SELECT COUNT(*) FROM exports").fetchone()[0]}
+            activity = {name: sum(g["count"] for g in groups if g["status"] == name)
+                        for name in ("running", "queued", "paused", "finalizing", "recovering")}
+            status = {"active_workers": activity["running"], "account_stop": read_state(db, "account_stop"),
+                      "drain": read_state(db, "drain", False), "free_disk": shutil.disk_usage(store.root).free,
+                      "preflight": connection_summary(db)}
+            overview = {"totals": totals, "activity": activity, "status": status, "recent_exports": export_entries(db, limit=6)}
+            recent = campaign_records(db, recent=True)
+            if view == "cards":
+                status["demo"] = provider_mode() == "demo"
+                return {**overview, "recent_jobs": recent_job_cards(store, db),
+                        "recent_campaigns": campaign_cards(store, db, recent)}
+
+        jobs_view, _ = read_jobs(store, "archived=0 ORDER BY jobs.created_at DESC,jobs.job_id DESC LIMIT 6")
+        return {**overview, "recent_jobs": jobs_view,
+                "recent_campaigns": [campaign(row) for row in recent]}
 
     @app.get("/api/exports/{export_id}/download")
     def download(export_id: str):
