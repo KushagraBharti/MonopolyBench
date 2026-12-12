@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from typing import Any
 
-from .utils import action, make_engine
+from .utils import action, choose_action, make_engine
 
 
-def test_deck_shuffle_deterministic() -> None:
-    engine_a = make_engine(seed=42)
-    engine_b = make_engine(seed=42)
+def test_seed_reproduces_decks_and_serialized_steps() -> None:
+    engine_a = make_engine(seed=42, max_turns=3)
+    engine_b = make_engine(seed=42, max_turns=3)
 
     assert engine_a._chance_deck == engine_b._chance_deck
     assert engine_a._community_chest_deck == engine_b._community_chest_deck
+    while not engine_a.is_game_over():
+        _, events, decision, snapshot = engine_a.advance_until_decision()
+        assert engine_b.advance_until_decision()[1:] == (events, decision, snapshot)
+        if decision:
+            move = choose_action(decision)
+            assert engine_a.apply_action(move)[1:] == engine_b.apply_action(move)[1:]
+    assert engine_a.get_snapshot() == engine_b.get_snapshot()
 
 
 def test_get_out_of_jail_card_removed_and_returned() -> None:
