@@ -29,15 +29,15 @@ def lines(path):
 
 def measurements(folder, db, design, plan, keys, stage):
     episodes = defaultdict(list)
-    calls = defaultdict(list)
+    calls = defaultdict(usage.RouteUsage)
 
     def observe(slot, cell, route, position, records, stop, replay):
         name = route["name"]
         for record in records:
-            step = usage.step_record(*record)
+            step = usage.step_record(record)
             write_step(step)
             calls[name].append(step)
-        status = records[-1][-1].status if records else "unstarted"
+        status = records[-1].result.status if records else "unstarted"
         if status == "ok" and not position.state["terminal"]:
             require(stop in ("paused", "budget"), "Incomplete trajectory without stop")
             status = stop
@@ -57,7 +57,7 @@ def measurements(folder, db, design, plan, keys, stage):
         intervals = (folder.name == "confirm" and name == plan["config"]["primary"]
                      and ledger.is_closed(db) == "complete")
         routes[name] = aggregate(episodes[name], design["cases"], intervals=intervals)
-        routes[name]["usage"] = usage.summarize(calls[name])
+        routes[name]["usage"] = calls[name].summary()
         rows = episodes[name]
         failures = [r["slot"] for r in rows if r["attempts"] and (
             r["status"] not in {"paid", "declared"} or (not r["success"] and r["arm"] != "blocked"))]
@@ -66,10 +66,7 @@ def measurements(folder, db, design, plan, keys, stage):
         rng = Random(420818)
         queue[name] = {"failure_or_missing": failures,
                        "unstarted": [r["slot"] for r in rows if not r["attempts"]],
-                       "missing_token_counts": sorted({r["slot"] for r in calls[name] if any(
-                           r[field] is None for field in ("prompt_tokens", "completion_tokens", "total_tokens"))}),
-                       "above_requested_output": sorted({r["slot"] for r in calls[name]
-                                                         if (r["completion_tokens"] or 0) > usage.OUTPUT_CAP}),
+                       **calls[name].flags(),
                        "ordinary": rng.sample(ordinary, min(5, len(ordinary))),
                        "blocked": rng.sample(blocked, min(5, len(blocked)))}
     require(sum(Decimal(r["usage"]["verified_usd"]) for r in routes.values()) == account.charges
