@@ -5,7 +5,6 @@
 [data-board-root] {
   container-type: inline-size;
   --mb-face: #e4f1e1;
-  --mb-center: #cfe5d0;
   --mb-ink: #000;
 }
 
@@ -185,6 +184,10 @@
 .mb-jail-visiting { left: 65%; bottom: 15%; transform: translate(-50%, 50%); }
 
 /* Tokens: a white disc with the lab logo, ringed in the seat color. */
+.mb-tokens { container-type: size; }
+@media (prefers-reduced-motion: no-preference) {
+  .mb-tokens > [role=listitem] { transition: transform .42s cubic-bezier(.25,.86,.34,1.02); }
+}
 .mb-token {
   position: relative;
   width: 3.6cqw;

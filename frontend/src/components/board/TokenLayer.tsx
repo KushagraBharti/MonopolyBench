@@ -1,6 +1,4 @@
 import type { CSSProperties } from 'react';
-import { motion, useReducedMotion } from 'framer-motion';
-import { useGameStore } from '@/state/store';
 import { getTokenPlacement, getTokenZone } from '@/components/board/utils';
 import { getPlayerColor, getPlayerTokenSrc } from '@/domain/monopoly/colors';
 import { getSpaceName } from '@/domain/monopoly/constants';
@@ -8,9 +6,8 @@ import { LabLogo } from '@/components/LabLogo';
 import type { Player } from '@/net/contracts';
 
 type TokenLayerProps = {
-    players?: Player[];
-    /** null means no turn holder. undefined falls back to the global live snapshot. */
-    activePlayerId?: string | null;
+    players: Player[];
+    activePlayerId: string | null;
     /** Model id per player_id from the run configuration. Players without one keep the classic pawn. */
     playerModels?: Record<string, string>;
     /** Display name per player_id for the accessible label. */
@@ -26,22 +23,17 @@ const describe = (player: Player, label: string, isActive: boolean) => {
     return parts.join(', ');
 };
 
-export const TokenLayer = ({ players: playersProp, activePlayerId, playerModels, playerLabels }: TokenLayerProps) => {
-    const snapshot = useGameStore((state) => state.snapshot);
-    const reduceMotion = useReducedMotion();
-    const players = playersProp ?? snapshot?.players ?? [];
-    const activeId = activePlayerId !== undefined ? activePlayerId : snapshot?.phase === 'GAME_OVER' ? null : snapshot?.active_player_id ?? null;
-
+export const TokenLayer = ({ players, activePlayerId, playerModels, playerLabels }: TokenLayerProps) => {
     const zoneKey = (player: Player) => getTokenZone(player.position, player.in_jail);
     const zoneCounts = new Map<string, number>();
     players.forEach((p) => zoneCounts.set(zoneKey(p), (zoneCounts.get(zoneKey(p)) ?? 0) + 1));
     const zoneIndexes = new Map<string, number>();
 
     return (
-        <div className="absolute inset-0 pointer-events-none z-30 overflow-visible" role="list" aria-label="Player tokens">
+        <div className="mb-tokens absolute inset-0 pointer-events-none z-30 overflow-visible" role="list" aria-label="Player tokens">
             {players.map((player) => {
                 const key = zoneKey(player);
-                const isActive = activeId === player.player_id && !player.bankrupt;
+                const isActive = activePlayerId === player.player_id && !player.bankrupt;
                 const model = playerModels?.[player.player_id];
                 const count = zoneCounts.get(key) ?? 1;
                 const indexInZone = zoneIndexes.get(key) ?? 0;
@@ -50,18 +42,14 @@ export const TokenLayer = ({ players: playersProp, activePlayerId, playerModels,
                 const label = describe(player, playerLabels?.[player.player_id] ?? player.name ?? player.player_id, isActive);
 
                 return (
-                    <motion.div
+                    <div
                         key={player.player_id}
                         role="listitem"
                         aria-label={label}
-                        initial={false}
-                        animate={{
-                            left: `calc(${x}% + ${dx}cqw)`,
-                            top: `calc(${y}% + ${dy}cqw)`,
-                            scale: isActive ? 1.1 : 1.0,
+                        style={{
+                            transform: `translate(${x + dx}cqw, calc(${y}cqh + ${dy}cqw)) scale(${isActive ? 1.1 : 1})`,
                             zIndex: isActive ? 100 : 50 + indexInZone,
                         }}
-                        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 140, damping: 20, mass: 0.8 }}
                         className="absolute w-0 h-0 flex items-center justify-center"
                     >
                         {model ? (
@@ -90,7 +78,7 @@ export const TokenLayer = ({ players: playersProp, activePlayerId, playerModels,
                                 />
                             </div>
                         )}
-                    </motion.div>
+                    </div>
                 );
             })}
         </div>

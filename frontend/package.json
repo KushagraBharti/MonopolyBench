@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test:ui": "node --experimental-strip-types --test tests/board-layout.test.mjs tests/cloud-state.test.mjs tests/lab-brand.test.mjs tests/activity-model.test.mjs tests/portfolio.test.mjs",
+    "test:ui": "node --experimental-strip-types --test \"tests/*.test.mjs\"",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -29,7 +29,6 @@
     "eslint": "^9.39.1",
     "eslint-plugin-react-hooks": "^7.0.1",
     "eslint-plugin-react-refresh": "^0.4.24",
-    "framer-motion": "^12.23.26",
     "globals": "^16.5.0",
     "tailwind-merge": "^3.4.0",
     "typescript": "~5.9.3",
