@@ -15,14 +15,9 @@ def tokens(data, field):
     return v if type(v) is int and 0 <= v < 2**63 else None
 
 
-def step_record(row, body, raw, result):
-    try:
-        payload = decode(raw)
-    except (ValueError, RecursionError):
-        payload = None
-    usage = payload.get("usage") if isinstance(payload, dict) else None
-    if not isinstance(usage, dict):
-        usage = {}
+def step_record(record):
+    row, body, raw, details, result = record
+    usage = details or {}
     data = {
         "seq": row["seq"], "route": row["route"], "slot": row["slot"], "step": row["step"],
         "decision_id": row["decision"], "attempt": 0, "request_sha256": row["prompt"],
@@ -37,11 +32,8 @@ def step_record(row, body, raw, result):
         "reasoning_tokens": tokens(usage.get("completion_tokens_details"), "reasoning_tokens"),
         "cached_tokens": tokens(usage.get("prompt_tokens_details"), "cached_tokens"),
     }
-    # Check the selected action against the received channel, not a saved label.
+    # Check the actual serialized menu as well as the live decision.
     if result.action is not None:
-        choice, = payload["choices"]
-        require(choice["finish_reason"] == "stop" and choice["message"]["content"].strip() == result.action,
-                "Response/selection mismatch")
         shown = decode(decode(body)["messages"][1]["content"])
         require(result.action in shown["legal_actions"], "Response absent from wire menu")
     return data

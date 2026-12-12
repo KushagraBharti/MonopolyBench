@@ -3,12 +3,21 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import sqlite3
 import time
+from typing import NamedTuple
 import zlib
 
 from monopoly_arena import financing
 
-from .funding import check_endpoint, require
+from .funding import Result, check_endpoint, require
 from .prepare import digest
+
+
+class Attempt(NamedTuple):
+    row: sqlite3.Row
+    request: bytes
+    response: bytes
+    usage: dict | None
+    result: Result
 
 
 def utc():

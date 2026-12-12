@@ -148,14 +148,29 @@ def unresolved(usage, reserve):
     return max(observed, reserve)
 
 
-def interpret(route, menu, status, raw, error, seen):
+def read_response(route, menu, status, raw, error, seen):
+    """Parse once and release the decoded text after checking the received channel."""
+    try:
+        value = decode(raw)
+    except (ValueError, RecursionError):
+        value = None
+    data = value if isinstance(value, dict) else {}
+    result = interpret(route, menu, status, data, error, seen)
+    if result.action is not None:
+        choice, = data["choices"]
+        require(choice["finish_reason"] == "stop" and choice["message"]["content"].strip() == result.action,
+                "Response/selection mismatch")
+    usage = data.get("usage")
+    return result, usage if isinstance(usage, dict) else None
+
+
+def interpret(route, menu, status, data, error, seen):
     """A rejection of model text does not erase a valid bill, including a zero."""
     reserve = money(route["reserve_usd"])
     if status is None:
         return Result("missing_receipt", None, None, reserve)
     usage = None
     try:
-        data = decode(raw)
         usage = data["usage"]
         credit = money(usage["cost"])
         byok = usage["is_byok"]

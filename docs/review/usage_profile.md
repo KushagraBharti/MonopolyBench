@@ -17,7 +17,15 @@ One Apple M5 Pro, macOS 27.3 and CPython 3.14.7. Values are median [min, max] of
 
 On the larger stream, arrays cut median time by 53.7% and process peak by 58.9% against full rows. Lists were slightly faster but used 18 MiB more. Exact quantiles still require storage proportional to the number of observed values. The 6,514 and 14,631 output bytes matched by SHA-256 across all three modes at each size. On the separate handwritten fixture we checked the old and new summaries and flags under full completion, two operator stops, a missing receipt, a BYOK credit charge, missing cost and an invalid reply.
 
-## Repeat locally
+## Reusing the response parse
+
+We also checked a full report on the existing scripted fixture, adding 131,072 ASCII characters to an unused reasoning field in each of 28 mock replies. This is a stress check of parsing. It does not represent observed text or a token count. Before the change, billing and the attempt report each parsed a complete reply. They now share the verified usage fields and discard the decoded text after checking the answer against the received message. The ledger retains the original bytes.
+
+Across seven alternating fresh-process measurements after warm-up, parsing fell from 56 bodies (7,356,606 bytes) to 28 (3,678,303 bytes). This halves local parser input. It does not affect transport, billing or stored payloads. Median full-report wall time was 34.98 ms [29.56, 41.82] before and 27.05 ms [25.90, 41.71] after. Process peaks were 62.53 MiB [62.06, 63.63] and 62.31 MiB [62.06, 62.77]. The timing ranges overlap. An earlier version that held all decoded text to the end of each episode used slightly more memory and gave no clear timing benefit. The [final samples](reply_profile.jsonl) show one digest for the seven report products, 31,078 bytes combined. Their outer manifest necessarily differs because it binds the source and ledger.
+
+The timer covers `report.report` through publication, with a local counter around the JSON decoder. The control is `1972acd6f`. To repeat, run the [scripted fixture](../../analysis/financing/test_collection.py) with socket access blocked as in [the trace profile](../../analysis/financing/profile_traces.py). Patch the fixture's `answer` to append `"reasoning": "x" * 131072` inside its single message, keeping the rest unchanged. Set only the ledger's elapsed-time clock to a constant before writing the mock receipts. Count UTF-8 response bytes at `funding.decode` and its import in `usage`. Compare the concatenation of summary, compressed episodes, compressed attempts, compressed references, queue, review ZIP and Markdown in that order.
+
+## Repeat the metadata profile locally
 
 From the project root with the locked Python environment, run in Bash on macOS or Linux. Each group of three lines reports the same result hash. Drop the first observation per mode at each size.
 

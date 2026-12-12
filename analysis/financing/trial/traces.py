@@ -30,12 +30,12 @@ def artifacts(position, records):
         yield "state/" + d["decision_id"] + ".after.json", encode(move["after"]) + b"\n"
     if position.pending:
         decisions.append(position.pending)
-    for row, body, raw, result in records:
-        prefix = "prompts/" + row["decision"] + ".attempt-0"
-        yield prefix + ".request.json", body
-        if row["code"]:
-            yield prefix + ".response.bin", raw
-        yield prefix + ".meta.json", encode(usage.step_record(row, body, raw, result)) + b"\n"
+    for record in records:
+        prefix = "prompts/" + record.row["decision"] + ".attempt-0"
+        yield prefix + ".request.json", record.request
+        if record.row["code"]:
+            yield prefix + ".response.bin", record.response
+        yield prefix + ".meta.json", encode(usage.step_record(record)) + b"\n"
     for stem, rows in (("events", events), ("decisions", decisions), ("actions", actions)):
         yield stem + ".jsonl", b"".join(encode(r) + b"\n" for r in rows)
 

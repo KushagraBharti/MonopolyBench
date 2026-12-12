@@ -14,7 +14,7 @@ from monopoly_arena import financing
 
 from . import ledger
 from .design import MAX_STEPS, display
-from .funding import HISTORICAL_USD, check_routes, interpret, money, price_limit, require, unique_object
+from .funding import HISTORICAL_USD, check_routes, money, price_limit, read_response, require, unique_object
 from .game import Position
 from .prepare import ROOT, checksum, digest, encode, private_root, publish, reviewed_pilot, staged_directory, verify
 
@@ -90,10 +90,10 @@ def walk(db, design, plan, *, sender=None, limit=None, observe=None):
             else:
                 status, raw, error = sender.send(key, body)
                 sent += 1
-            result = interpret(route, view["legal_actions"], status, raw, error, account.generations)
+            result, details = read_response(route, view["legal_actions"], status, raw, error, account.generations)
             account.enter(result)
             if observe:
-                records.append((row, body, raw, result))
+                records.append(ledger.Attempt(row, body, raw, details, result))
             if result.held or result.status == "over_reserve":
                 stop = result.status
                 break

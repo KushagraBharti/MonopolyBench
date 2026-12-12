@@ -15,7 +15,7 @@ from monopoly_arena import financing
 
 from analysis.financing.test_trial import fixture_folder
 from analysis.financing.trial import collect, ledger, prepare, references, report, review, usage
-from analysis.financing.trial.funding import check_endpoint, check_routes, interpret, price_limit
+from analysis.financing.trial.funding import check_endpoint, check_routes, interpret, price_limit, read_response
 from analysis.financing.trial.statistics import aggregate, paired_score, randomization_tail, variation
 
 SOL = json.loads((prepare.HERE / "routes.example.json").read_bytes())["routes"][0]
@@ -138,7 +138,7 @@ class Collection(unittest.TestCase):
 
     def test_budget_uses_the_payer_and_does_not_forgive_invalid_answers(self):
         def parse(payload):
-            return interpret(SOL, ["declare"], 200, prepare.encode(payload), None, set())
+            return read_response(SOL, ["declare"], 200, prepare.encode(payload), None, set())[0]
 
         self.assertEqual(parse(answer(1, "illegal")).charge, Decimal(".01"))
         self.assertEqual(parse(dict(answer(2), choices=[])).status, "invalid_response")
@@ -151,7 +151,7 @@ class Collection(unittest.TestCase):
             self.assertEqual(parse(receipt).status, "over_reserve")
         receipt["usage"]["cost_details"]["upstream_inference_cost"] = "7.2100000000000000001"
         self.assertEqual(parse(receipt).held, Decimal("7.210000000000000001"))
-        self.assertEqual(interpret(SOL, [], 200, b'{"bad":1e999999999999999999999}', None, set()).status,
+        self.assertEqual(read_response(SOL, [], 200, b'{"bad":1e999999999999999999999}', None, set())[0].status,
                          "unverified")
         with self.assertRaisesRegex(ValueError, "rounded"):
             price_limit("0.10000000000000001")
@@ -169,8 +169,8 @@ class Collection(unittest.TestCase):
             self.assertEqual(prepare.verify(folder)[1], design_id)
             with self.assertRaises(FileExistsError):
                 collect.freeze(folder, CONFIG, "100", opening="8.37")
-        self.assertEqual(interpret(dict(SOL, byok=False), [], 200, prepare.encode(dict(
-            answer(4), usage={"is_byok": False, "cost": 0, "cost_details": {"upstream_inference_cost": 2}})),
+        self.assertEqual(interpret(dict(SOL, byok=False), [], 200, dict(
+            answer(4), usage={"is_byok": False, "cost": 0, "cost_details": {"upstream_inference_cost": 2}}),
             None, set()).charge, 0)
         for value in (True, -1, "NaN", "Infinity", "1_0.00", "", None):
             data = answer(4)

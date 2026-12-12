@@ -34,10 +34,10 @@ def measurements(folder, db, design, plan, keys, stage):
     def observe(slot, cell, route, position, records, stop, replay):
         name = route["name"]
         for record in records:
-            step = usage.step_record(*record)
+            step = usage.step_record(record)
             write_step(step)
             calls[name].append(step)
-        status = records[-1][-1].status if records else "unstarted"
+        status = records[-1].result.status if records else "unstarted"
         if status == "ok" and not position.state["terminal"]:
             require(stop in ("paused", "budget"), "Incomplete trajectory without stop")
             status = stop
