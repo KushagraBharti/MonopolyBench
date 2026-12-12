@@ -93,18 +93,32 @@ and set `SSL_CERT_FILE` to the mounted bundle in a local Compose override.
 
 ## Railway: before the first paid run
 
-Railway uses `deploy/Dockerfile.railway`, selected by `railway.json`. Its builder
-rejects BuildKit secret and bind mounts, so a separate source stage generates
-the build manifest. Local Docker keeps `deploy/Dockerfile` and its optional CA
-secret support. `.railwayignore` excludes historical artifacts and installed
-dependencies from CLI uploads. If the service does not read `railway.json`, set
-`RAILWAY_DOCKERFILE_PATH=deploy/Dockerfile.railway` and copy its runtime settings
-into the service settings. The deploy helper sets `MB_GIT_SHA` before uploading;
-do not leave this variable pointing to an earlier commit when deploying manually.
+[`.railway/railway.ts`](../.railway/railway.ts) manages the Railway service and
+its persistent volume. Service variables stay in Railway. The production builder
+uses `deploy/Dockerfile.railway` with a separate stage for build provenance.
+The deploy helper sets `MB_GIT_SHA` before uploading.
+
+Use Node 22.6+ and a Railway CLI with [Infrastructure as Code](https://docs.railway.com/infrastructure-as-code)
+support. From the repo root, link the correct project, environment and service,
+then install the isolated SDK and check the configuration.
+
+```sh
+npm ci --prefix .railway --ignore-scripts
+node --experimental-strip-types .railway/check.mjs
+railway status
+railway config plan
+```
+
+For infrastructure changes, review the target and diff before running
+`railway config apply`. Keep the existing volume mounted at `/data`. Never
+approve a replacement or detachment as part of an app update. Check that
+`railway config plan --detailed-exit-code` exits 0. The deploy helper requires
+this before uploading code, even with `--force-interrupt`. Reinstall the SDK
+when its lockfile changes.
 
 1. Commit a reviewed, clean tree. Run `bash scripts/verify.sh` (it includes the
    microbench suite).
-2. Create a Railway Pro service with exactly one replica and a 50 GB volume at
+2. Verify the Railway Pro service has exactly one replica and a 50 GB volume at
    `/data`. Configure daily and weekly backups and disable automatic deploys.
 3. Set the variables in `.env.example` in Railway. Keep `MB_DEMO=0` and
    `MB_LOCAL_HTTP=0`. Set `MB_DASHBOARD_PASSWORD` to a private value: the service

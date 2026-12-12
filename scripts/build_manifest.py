@@ -8,7 +8,10 @@ import os
 from pathlib import Path
 import re
 
-INPUTS = ("python", "frontend", "contracts", "campaigns", "scripts", "deploy", ".dockerignore", "compose.yaml", "railway.json")
+INPUTS = (
+    "python", "frontend", "contracts", "campaigns", "scripts", "deploy", ".dockerignore", "compose.yaml",
+    ".railway/railway.ts", ".railway/package-lock.json",
+)
 EXCLUDE = {".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", ".git"}
 
 

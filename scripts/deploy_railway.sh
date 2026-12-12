@@ -11,6 +11,9 @@ if [[ -n "$(git status --porcelain)" ]]; then
   echo "Refusing deployment: commit and review the working tree first." >&2
   exit 1
 fi
+# Uploading source does not apply Railway infrastructure changes.
+node --experimental-strip-types .railway/check.mjs
+railway config plan --detailed-exit-code
 bash scripts/verify.sh
 if [[ "$sha" != "$(git rev-parse HEAD)" || -n "$(git status --porcelain)" ]]; then
   echo "The checkout changed during verification. Retry from a clean commit." >&2
