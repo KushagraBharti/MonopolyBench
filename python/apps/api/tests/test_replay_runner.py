@@ -11,7 +11,7 @@ from monopoly_telemetry import init_run_files
 
 def _play_turn(tmp_path, router):
     """Compare live artifacts to a fresh engine, including the legal menu before each action."""
-    files = init_run_files(tmp_path, "game")
+    files = init_run_files(tmp_path / "runs", "game")
     live = runner(files, router)
     initial = live.get_snapshot()
     state_schema = validator("state")

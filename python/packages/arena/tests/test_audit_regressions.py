@@ -46,8 +46,9 @@ def test_baseline_auction_and_mortgages_replay_exactly():
 
 def test_replay_and_campaign_read_whole_jsonl_records(tmp_path):
     path = tmp_path / "events.jsonl"
-    path.write_text('{"message":"a\u2028b"}\n\n{"seq":2}\n', encoding="utf-8")
-    assert _jsonl_line_count(path) == len(load_jsonl(path)) == 2
+    path.write_text('{"message":"a\u2028b\u0085c"}\n\n{"seq":2}\n', encoding="utf-8")
+    assert load_jsonl(path) == [{"message": "a\u2028b\u0085c"}, {"seq": 2}]
+    assert _jsonl_line_count(path) == 2
     path.write_text('[]\n')
     with pytest.raises(ValueError, match="expected an object"):
         load_jsonl(path)

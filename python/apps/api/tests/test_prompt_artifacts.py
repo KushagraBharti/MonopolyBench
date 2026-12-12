@@ -13,7 +13,7 @@ from monopoly_telemetry import init_run_files
 
 
 def test_retry_artifacts_identify_each_request_and_the_action_actually_applied(tmp_path):
-    files = init_run_files(tmp_path, "game")
+    files = init_run_files(tmp_path / "runs", "game")
     router = Script(tool("buy_property", space_index="9"), "buy_property", "end_turn", "bad_tool", "bad_tool", "end_turn")
     asyncio.run(runner(files, router, max_turns=2).run())
 
@@ -67,7 +67,7 @@ def test_retry_artifacts_identify_each_request_and_the_action_actually_applied(t
 
 
 def test_player_settings_and_private_memory_stay_with_their_seat(tmp_path):
-    files = init_run_files(tmp_path, "game")
+    files = init_run_files(tmp_path / "runs", "game")
     players = roster()
     players[0] = build_single_player_config(player_id="p1", name="P1", openrouter_model_id="openai/gpt-oss-120b:free",
                                             reasoning={"effort": "low"})

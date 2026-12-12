@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pytest
-from monopoly_engine import load_jsonl, replay_actions
+from monopoly_engine import replay_actions
 from monopoly_engine.board import SPACE_KEY_BY_INDEX
 
 from .utils import action, make_engine
@@ -98,12 +98,6 @@ def test_invalid_build_or_sale_cannot_consume_the_pending_action():
     assert game.get_snapshot() == snapshot
     _, events, _, _ = game.apply_action(action(decision, "end_turn"))
     assert events[0]["type"] == "LLM_DECISION_RESPONSE"
-
-
-def test_jsonl_accepts_unicode_separators_inside_messages(tmp_path):
-    path = tmp_path / "events.jsonl"
-    path.write_text('{"message":"a\u2028b\u0085c"}\n', encoding="utf-8")
-    assert load_jsonl(path) == [{"message": "a\u2028b\u0085c"}]
 
 
 def test_mixed_house_hotel_plan_cannot_borrow_future_bank_inventory():

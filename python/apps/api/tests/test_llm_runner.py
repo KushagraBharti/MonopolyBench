@@ -11,7 +11,7 @@ from monopoly_telemetry import init_run_files
 
 
 def test_static_run_artifacts_are_written_without_system_prompt_text(tmp_path):
-    files = init_run_files(tmp_path, "game")
+    files = init_run_files(tmp_path / "runs", "game")
     provider = {"only": ["test"], "allow_fallbacks": False}
     players = [replace(p, system_prompt=f"private instructions for {p.player_id}", provider=provider) for p in roster()]
     settings = dict(seed=321, max_turns=7, ts_step_ms=5, max_trade_exchanges=3, max_auction_actions=9)
@@ -44,7 +44,7 @@ def test_generation_endpoint_backfills_usage_artifacts(tmp_path):
             }
             return OpenRouterResult(True, 200, {"data": data}, None, None, "metadata")
 
-    files = init_run_files(tmp_path, "game")
+    files = init_run_files(tmp_path / "runs", "game")
     asyncio.run(runner(files, MeteredScript("buy_property", "end_turn")).run())
     paid, free = load_jsonl(files.usage_attempts_path)
     assert paid["accounting_status"] == "actual_openrouter_usage"
@@ -57,7 +57,7 @@ def test_generation_endpoint_backfills_usage_artifacts(tmp_path):
 
 
 def test_rejected_call_can_resume_the_same_private_decision_without_replaying_a_purchase(tmp_path):
-    files = init_run_files(tmp_path, "game")
+    files = init_run_files(tmp_path / "runs", "game")
     players = roster()
     players[0] = build_single_player_config(player_id="p1", name="P1", openrouter_model_id="anthropic/claude-opus-5.5")
     refusal = OpenRouterResult(True, 200, {"choices": [{"message": {"refusal": "Declined"}}]}, None, None, "refused")
@@ -103,7 +103,7 @@ def test_rejected_call_can_resume_the_same_private_decision_without_replaying_a_
 
 def test_pause_gates_both_submission_and_application_of_a_returned_action(tmp_path):
     async def play():
-        files = init_run_files(tmp_path, "game")
+        files = init_run_files(tmp_path / "runs", "game")
         requested = asyncio.Event()
         responding = asyncio.Event()
 
@@ -146,7 +146,7 @@ def test_stop_before_start_finalizes_without_contacting_the_provider(tmp_path):
         async def get_models(self):
             pytest.fail("An operator stop must also skip pricing requests")
 
-    files = init_run_files(tmp_path, "game")
+    files = init_run_files(tmp_path / "runs", "game")
     game = runner(files, StoppedScript())
     game.request_stop("STOPPED")
     asyncio.run(game.run())
