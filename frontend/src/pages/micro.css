@@ -1,0 +1,38 @@
+.micro-page { overflow-wrap: anywhere; }
+.micro-page :where(a, button, summary, input, select):focus-visible {
+  outline: 3px solid var(--color-neo-blue);
+  outline-offset: 2px;
+}
+.micro-page .neo-badge { max-width: 100%; }
+.micro-page .neo-button { padding-inline: .5rem; }
+/* Defer the offscreen transcript as a unit so its scroll range stays exact when reading. */
+.micro-transcript {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 14rem;
+}
+.micro-fields label {
+  min-width: 0;
+  color: #4b5563;
+  font-size: .6875rem;
+  font-weight: 800;
+}
+.micro-fields :is(input, select), .micro-search {
+  display: block;
+  margin-top: .2rem;
+  width: 100%;
+  min-height: 2.5rem;
+  padding: .375rem .625rem;
+  border: 2px solid black;
+  border-radius: 3px;
+  background: white;
+  color: black;
+  box-shadow: var(--shadow-neo-sm);
+  font-size: 1rem;
+  font-weight: 600;
+}
+@media (pointer: fine) {
+  .micro-fields :is(input, select), .micro-search { font-size: .8125rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .micro-page :is(button, a) { transition: none; translate: none; }
+}
