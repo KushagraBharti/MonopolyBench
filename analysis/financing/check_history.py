@@ -1,8 +1,14 @@
 """Branch at each historical debt, leaving original action and event streams intact."""
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
+
+if __package__:
+    from .evidence_sources import release
+else:
+    from evidence_sources import release
 
 ROOT = Path(__file__).resolve().parents[2]
 AUDIT = ROOT / "docs/research_raw/paper_adversarial_2026-10-29/executable_audit"
@@ -13,10 +19,12 @@ import run_audit as audit  # noqa: E402
 def finance(source, opening, priority):
     engine, decision = deepcopy((source, opening))
     player = opening["player_id"]
-    debt = opening["liquidation"]["owed_amount"]
+    obligation = ("owed_amount", "owed_to_player_id", "reason")
+    bill = tuple(opening["liquidation"].get(k) for k in obligation)
+    debt, creditor, reason = bill
     history = []
     while decision and decision["decision_type"] == "LIQUIDATION_DECISION":
-        if decision["player_id"] != player or decision["liquidation"]["owed_amount"] != debt:
+        if decision["player_id"] != player or tuple(decision["liquidation"].get(k) for k in obligation) != bill:
             raise ValueError("Unexpected change of obligation")
         moves = audit.liquidation_actions(engine, decision)
         if not moves:
@@ -27,12 +35,23 @@ def finance(source, opening, priority):
         decision, step = audit.apply_checked(engine, decision, *move)
         history.append(step)
         if audit.payment_in(step["events"], player, debt):
+            cash = [e["payload"] for e in step["events"]
+                    if e["type"] == "CASH_CHANGED" and e["payload"]["reason"] == reason]
+            transfers = [(c["player_id"], c["delta"]) for c in cash]
+            expected = [(player, -debt)] + ([(creditor, debt)] if creditor is not None else [])
+            if transfers[:len(expected)] != expected:
+                raise ValueError("Payment did not settle this creditor's bill")
             return {"paid": True, "steps": history}
         if audit.actor(engine, player).bankrupt:
             break
         if audit.actor(engine, player).cash <= before:
             raise ValueError("Non-increasing financing step")
     return {"paid": False, "steps": history}
+
+
+def action_rows(game):
+    with (game / "actions.jsonl").open("rb") as f:
+        yield from map(json.loads, f)
 
 
 def replay(game, entries, report):
@@ -44,8 +63,7 @@ def replay(game, entries, report):
             if audit.sha(event) != next(hashes):
                 raise ValueError("Historical event mismatch")
 
-    for line in (game / "actions.jsonl").read_bytes().splitlines():
-        row = json.loads(line)
+    for row in action_rows(game):
         _, events, decision, _ = engine.advance_until_decision(max_steps=100000)
         compare(events)
         if row["decision_id"] != decision["decision_id"]:
@@ -69,18 +87,29 @@ def replay(game, entries, report):
 
 
 def check():
+    data = release()
+    pins = data["historical_audit_results"]
+    for file, pin in (("inputs_manifest.json", "input_manifest_sha256"), ("run_audit.py", "runner_sha256")):
+        if sha256((AUDIT / file).read_bytes()).hexdigest() != pins[pin]:
+            raise ValueError(f"Changed archival dependency {file}")
     audit.check_inputs()
-    data = ROOT / "docs/research_raw/paper_finalization_2026-11-14/integrated/data"
-    entries = {r["decision_id"]: r for r in audit.read(data / "episodes_188.json")}
+    rows = data["episodes_188"]
+    entries = {r["decision_id"]: r for r in rows}
+    if len(rows) != 188 or len(entries) != len(rows):
+        raise ValueError("Incomplete or repeated historical debt")
+    payable = {(r["game"], r["decision"]) for r in data["continuation_premises"]}
+    expected = {r["decision_id"] for r in rows if (r["game"], r["decision"]) in payable}
     relevant = {k for k, r in entries.items() if r["S"] and r["cash"] + r["M0"] >= r["debt"]}
     report = {"branches": {"mortgage_property": {}, "sell_houses_or_hotel": {}}, "summary": {}}
     for game in sorted((AUDIT / "inputs").glob("g??")):
         replay(game, entries, report)
-    if len(entries) != 188 or len(relevant) != 30 or "g7" not in report:
+    if len(expected) != 131 or len(relevant) != 30 or "g7" not in report:
         raise ValueError("Population mismatch")
     for priority, results in report["branches"].items():
         if results.keys() != entries.keys():
             raise ValueError("Missing historical debt")
+        if {k for k, result in results.items() if result["paid"]} != expected:
+            raise ValueError(f"Changed payment set for {priority}")
         report["summary"][priority] = {
             "paid": sum(row["paid"] for row in results.values()),
             "retained_on_30": sum(results[k]["paid"] and all(
