@@ -4,6 +4,7 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
+import re
 
 import httpx
 import pytest
@@ -893,8 +894,12 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
             assert row["cost"] == ""
         else:
             assert float(row["cost"]) == 1.25
-    reports = [path.read_text() for path in (export / "analysis/reports").glob("*.md")]
-    assert "unknown ($" in next(text for text in reports if "## Model Usage" in text)
+    report = (export / "analysis/reports/analysis_report.md").read_text()
+    partial = re.findall(r"unknown \(\$([\d.]+) known, (\d+)", report)
+    assert sorted((float(cost), int(count)) for cost, count in partial) == sorted(
+        (float(row["known_cost_subtotal"]), int(row["missing_cost_calls"]))
+        for row in models if 0 < int(row["missing_cost_calls"]) < int(row["calls"])
+    )
 
 
 def test_no_progress_guard_survives_worker_restart(tmp_path, monkeypatch):
