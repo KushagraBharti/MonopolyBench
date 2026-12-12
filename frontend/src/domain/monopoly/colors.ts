@@ -56,10 +56,10 @@ export const getDeedColor = (space: Pick<Space, 'kind' | 'group'>): string =>
   space.kind === 'RAILROAD' ? GROUP_COLORS.RAILROAD : space.kind === 'UTILITY' ? '#8a96a3' : getGroupColor(space.group);
 
 const PLAYER_TOKEN_IMAGES = [
-  'redplayer.png',
-  'blueplayer.png',
-  'greenplayer.png',
-  'goldplayer.png',
+  'redplayer.webp',
+  'blueplayer.webp',
+  'greenplayer.webp',
+  'goldplayer.webp',
 ] as const
 
 export const getPlayerTokenSrc = (playerId: string): string => {

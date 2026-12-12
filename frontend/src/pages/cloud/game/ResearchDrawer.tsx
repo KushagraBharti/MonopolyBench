@@ -14,8 +14,6 @@ export type DrawerTab = typeof DRAWER_TABS[number]
 
 type Artifact = { path: string; bytes: number }
 const ANALYSIS = /analysis|summary|scorecard|review|usage|cost|report/i
-const PAGE = 50
-
 function ArtifactList({ id, rows, empty }: { id: string; rows: Artifact[]; empty: string }) {
   if (rows.length === 0) return <p className="mbg-muted">{empty}</p>
   return <ul className="mbd-files">{rows.map(r => <li key={r.path}><a href={`${CLOUD_API}/jobs/${id}/artifacts?path=${encodeURIComponent(r.path)}`}>{r.path}</a><span>{fileSize(r.bytes)}</span></li>)}</ul>
@@ -30,8 +28,6 @@ export function ResearchDrawer({ job, snapshot, seats, open, tab, onTab, onClose
   const inspectorOpen = useGameStore(s => s.inspectorOpen)
   const [rows, setRows] = useState<Artifact[] | null>(null)
   const [error, setError] = useState('')
-  const [cursor, setCursor] = useState(0)
-  const [pageSize, setPageSize] = useState(0)
   const [nonce, setNonce] = useState(0)
   const needsFiles = open && (tab === 'Artifacts' || tab === 'Replay' || tab === 'Analysis')
 
@@ -91,13 +87,7 @@ export function ResearchDrawer({ job, snapshot, seats, open, tab, onTab, onClose
       </div>
     </>
   } else if (tab === 'Decisions') {
-    body = <div className="mbd-decisions">
-      <div className="mbd-decisions-panel"><LlmIoPanel jobId={id} cursor={cursor} revision={job.commit_seq} onPageSize={setPageSize} /></div>
-      <div className="cb-actions">
-        <button type="button" className="cb-btn cb-btn-ghost" disabled={cursor === 0} onClick={() => setCursor(Math.max(0, cursor - PAGE))}>Previous decisions</button>
-        <button type="button" className="cb-btn cb-btn-ghost" disabled={pageSize < PAGE} onClick={() => setCursor(cursor + PAGE)}>Next decisions</button>
-      </div>
-    </div>
+    body = <div className="mbd-decisions-panel"><LlmIoPanel jobId={id} revision={job.commit_seq} /></div>
   } else {
     const all = rows ?? []
     const shown = tab === 'Replay' ? all.filter(r => r.path.includes('replay')) : tab === 'Analysis' ? all.filter(r => ANALYSIS.test(r.path)) : all
@@ -117,7 +107,7 @@ export function ResearchDrawer({ job, snapshot, seats, open, tab, onTab, onClose
         <button ref={closeRef} type="button" className="cb-btn cb-btn-ghost" onClick={onClose}>Close</button>
       </header>
       <nav className="mbd-tabs" aria-label="Research sections">
-        {DRAWER_TABS.map(name => <button key={name} type="button" aria-pressed={tab === name} onClick={() => { onTab(name); setCursor(0) }}>{name}</button>)}
+        {DRAWER_TABS.map(name => <button key={name} type="button" aria-pressed={tab === name} onClick={() => onTab(name)}>{name}</button>)}
       </nav>
       <div className="mbd-body" data-tab={tab}>{body}</div>
     </aside>

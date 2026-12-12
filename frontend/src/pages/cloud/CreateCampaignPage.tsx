@@ -1,17 +1,15 @@
-import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useId, useState, type FormEvent, type ReactNode } from 'react'
+import type { CampaignPrepareRequest } from '@contracts/cloud'
 import { cloudRequest, type CampaignPreparation, type CloudCampaign } from '@/net/jobs'
 import { BudgetField, BudgetNote, CheckConnections, Facts, Notice, SeatTokens, Shell, Token } from './CloudShell'
-import { boardNumbers, errorText, modelInfo, money, needsConnectionCheck, parseBudget, ROSTER } from './cloudUi'
+import { budgetLabel, parseBudget } from '@/domain/spend'
+import { boardNumbers, modelInfo, needsConnectionCheck, ROSTER } from './cloudUi'
+import { usePreparation } from './usePreparation'
 
 const GAME_PRESETS = [4, 8, 12, 24, 40, 80]
 const MAX_GAMES = 80
 
 interface Setup { name: string; games: number; concurrency: number; budget: string }
-interface Prepared { request: Setup; preparation: CampaignPreparation; idempotencyKey: string }
-
-function sameSetup(a: Setup, b: Setup) {
-  return a.name.trim() === b.name.trim() && a.games === b.games && a.concurrency === b.concurrency && parseBudget(a.budget).value === parseBudget(b.budget).value
-}
 
 function gamesProblem(games: number) {
   if (!Number.isInteger(games) || games < 4) return 'Choose at least 4 games.'
@@ -21,77 +19,53 @@ function gamesProblem(games: number) {
 }
 
 export function CreateCampaignPage() {
-  const [step, setStep] = useState<'setup' | 'review'>('setup')
   const [setup, setSetup] = useState<Setup>({ name: '', games: 4, concurrency: 4, budget: '' })
-  const [prepared, setPrepared] = useState<Prepared | null>(null)
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState<'' | 'review' | 'save'>('')
-  const requestId = useRef(0)
-  const saving = useRef(false)
-  const heading = useRef<HTMLHeadingElement>(null)
+  const { preparation, heading, error, setError, busy, prepare, submit, back } = usePreparation<CampaignPreparation>('/campaigns/prepare')
+  const step = preparation ? 'review' : 'setup'
+  const name = setup.name.trim()
 
-  const problem = !setup.name.trim() ? 'Give the campaign a name.' : gamesProblem(setup.games) || parseBudget(setup.budget).problem
-
-  function goTo(next: 'setup' | 'review') {
-    setStep(next)
-    requestAnimationFrame(() => heading.current?.focus())
-  }
-
-  async function review(e: FormEvent) {
+  function review(e: FormEvent) {
     e.preventDefault()
-    if (problem || busy) { setError(problem); return }
-    setError('')
-    // Reuse the stored seed draw when nothing changed; a new draw is only made for a new setup.
-    if (prepared && sameSetup(prepared.request, setup)) { goTo('review'); return }
-    const id = ++requestId.current
-    const request = { ...setup, name: setup.name.trim() }
-    setBusy('review')
-    try {
-      const preparation = await cloudRequest<CampaignPreparation>('/campaigns/prepare', { name: request.name, seed_blocks: request.games / 4, concurrency: request.concurrency, cost_budget: parseBudget(request.budget).value })
-      if (id !== requestId.current) return
-      setPrepared({ request, preparation, idempotencyKey: crypto.randomUUID() })
-      goTo('review')
-    } catch (err) {
-      if (id === requestId.current) setError(errorText(err))
-    } finally {
-      if (id === requestId.current) setBusy('')
-    }
+    const budget = parseBudget(setup.budget)
+    const problem = !name ? 'Give the campaign a name.' : gamesProblem(setup.games) || budget.problem
+    if (problem) return setError(problem)
+    const request: CampaignPrepareRequest = { name, seed_blocks: setup.games / 4, concurrency: setup.concurrency, cost_budget: budget.value }
+    void prepare(request, p => p.config && (p.config.cost_budget ?? null) === budget.value
+      && Array.isArray(p.readiness?.reasons) && Array.isArray(p.cells) && p.cells.length === setup.games
+      && p.cells.every(cell => Array.isArray(cell.models_by_seat) && cell.models_by_seat.length === 4))
   }
 
-  async function save() {
-    if (!prepared || saving.current) return
-    saving.current = true; setBusy('save'); setError('')
-    try {
-      const campaign = await cloudRequest<CloudCampaign>('/campaigns/create', { preparation_id: prepared.preparation.preparation_id, idempotency_key: prepared.idempotencyKey })
+  function save() {
+    void submit(async body => {
+      const campaign = await cloudRequest<Pick<CloudCampaign, 'campaign_id'>>('/campaigns/create?summary=true', body)
+      if (!campaign?.campaign_id) throw new Error('The server did not confirm the save. Check Campaigns before trying again.')
       window.location.assign(`/campaigns/${encodeURIComponent(campaign.campaign_id)}?saved=1`)
-    } catch (err) {
-      setError(errorText(err))
-      saving.current = false; setBusy('')
-    }
+    })
   }
 
   return <Shell>
     <div className="cb-page cb-wizard">
       <a className="cb-back" href="/campaigns">Campaigns</a>
-      <h1 ref={heading} tabIndex={-1}>{step === 'setup' ? 'Create a campaign' : 'Review your campaign'}</h1>
+      <h1 ref={heading} tabIndex={-1}>{preparation ? 'Review your campaign' : 'Create a campaign'}</h1>
       <ol className="cb-steps" aria-label="Steps">
         <li aria-current={step === 'setup' ? 'step' : undefined} data-done={step === 'review' || undefined}><span>1</span>Set up</li>
         <li aria-current={step === 'review' ? 'step' : undefined}><span>2</span>Review and save</li>
         <li><span>3</span>Start games</li>
       </ol>
-      {step === 'setup'
-        ? <SetupStep setup={setup} onChange={next => { setSetup(next); setError('') }} onSubmit={review} busy={busy === 'review'} error={error} />
-        : prepared ? <ReviewStep prepared={prepared} busy={busy === 'save'} error={error} onBack={() => { setError(''); goTo('setup') }} onSave={() => void save()} onChecked={() => setError('')} /> : null}
+      {preparation
+        ? <ReviewStep preparation={preparation} setup={setup} busy={busy} error={error} onBack={back} onSave={save} onChecked={() => setError('')} />
+        : <SetupStep setup={setup} onChange={next => { setSetup(next); setError('') }} onSubmit={review} busy={busy} error={error} />}
     </div>
   </Shell>
 }
 
 function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; onChange: (s: Setup) => void; onSubmit: (e: FormEvent) => void; busy: boolean; error: string }) {
   const ids = useId()
-  const custom = !GAME_PRESETS.includes(setup.games)
+  // Typing the 4 in 48 must not change the selected radio to the 4-game preset.
+  const [custom, setCustom] = useState(!GAME_PRESETS.includes(setup.games))
   const gameIssue = gamesProblem(setup.games)
   return <div className="cb-wizard-grid">
-    <form className="cb-form" onSubmit={onSubmit} noValidate>
+    <form onSubmit={onSubmit} noValidate><fieldset className="cb-form" disabled={busy}>
       <div className="cb-field">
         <label htmlFor={`${ids}-name`}>Campaign name</label>
         <input id={`${ids}-name`} className="cb-input" value={setup.name} maxLength={80} required autoComplete="off" placeholder="For example: November frontier study" onChange={e => onChange({ ...setup, name: e.target.value })} />
@@ -101,8 +75,14 @@ function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; o
         <legend>Number of games</legend>
         <p className="cb-hint" id={`${ids}-games-hint`}>Games come in sets of 4. Each set shares one board and rotates the seats.</p>
         <div className="cb-choices">
-          {GAME_PRESETS.map(n => <label key={n} className="cb-choice"><input type="radio" name="games" checked={setup.games === n} onChange={() => onChange({ ...setup, games: n })} /><span>{n}</span></label>)}
-          <label className="cb-choice"><input type="radio" name="games" checked={custom} onChange={() => onChange({ ...setup, games: custom ? setup.games : 16 })} /><span>Other</span></label>
+          {GAME_PRESETS.map(n => <label key={n} className="cb-choice">
+            <input type="radio" name="games" checked={!custom && setup.games === n} onChange={() => { setCustom(false); onChange({ ...setup, games: n }) }} />
+            <span>{n}</span>
+          </label>)}
+          <label className="cb-choice">
+            <input type="radio" name="games" checked={custom} onChange={() => { setCustom(true); onChange({ ...setup, games: 16 }) }} />
+            <span>Other</span>
+          </label>
         </div>
         {custom ? <div className="cb-inline-field">
           <label htmlFor={`${ids}-games`}>Games</label>
@@ -141,7 +121,7 @@ function SetupStep({ setup, onChange, onSubmit, busy, error }: { setup: Setup; o
         <a className="cb-btn cb-btn-ghost" href="/campaigns">Cancel</a>
       </div>
       <p className="cb-hint">Reviewing draws the boards for this campaign. Nothing is played or charged.</p>
-    </form>
+    </fieldset></form>
     <Deed name={setup.name.trim() || 'Untitled campaign'} rows={deedRows(Number.isFinite(setup.games) ? setup.games : 0, setup.concurrency, parseBudget(setup.budget).value)} />
   </div>
 }
@@ -155,7 +135,7 @@ function deedRows(games: number, concurrency: number, budget: number | null): [s
     ['At the same time', concurrency],
     ['Reasoning effort', 'Medium'],
     ['Turn limit', 'None'],
-    ['Spend pause', budget == null ? 'None' : `${money(budget)} across campaign`],
+    ['Spend pause', budget == null ? 'None' : `${budgetLabel(budget)} across campaign`],
   ]
 }
 
@@ -168,15 +148,17 @@ function Deed({ name, rows, footer }: { name: string; rows: [string, ReactNode][
   </aside>
 }
 
-function ReviewStep({ prepared, busy, error, onBack, onSave, onChecked }: { prepared: Prepared; busy: boolean; error: string; onBack: () => void; onSave: () => void; onChecked: () => void }) {
-  const { preparation } = prepared
+function ReviewStep({ preparation, setup, busy, error, onBack, onSave, onChecked }: {
+  preparation: CampaignPreparation; setup: Setup; busy: boolean; error: string
+  onBack: () => void; onSave: () => void; onChecked: () => void
+}) {
   const cells = preparation.cells
   const boards = boardNumbers(cells)
   const firstSeed = [...boards.entries()].find(([, n]) => n === 1)?.[0]
   const firstBoard = cells.filter(c => c.seed === firstSeed).sort((a, b) => a.cell_index - b.cell_index)
-  const name = (typeof preparation.config.study_label === 'string' && preparation.config.study_label) || prepared.request.name
-  const concurrency = typeof preparation.config.concurrency === 'number' ? preparation.config.concurrency : prepared.request.concurrency
-  const budget = typeof preparation.config.cost_budget === 'number' ? preparation.config.cost_budget : parseBudget(prepared.request.budget).value
+  const name = preparation.config.study_label || setup.name.trim()
+  const concurrency = preparation.config.concurrency ?? setup.concurrency
+  const budget = preparation.config.cost_budget ?? null
   const [connectionsPassed, setConnectionsPassed] = useState(false)
   const preflightError = Boolean(error) && needsConnectionCheck(error)
   // The review's readiness was computed at preparation time; a passing check run here clears only its connection blocker.
@@ -198,7 +180,7 @@ function ReviewStep({ prepared, busy, error, onBack, onSave, onChecked }: { prep
       <section className="cb-section">
         <h2>Billing</h2>
         <p>Games are paid from your existing provider funding: your OpenRouter balance, and your own provider accounts for any keys you’ve connected to OpenRouter. This app makes no purchases. There is no turn limit, so each game plays until it ends.</p>
-        <p>{budget == null ? 'No spend pause is set, so games keep playing whatever they cost.' : `Games pause before new requests once the campaign’s combined recorded spend reaches ${money(budget)}. This is not a hard cap.`} You can pause, resume or cancel the whole campaign or any single game from the campaign page.</p>
+        <p>{budget == null ? 'No spend pause is set, so games keep playing whatever they cost.' : `Games pause before new requests once the campaign’s combined recorded spend reaches ${budgetLabel(budget)}. This is not a hard cap.`} You can pause, resume or cancel the whole campaign or any single game from the campaign page.</p>
         <BudgetNote />
       </section>
 

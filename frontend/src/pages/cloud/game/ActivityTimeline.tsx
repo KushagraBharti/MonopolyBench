@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { Event } from '@/net/contracts'
-import { fetchDecisionBundle, type DecisionAttempt, type DecisionBundle } from '@/net/decisions'
+import type { DecisionAttempt } from '@/net/decisions'
+import { useDecisionBundle } from '@/components/panels/useDecisionBundle'
 import { hasFinalAction } from '@/domain/decisionOutcome'
 import { LabLogo } from '@/components/LabLogo'
 import { getGroupColor } from '@/domain/monopoly/colors'
@@ -86,35 +87,19 @@ function AttemptRecord({ attempt, onToggle }: { attempt: DecisionAttempt; onTogg
  * events change (for example its response arrives), which refetches an unresolved record.
  */
 function DecisionDetails({ runId, jobId, decisionId, revision, seat, onOpenDecisions, relayout }: { runId: string; jobId: string; decisionId: string; revision: string; seat: Seat | undefined; onOpenDecisions: () => void; relayout: () => void }) {
-  const key = `${jobId}/${decisionId}/${revision}`
-  const [nonce, setNonce] = useState(0)
-  const [result, setResult] = useState<{ key: string; nonce: number; bundle?: DecisionBundle; error?: string } | null>(null)
-  useEffect(() => {
-    let active = true
-    fetchDecisionBundle(runId, decisionId, jobId).then(
-      bundle => { if (active) setResult({ key, nonce, bundle }) },
-      error => { if (active) setResult({ key, nonce, error: error instanceof Error ? error.message : 'Could not load this decision.' }) },
-    )
-    return () => { active = false }
-  }, [runId, jobId, decisionId, key, nonce])
-  const current = result && result.key === key && result.nonce === nonce ? result : null
-  // While a newer revision loads, keep showing the previous record for this decision so the row does not collapse.
-  const shown = current ?? (result?.bundle && result.key.startsWith(`${jobId}/${decisionId}/`) ? result : null)
-  if (!shown) return <div className="mba-details" role="status">Loading decision…</div>
-  if (shown.error || !shown.bundle) return <div className="mba-details">
-    <p className="mba-error" role="alert">{shown.error ?? 'Could not load this decision.'}</p>
-    <button type="button" className="mba-link" onClick={() => setNonce(n => n + 1)}>Try again</button>
+  const { bundle, loading, error, refresh } = useDecisionBundle(runId, decisionId, jobId, revision)
+  if (error) return <div className="mba-details">
+    <p className="mba-error" role="alert">{error}</p>
+    <button type="button" className="mba-link" onClick={refresh}>Try again</button>
   </div>
-  const bundle = shown.bundle
+  if (!bundle) return <div className="mba-details" role="status">Loading decision…</div>
   const view = describeDecision(bundle, seat?.model ?? null)
-  const records = new Map(bundle.attempts.map(a => [a.attempt_index, a]))
   return <div className="mba-details">
     <p className="mba-outcome" data-tone={view.defaultActionApplied ? 'warn' : undefined}>{view.outcome}</p>
     {view.finalAction ? <p>Applied action: <strong>{humanize(view.finalAction)}</strong>{view.defaultActionApplied ? ' (engine default)' : ''}</p> : null}
-    {!current ? <p className="mba-quiet" role="status">Updating…</p>
-      : !hasFinalAction(bundle) ? <p className="mba-quiet">This record is not final yet. <button type="button" className="mba-link" onClick={() => setNonce(n => n + 1)}>Refresh</button></p> : null}
+    {loading ? <p className="mba-quiet" role="status">Updating…</p>
+      : !hasFinalAction(bundle) ? <p className="mba-quiet">This record is not final yet. <button type="button" className="mba-link" onClick={refresh}>Refresh</button></p> : null}
     <ol className="mba-attempts">{view.attempts.map(a => {
-      const record = records.get(a.index)
       return <li key={a.index}>
         <h4>{a.label}</h4>
         <dl>
@@ -125,7 +110,7 @@ function DecisionDetails({ runId, jobId, decisionId, revision, seat, onOpenDecis
         {a.usedFallbackModel && seat ? <p className="mba-quiet">This request went to a configured fallback model, not the seat’s participant ({seat.modelName}).</p> : null}
         {a.errors.length ? <ul className="mba-errors">{a.errors.map((err, i) => <li key={i}>{err}</li>)}</ul> : null}
         <Reasoning attempt={a} onToggle={relayout} />
-        {record ? <AttemptRecord attempt={record} onToggle={relayout} /> : null}
+        <AttemptRecord attempt={a.record} onToggle={relayout} />
       </li>
     })}</ol>
     <p className="mba-quiet">The seat label names the configured participant. The requested and returned models show which model answered.</p>

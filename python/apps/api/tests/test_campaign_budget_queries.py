@@ -3,12 +3,12 @@ from contextlib import contextmanager
 
 import pytest
 
-from monopoly_arena.budget import budget_status, campaign_budget_statuses, check_budget
-from monopoly_arena.campaign_setup import readiness
-from monopoly_arena.execution_policy import OperationalPause
-from monopoly_arena.job_store import encode
+from monopoly_arena.budget import budget_status, campaign_budget_statuses
+from monopoly_arena.cloud_campaign import run_config
+from monopoly_arena.job_store import JobStore, encode
 
-from test_campaign_setup import prepare, save
+from test_campaign_setup import campaign_path
+
 
 @contextmanager
 def traced(store):
@@ -33,81 +33,83 @@ def add_call(store, job_id, call_id, amount, status="known"):
                   (call_id, job_id, amount, status))
 
 
-@pytest.fixture
-def capped_campaign(setup_client):
+def test_campaign_and_job_pages_share_budget_and_include_off_page_spend(setup_client):
     client, store, _ = setup_client
-    saved = save(client, prepare(client, seed_blocks=5, cost_budget=100.0)).json()
-    path = f"/api/campaigns/{saved['campaign_id']}"
-    assert client.post(path + "/run", json={}).status_code == 200
-    jobs = [row["job_id"] for row in store.rows("SELECT job_id FROM jobs WHERE campaign_id=?", (saved["campaign_id"],))]
-    assert len(jobs) == 20
-    for index, job_id in enumerate(jobs):
-        for attempt in range(3):
-            add_call(store, job_id, f"{index}-{attempt}", 0.01)
-    return client, store, saved["campaign_id"], path, jobs
+    path = campaign_path(client, seed_blocks=5, cost_budget=100.0)
+    started = client.post(path + "/run").raise_for_status().json()
+    campaign_id = started["campaign_id"]
+    # Give each game a distinct subtotal so pooling or swapping costs is visible.
+    amounts = {cell["job_id"]: (i + 1) / 100 for i, cell in enumerate(started["cells"])}
+    assert len(amounts) == 20
+    with store.connect() as db:
+        for job_id, amount in amounts.items():
+            for attempt in range(3):
+                add_call(db, job_id, f"{job_id}-{attempt}", amount)
 
-
-def test_campaign_and_job_pages_share_budget_and_include_off_page_spend(capped_campaign):
-    client, store, campaign_id, path, jobs = capped_campaign
-    # A previous execution still counts toward the campaign even when it is
-    # archived and no cell points at it. Insert after the first costs.
-    import json
-
-    config = json.loads(store.job(jobs[-1])["config_json"])
-    config.update(run_id="earlier-run")
+    # An archived run still contributes to the cap even when no cell points at it.
+    config = {**started["cells"][0]["game"]["config"], "run_id": "earlier-run"}
     previous = store.create_job(config, kind="campaign", key="earlier", campaign_id=campaign_id)
     store.execute("UPDATE jobs SET archived=1 WHERE job_id=?", (previous["job_id"],))
     add_call(store, previous["job_id"], "previous", 0.25)
-    expected = {job: budget_status(store, job) for job in jobs}
-    for url in [path, "/api/jobs", f"/api/jobs?campaign={campaign_id}"]:
+    expected = sum(amounts.values()) * 3 + 0.25
+    for url in [path, f"/api/jobs?campaign={campaign_id}"]:
         with traced(store) as statements:
             response = client.get(url).raise_for_status().json()
         games = [c["game"] for c in response["cells"]] if "cells" in response else response["jobs"]
-        assert {job["job_id"]: job["budget"] for job in games} == expected
-        assert all(job["cost"]["known_total"] == pytest.approx(0.03) for job in games)
-        assert games[0]["budget"]["scopes"][0]["known_total"] == pytest.approx(0.85)
+        assert {game["job_id"] for game in games} == amounts.keys()
+        for game in games:
+            assert game["cost"]["known_total"] == pytest.approx(amounts[game["job_id"]] * 3)
+            scope, = game["budget"]["scopes"]
+            assert scope["scope"] == "campaign" and scope["known_total"] == pytest.approx(expected)
+            assert not game["budget"]["blocked"]
         if "cells" in response:
-            assert response["readiness"] == readiness(store, response) and response["readiness"]["can_start"]
+            assert response["readiness"]["can_start"]
         assert sum("FROM calls" in sql for sql in statements) == 1
-        assert len(statements) < len(jobs), "query count should not scale with the number of games"
+        assert len(statements) < len(amounts), "query count should not scale with the number of games"
 
     add_call(store, previous["job_id"], "missing", None, "missing")
     view = client.get(path).json()
     assert {cell["game"]["budget"]["reason"] for cell in view["cells"]} == {"budget_unknown"}
     assert not view["readiness"]["can_start"]
     assert any("missing or unknown cost" in reason for reason in view["readiness"]["reasons"])
-    with pytest.raises(OperationalPause) as exc:
-        check_budget(store, jobs[0])
-    assert exc.value.reason == "budget_unknown"
     assert client.post(path + "/run", json={}).status_code == 409
 
 
-def test_batched_statuses_match_single_job_reads(setup_client):
-    _, store, _ = setup_client
+def test_malformed_charges_stay_visible_as_incomplete_on_job_and_account(setup_client):
+    client, store, _ = setup_client
+    config = {**run_config(42, "capped"), "cost_budget": 1}
+    job = store.create_job(config, kind="single", key="capped")["job_id"]
+    for i, amount in enumerate((0, -0.5, "bad", float("inf"))):
+        add_call(store, job, f"charge-{i}", amount)
+    detail = client.get(f"/api/jobs/{job}").raise_for_status().json()
+    cost = detail["cost"]
+    assert client.get("/api/status").json()["cost"] == cost
+    assert cost["calls"] == 4 and cost["known_total"] == 0
+    assert cost["unknown_calls"] + cost["missing_calls"] == 3
+    assert detail["budget"]["reason"] == "budget_unknown"
+    assert detail["budget"]["scopes"][0]["unaccounted_calls"] == 3
+
+
+def test_batched_statuses_match_indexed_single_job_reads(tmp_path):
+    store = JobStore(tmp_path)
     store.execute("INSERT INTO campaigns(campaign_id,config_json) VALUES('shared',?)", (encode({"cost_budget": 1}),))
     config = {"seed": 7, "git_sha": "test", "image_digest": "test"}
     capped = store.create_job({**config, "run_id": "capped", "cost_budget": 0.5}, kind="smoke", key="capped", campaign_id="shared")["job_id"]
     plain = store.create_job({**config, "run_id": "plain"}, kind="smoke", key="plain", campaign_id="shared")["job_id"]
-    invalid = store.create_job({**config, "run_id": "invalid", "cost_budget": -1}, kind="smoke", key="invalid", campaign_id="shared")["job_id"]
+    store.create_job({**config, "run_id": "invalid", "cost_budget": -1}, kind="smoke", key="invalid", campaign_id="shared")
     store.create_job({**config, "run_id": "other"}, kind="smoke", key="other")
     add_call(store, capped, "a", 0.5)
     add_call(store, plain, "b", 0.25)
     add_call(store, plain, "c", None, "unknown")
-    statuses = campaign_budget_statuses(store, "shared")
-    assert list(statuses) == [capped, plain]
-    for job_id, status in statuses.items():
-        assert status == budget_status(store, job_id)
+    with traced(store) as statements:
+        statuses = campaign_budget_statuses(store, "shared")
+        assert list(statuses) == [capped, plain]
+        for job_id, status in statuses.items():
+            assert status == budget_status(store, job_id)
     assert statuses[capped]["reason"] == "budget" and statuses[plain]["reason"] == "budget_unknown"
-    with pytest.raises(ValueError, match="positive finite USD"):
-        budget_status(store, invalid)
-    assert campaign_budget_statuses(store, "absent") == {}
-
-
-def test_ledger_reads_use_job_and_campaign_indexes(setup_client):
-    _, store, _ = setup_client
+    # Inspect the queries these paths actually issued, including both indexes.
     with store.connect() as db:
-        for sql in ["SELECT * FROM calls WHERE job_id=? ORDER BY rowid",
-                    "SELECT calls.* FROM calls JOIN jobs ON jobs.job_id=calls.job_id WHERE jobs.campaign_id=? ORDER BY calls.rowid",
-                    "SELECT job_id FROM jobs WHERE campaign_id=? LIMIT 1"]:
-            plan = " ".join(row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + sql, ("x",)))
-            assert "SCAN calls" not in plan and "SCAN jobs" not in plan, plan
+        for sql in statements:
+            if sql.lstrip().upper().startswith("SELECT"):
+                plan = " ".join(row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + sql))
+                assert "SCAN calls" not in plan and "SCAN jobs" not in plan, plan

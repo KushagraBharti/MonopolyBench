@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 from typing import Any, Literal, TypedDict
 
-from monopoly_telemetry.execution_cost import execution_cost
+from monopoly_telemetry.execution_cost import execution_cost, reported_amount
 
 from .execution_policy import OperationalPause
 from .job_store import JobStore
@@ -31,26 +30,27 @@ def _limit(config_json: str) -> float | None:
     value = json.loads(config_json).get("cost_budget")
     if value is None:
         return None
-    try:
-        valid = type(value) in {int, float} and math.isfinite(value) and value > 0
-    except OverflowError:
-        valid = False
-    if not valid:
+    limit = reported_amount(value)
+    if not limit:
         raise ValueError("cost_budget must be a positive finite USD amount")
-    return float(value)
+    return limit
 
 
 def _scope(scope: Literal["job", "campaign"], limit: float,
            calls: list[sqlite3.Row]) -> BudgetScope:
-    settled = [call for call in calls if call["state"] != "intent"]
-    # Malformed ledger amounts are unaccounted, never usable reported charges.
-    accounted = [call for call in settled if type(call["total_cost"]) in {int, float}
-                 and math.isfinite(call["total_cost"]) and call["total_cost"] >= 0]
-    return {"scope": scope, "limit": limit,
-            # Preserve execution_cost's Python summation order, including tiny charges.
-            "known_total": sum(call["total_cost"] for call in accounted),
-            "unaccounted_calls": len(settled) - sum(call["cost_status"] == "known" for call in accounted),
-            "in_flight_calls": len(calls) - len(settled)}
+    amounts = []
+    in_flight = missing = 0
+    for call in calls:
+        if call["state"] == "intent":
+            in_flight += 1
+            continue
+        amount = reported_amount(call["total_cost"])
+        if amount is not None:
+            amounts.append(amount)
+        if amount is None or call["cost_status"] != "known":
+            missing += 1
+    return {"scope": scope, "limit": limit, "known_total": sum(amounts),
+            "unaccounted_calls": missing, "in_flight_calls": in_flight}
 
 
 _BUDGET_COLUMNS = "calls.job_id, calls.state, calls.total_cost, calls.cost_status"
@@ -109,7 +109,7 @@ _COST_COLUMNS = "calls.is_byok, calls.usage_cost, calls.upstream_cost, calls.tot
 
 def account_cost(db: sqlite3.Connection) -> dict[str, Any]:
     """The same totals as a full ledger export, without model and transport metadata."""
-    return execution_cost([dict(row) for row in db.execute(f"SELECT {_COST_COLUMNS} FROM calls ORDER BY rowid")])
+    return execution_cost(db.execute(f"SELECT {_COST_COLUMNS} FROM calls ORDER BY rowid"))
 
 
 def read_job_spending(
@@ -173,7 +173,7 @@ def read_job_spending(
             scopes.append(shared[job["campaign_id"]].copy())
         statuses[job_id] = _decide(scopes)
         if include_costs:
-            costs[job_id] = execution_cost([dict(row) for row in by_job[job_id]])
+            costs[job_id] = execution_cost(by_job[job_id])
     return statuses, costs
 
 

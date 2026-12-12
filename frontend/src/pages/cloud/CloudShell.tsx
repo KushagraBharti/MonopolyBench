@@ -1,9 +1,10 @@
 import { useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { LabLogo } from '@/components/LabLogo'
 import { getSeatColor } from '@/domain/monopoly/colors'
+import { parseBudget } from '@/domain/spend'
 import { cloudRequest } from '@/net/jobs'
 import type { CampaignTile } from '@contracts/cloud'
-import { cellStatus, errorText, modelInfo, parseBudget, type Tone } from './cloudUi'
+import { cellStatus, errorText, modelInfo, type Tone } from './cloudUi'
 import '../cloud.css'
 
 export type Section = 'dashboard' | 'games' | 'campaigns' | 'tests' | 'exports'
@@ -26,6 +27,21 @@ export function Shell({ children, section }: { children: ReactNode; section?: Se
   const { pathname } = window.location
   const current = section ?? sectionFor(pathname)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [logoutError, setLogoutError] = useState('')
+
+  async function logout() {
+    setLoggingOut(true)
+    setLogoutError('')
+    try {
+      await cloudRequest('/auth/logout', {})
+      window.location.assign('/login')
+    } catch (e) {
+      setLogoutError(errorText(e))
+      setLoggingOut(false)
+    }
+  }
+
   return <div className="cloud-shell">
     <a className="cb-skip" href="#cloud-main">Skip to content</a>
     <aside>
@@ -37,7 +53,8 @@ export function Shell({ children, section }: { children: ReactNode; section?: Se
         <nav aria-label="Main">
           {NAV.map(item => <a key={item.href} href={item.href} aria-current={item.section === current ? (pathname === item.href || (item.section === 'dashboard' && pathname === '/dashboard') ? 'page' : 'true') : undefined}>{item.label}</a>)}
         </nav>
-        <button className="cb-btn cb-btn-ghost cb-logout" onClick={() => void cloudRequest('/auth/logout', {}).then(() => window.location.assign('/login'))}>Log out</button>
+        <button className="cb-btn cb-btn-ghost cb-logout" disabled={loggingOut} onClick={logout}>{loggingOut ? 'Logging out…' : 'Log out'}</button>
+        {logoutError && <p className="cb-error" role="alert">Couldn’t log out. {logoutError}</p>}
       </div>
     </aside>
     <main id="cloud-main">{children}</main>
@@ -116,7 +133,7 @@ export function Facts({ rows }: { rows: [string, ReactNode][] }) {
 }
 
 /** Optional pause threshold on recorded spend. Explains that it is not a hard cap. */
-export function BudgetField({ value, onChange, scope = 'game' }: { value: string; onChange: (text: string) => void; scope?: 'game' | 'each game' | 'campaign' }) {
+export function BudgetField({ value, onChange, scope = 'game' }: { value: string; onChange: (text: string) => void; scope?: 'game' | 'campaign' }) {
   const id = useId()
   const { problem } = parseBudget(value)
   return <div className="cb-field">

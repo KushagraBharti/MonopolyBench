@@ -89,6 +89,7 @@ class Supervisor:
         live_campaigns = store.rows(f"SELECT job_id,campaign_id FROM jobs WHERE job_id IN ({','.join('?' * len(live))})",
                                     tuple(live)) if live else []
         campaign_active = Counter(row["campaign_id"] for row in live_campaigns if row["campaign_id"])
+        checked = bool(ready) and store.state("preflight", {}).get("passed") is True
         for job in ready:
             if job["job_id"] in self.children:
                 continue
@@ -97,7 +98,9 @@ class Supervisor:
             campaign_id = job["campaign_id"]
             if campaign_id and campaign_active[campaign_id] >= campaign_limits.get(campaign_id, 1):
                 continue
-            if job["status"] == "queued" and not store.state("preflight", {}).get("passed"):
+            # Resuming a paused queue entry also sets recovering. Only a game
+            # with an actual prior execution can proceed during boot preflight.
+            if not checked and (job["status"] == "queued" or job["started_at"] is None):
                 continue
             try:
                 with writer_lock(store.root / "runs" / job["run_id"] / ".writer.lock"):

@@ -5,11 +5,10 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
 from .paths import resolve_repo_root, resolve_repo_path
-from .schema_registry import get_schema_registry
+from .schema_registry import schema_validator
 
 
 SEED_REGISTRY_PATH = "contracts/research/monopoly_long_v1_seed_registry.json"
@@ -26,6 +25,17 @@ def load_seed_registry(path: Path | str | None = None) -> dict[str, Any]:
     payload = _read_json(resolve_repo_path(str(path)) if path is not None else resolve_repo_path(SEED_REGISTRY_PATH))
     validate_seed_registry(payload)
     return payload
+
+
+def reserved_seeds() -> set[int]:
+    """Nonzero v1 draws must exclude prior observations even on a fresh server."""
+    cohorts = load_seed_registry()["cohorts"].values()
+    history = _read_json(research_dir() / "seed_exclusions.json")
+    _validate_schema(history, f"{RESEARCH_SCHEMA_ID}#/$defs/seedExclusions")
+    reserved = {entry["seed"] for cohort in cohorts for entry in cohort["seeds"]}
+    reserved.update(seed for group in history["groups"].values() for seed in group)
+    reserved.add(0)
+    return reserved
 
 
 def load_model_roster_registry(path: Path | str | None = None) -> dict[str, Any]:
@@ -146,7 +156,7 @@ def get_model_roster(
 
 
 def _validate_schema(payload: dict[str, Any], schema_ref: str) -> None:
-    validator = Draft202012Validator({"$ref": schema_ref}, registry=get_schema_registry())
+    validator = schema_validator(schema_ref)
     try:
         validator.validate(payload)
     except ValidationError as error:

@@ -1,21 +1,13 @@
 import { create } from 'zustand'
+import type { RunStatusPlayer } from '@contracts/local'
 
 import type { Event, StateSnapshot } from '@/net/contracts'
+import type { DecisionSummary } from '@/net/decisions'
 import type { ConnectionStatus } from '@/net/ws'
 
 type ConnectionState = {
   status: ConnectionStatus
   lastError?: string
-}
-
-export type RunStatusPlayer = {
-  player_id: string
-  name: string
-  model_display_name: string
-  openrouter_model_id: string
-  reasoning?: {
-    effort?: string
-  }
 }
 
 export type RunStatus = {
@@ -25,7 +17,8 @@ export type RunStatus = {
   paused?: boolean
   connectedClients?: number
   players?: RunStatusPlayer[]
-  lastUpdatedAt?: number
+  error?: string
+  stopped?: boolean
 }
 
 export type UiState = {
@@ -51,10 +44,6 @@ export type StoreState = {
   inspectorTab: InspectorTab
   inspectorFocus: InspectorFocus
   llmIoSelectedDecisionId: string | null
-  llmIoSelectedAttempt: number | null
-  llmIoCompareMode: boolean
-  llmIoCompareAttemptA: number | null
-  llmIoCompareAttemptB: number | null
   stoppedRunId: string | null
   logResetId: number
   setStatus: (status: ConnectionStatus, error?: string) => void
@@ -66,10 +55,8 @@ export type StoreState = {
   setInspectorOpen: (open: boolean) => void
   setInspectorTab: (tab: InspectorTab) => void
   setInspectorFocus: (focus: InspectorFocus) => void
+  selectDecisionPage: (decisions: DecisionSummary[]) => void
   setLlmIoSelectedDecisionId: (decisionId: string | null) => void
-  setLlmIoSelectedAttempt: (attempt: number | null) => void
-  setLlmIoCompareMode: (enabled: boolean) => void
-  setLlmIoCompareAttempts: (attemptA: number | null, attemptB: number | null) => void
   resetLogs: (stoppedRunId?: string | null) => void
 }
 
@@ -83,10 +70,6 @@ const clearedView = {
   inspectorTab: 'snapshot' as const,
   inspectorFocus: null,
   llmIoSelectedDecisionId: null,
-  llmIoSelectedAttempt: null,
-  llmIoCompareMode: false,
-  llmIoCompareAttemptA: null,
-  llmIoCompareAttemptB: null,
 }
 
 export const useGameStore = create<StoreState>((set) => ({
@@ -125,7 +108,6 @@ export const useGameStore = create<StoreState>((set) => ({
       const nextRunStatus = {
         ...state.runStatus,
         ...status,
-        lastUpdatedAt: Date.now(),
       }
       const nextRunning = nextRunStatus.running
       const nextRunId = nextRunStatus.runId
@@ -145,11 +127,13 @@ export const useGameStore = create<StoreState>((set) => ({
     inspectorTab: inspectorFocus?.decisionId ? 'llm_io' : 'stream',
     llmIoSelectedDecisionId: inspectorFocus?.decisionId ?? null,
   }),
-  setLlmIoSelectedDecisionId: llmIoSelectedDecisionId => set({ llmIoSelectedDecisionId }),
-  setLlmIoSelectedAttempt: llmIoSelectedAttempt => set({ llmIoSelectedAttempt }),
-  setLlmIoCompareMode: llmIoCompareMode => set({ llmIoCompareMode }),
-  setLlmIoCompareAttempts: (llmIoCompareAttemptA, llmIoCompareAttemptB) =>
-    set({ llmIoCompareAttemptA, llmIoCompareAttemptB }),
+  // Inspect links can point beyond the current page. A delayed page must not
+  // replace an explicit link or a row the user is already reading.
+  selectDecisionPage: decisions => set(state => {
+    if (state.inspectorFocus?.decisionId || decisions.some(row => row.decision_id === state.llmIoSelectedDecisionId)) return state
+    return { llmIoSelectedDecisionId: decisions.at(-1)?.decision_id ?? null }
+  }),
+  setLlmIoSelectedDecisionId: llmIoSelectedDecisionId => set({ llmIoSelectedDecisionId, inspectorFocus: null }),
   // Cloud navigation clears presentation state without suppressing a revisited run.
   resetLogs: stoppedRunId => set(state => ({
     ...clearedView,

@@ -49,21 +49,22 @@ export type MicroRunDetail = {
   artifact_paths?: { result: string; summary: string; prompts: string[] }
 }
 
-export const fetchMicroScenarios = async (apiBase = getApiBaseUrl()) =>
+export const fetchMicroScenarios = async (apiBase = getApiBaseUrl(), signal?: AbortSignal) =>
   readJson<MicroCatalog | { scenarios: MicroCatalog['scenarios']; suite_ids?: undefined }>(
-    await fetch(`${apiBase}/micro/scenarios?view=cards`))
+    await fetch(`${apiBase}/micro/scenarios?view=cards`, { signal }))
 
-export const fetchMicroScenario = async (
-  scenarioId: string,
-  apiBase = getApiBaseUrl()
-): Promise<MicroScenario> =>
-  readJson(await fetch(`${apiBase}/micro/scenarios/${encodeURIComponent(scenarioId)}`))
+export async function fetchMicroScenario(id: string, signal: AbortSignal) {
+  const response = await fetch(`${getApiBaseUrl()}/micro/scenarios/${encodeURIComponent(id)}`, { signal })
+  const scenario = await readJson<MicroScenario>(response)
+  if (scenario.scenario_id !== id) throw new Error('The server returned a different scenario.')
+  return scenario
+}
 
-export const fetchMicroCatalog = async (apiBase = getApiBaseUrl()) => {
-  const { scenarios, suite_ids } = await fetchMicroScenarios(apiBase)
+export const fetchMicroCatalog = async (apiBase = getApiBaseUrl(), signal?: AbortSignal) => {
+  const { scenarios, suite_ids } = await fetchMicroScenarios(apiBase, signal)
   if (suite_ids) return { scenarios, suiteIds: suite_ids }
   // Older servers ignore the cards query and list suites separately.
-  const { suites } = await readJson<{ suites: MicroSuite[] }>(await fetch(`${apiBase}/micro/suites`))
+  const { suites } = await readJson<{ suites: MicroSuite[] }>(await fetch(`${apiBase}/micro/suites`, { signal }))
   return { scenarios, suiteIds: suites.map(suite => suite.suite_id) }
 }
 

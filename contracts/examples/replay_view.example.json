@@ -1,0 +1,31 @@
+{
+  "schema_version": "v1",
+  "replay_view_version": "replay_view_v1",
+  "run_id": "example",
+  "steps": [{
+    "step_index": 0, "event_type": "LLM_DECISION_REQUESTED", "turn_index": 0, "event_seq": 0,
+    "actor": { "kind": "ENGINE", "player_id": null },
+    "payload": { "decision_id": "example-dec-000000", "player_id": "p1", "decision_type": "BUY_OR_AUCTION_DECISION" },
+    "decision_id": "example-dec-000000", "checkpoint": "turn_0000.json"
+  }, {
+    "step_index": 1, "event_type": "LLM_DECISION_RESPONSE", "turn_index": 0, "event_seq": 1,
+    "actor": { "kind": "PLAYER", "player_id": "p1" },
+    "payload": { "decision_id": "example-dec-000000", "valid": true },
+    "decision_id": "example-dec-000000", "request_step": 0
+  }],
+  "snapshots": ["turn_0000.json"],
+  "flagged_steps": [0],
+  "trace": [],
+  "failures": [],
+  "queue": [{
+    "queue_item_id": "review-000000", "origin": "manual", "run_id": "example",
+    "decision_id": "example-dec-000000", "turn_index": 0, "event_seq": 1,
+    "reason_for_review": "user_selected_decision", "status": "unreviewed"
+  }],
+  "labeled_items": [],
+  "summary": {
+    "schema_version": "v1", "review_summary_version": "review_summary_v1",
+    "run_id": "example", "label_count": 0, "gold_label_count": 0, "by_label": {}, "by_reviewer": {}
+  },
+  "report": {}
+}

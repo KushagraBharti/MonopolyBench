@@ -5,11 +5,11 @@ import json
 from typing import Any
 from urllib.parse import urlparse
 
-import anyio
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import WebSocket
 
 from monopoly_arena.job_store import JobStore
 from .auth import Auth, COOKIE
+from .ws_protocol import stream_until_disconnect
 
 
 def _batch(store: JobStore, job: dict[str, Any], commit: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -174,26 +174,4 @@ async def live(websocket: WebSocket, job_id: str, store: JobStore, auth: Auth, h
             if batch["commit_seq"] > cursor:
                 await send(batch)
 
-    async def disconnected() -> None:
-        while True:
-            await websocket.receive_text()
-
-    tasks = [asyncio.create_task(stream()), asyncio.create_task(disconnected())]
-    try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
-    except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError, OSError, ValueError):
-        pass
-    finally:
-        # ASGI cancellation can arrive while a disconnect is already cleaning
-        # up. Finish releasing the shared tailer even under a cancelled scope.
-        with anyio.CancelScope(shield=True):
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await hub.unsubscribe(tailer, queue)
-            try:
-                await websocket.close()
-            except (RuntimeError, WebSocketDisconnect):
-                pass
+    await stream_until_disconnect(websocket, asyncio.create_task(stream()), lambda: hub.unsubscribe(tailer, queue))

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 from .cloud_campaign import freeze, planned_cells
 from .execution_policy import MAX_ACTIVE_GAMES
 from .job_store import JobStore, encode
-from .research_registry import load_seed_registry, research_dir, validate_campaign_config
+from .research_registry import research_dir, reserved_seeds, validate_campaign_config
 from .worker import build_identity
 
 if TYPE_CHECKING:
@@ -63,11 +63,10 @@ def prepare(store: JobStore, *, name: str, seed_blocks: int, concurrency: int, c
     campaign_id = "campaign-" + preparation_id
     identity = build_identity()
     entropy = os.urandom(32)
+    excluded = reserved_seeds()
     # Serialize reservations so concurrent preparations cannot select the same seed.
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        excluded = {r["seed"] for cohort in load_seed_registry()["cohorts"].values() for r in cohort.get("seeds", [])}
-        excluded.update(config["research_freeze"]["seed_draw"]["content"]["excluded_seeds"])
         excluded.update(r[0] for r in db.execute("SELECT seed FROM jobs UNION SELECT seed FROM cells"))
         for row in db.execute("SELECT value_json FROM account_state WHERE key LIKE 'campaign_preparation:%'"):
             excluded.update(json.loads(row[0])["config"]["seeds"])

@@ -12,7 +12,7 @@ from typing import Iterator, Any
 
 from monopoly_telemetry.writer_jsonl import atomic_write, read_jsonl_strict
 from .cloud_client import CloudClient
-from .execution_policy import OperationalPause, VERSION, data_root, storage_full
+from .execution_policy import OperationalPause, VERSION, data_root, matches_provider_mode, storage_full
 from .job_store import JobStore, encode
 from .journal import Journal, JournalRunFiles
 from .llm_runner import MAX_DECISIONS_PER_TURN, LlmRunner
@@ -59,8 +59,11 @@ async def play(store: JobStore, job_id: str, execution_id: str) -> None:
     import hashlib
     if hashlib.sha256(job["config_json"].encode()).hexdigest() != job["config_sha256"]:
         raise ValueError("Frozen job configuration hash mismatch")
-    if json.loads(job["config_json"]).get("execution_policy_version") != VERSION:
+    config = json.loads(job["config_json"])
+    if config.get("execution_policy_version") != VERSION:
         raise ValueError("Frozen job execution policy differs from current runner")
+    if "provider_mode" in config and not matches_provider_mode(config["provider_mode"]):
+        raise OperationalPause("provider_mode", "Worker provider mode differs from the reviewed game")
     frozen_path = store.root / "jobs" / job_id / "job.json"
     if not frozen_path.exists():
         atomic_write(frozen_path, encode(job).encode())
@@ -82,7 +85,7 @@ async def play(store: JobStore, job_id: str, execution_id: str) -> None:
         atomic_write(journal.directory / "pricing_start.json", encode(asdict(pricing)).encode())
         endpoints = {}
         from .response_policy import REFUSAL_FALLBACKS, policy_manifest
-        for player in json.loads(job["config_json"])["players"]:
+        for player in config["players"]:
             model = player["openrouter_model_id"]
             endpoints[model] = asdict(await client._get_json(path=f"/models/{model}/endpoints", auth_required=False))
             fallback = REFUSAL_FALLBACKS.get(model)

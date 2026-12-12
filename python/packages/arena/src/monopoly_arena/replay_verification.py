@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
@@ -11,7 +10,7 @@ from monopoly_engine.replay import iter_jsonl, load_jsonl
 from monopoly_telemetry import RunFiles, build_run_files
 from monopoly_telemetry.inventory import file_fingerprint, safe_path
 from monopoly_telemetry.run_files import read_json_object
-from monopoly_telemetry.writer_jsonl import read_jsonl_lenient, write_jsonl
+from monopoly_telemetry.writer_jsonl import decode_json, read_jsonl_lenient, write_jsonl
 
 
 REPLAY_REPORT_VERSION = "replay_report_v2"
@@ -71,11 +70,11 @@ def completed_run_exists(run_dir: Path) -> bool:
         "cost_report.json",
     ]
     try:
-        if not (run_dir / "state").is_dir():
+        if (run_dir / "operator_stop.json").exists() or not (run_dir / "state").is_dir():
             return False
         evidence: dict[str, dict[str, Any]] = {}
         for name in required:
-            value = json.loads((run_dir / name).read_text(encoding="utf-8"))
+            value = decode_json((run_dir / name).read_bytes())
             if not isinstance(value, (dict, list)) or not value:
                 return False
             if isinstance(value, dict):
@@ -101,7 +100,7 @@ def completed_run_exists(run_dir: Path) -> bool:
                 or summary.get("reason") != terminal["payload"].get("reason")
                 or summary.get("turn_count") != terminal.get("turn_index")):
             return False
-        terminal_snapshots = [json.loads(path.read_text(encoding="utf-8"))
+        terminal_snapshots = [decode_json(path.read_bytes())
                               for path in (run_dir / "state").glob(f"turn_{terminal['turn_index']:04d}*.json")]
         if not any(snapshot.get("phase") == "GAME_OVER" for snapshot in terminal_snapshots):
             return False
@@ -190,11 +189,39 @@ def _verify_rows(
     run_config = read_json_object(run_files.run_config_path)
     players = _replay_players(run_config)
     context = _replay_context(run_files, started_at, original_events, actions, run_config, players)
-    requested = [e.get("payload", {}).get("decision_id") for e in original_events
-                 if e.get("type") == "LLM_DECISION_REQUESTED"]
-    action_ids = [a.get("decision_id") for a in actions]
-    context["missing_actions"] = len(set(requested) - set(action_ids))
-    context["extra_actions"] = len(set(action_ids) - set(requested)) + len(action_ids) - len(set(action_ids))
+    requested = []
+    for index, event in enumerate(original_events):
+        if event.get("run_id") != run_files.run_id:
+            return _failed_reports(context, "Event run identity mismatch")
+        if not isinstance(event.get("type"), str):
+            return _failed_reports(context, f"events.jsonl record {index + 1}: invalid event type")
+        if event["type"] == "LLM_DECISION_REQUESTED":
+            decision_id = _event_decision_id(event)
+            if decision_id is None:
+                return _failed_reports(context, f"events.jsonl record {index + 1}: invalid payload.decision_id")
+            requested.append(decision_id)
+    action_ids = []
+    for index, action in enumerate(actions):
+        decision_id = action.get("decision_id")
+        if not isinstance(decision_id, str):
+            return _failed_reports(context, f"actions.jsonl record {index + 1}: invalid decision_id")
+        action_ids.append(decision_id)
+    stop_path = run_files.run_dir / "operator_stop.json"
+    operator_stop = None
+    if stop_path.exists():
+        try:
+            operator_stop = read_json_object(stop_path)
+        except (OSError, ValueError) as exc:
+            return _failed_reports(context, str(exc))
+        # A stop before play emits both GAME_STARTED and GAME_ENDED.
+        if operator_stop.get("event_count") != (0 if len(original_events) == 2 else len(original_events) - 1):
+            return _failed_reports(context, "Operator stop event count does not match the recorded stream")
+        if (len(original_events) >= 2 and original_events[-2].get("type") == "LLM_DECISION_REQUESTED"
+                and requested[:-1] == action_ids):
+            requested.pop()  # Only the final menu may be cancelled without an action.
+    requested_ids, applied_ids = set(requested), set(action_ids)
+    context["missing_actions"] = len(requested_ids - applied_ids)
+    context["extra_actions"] = len(applied_ids - requested_ids) + len(action_ids) - len(applied_ids)
     if context["missing_actions"] or context["extra_actions"]:
         return _failed_reports(context, "Decision/action identities do not reconcile")
     if [decision_id for decision_id, _ in resolved] != action_ids:
@@ -202,12 +229,9 @@ def _verify_rows(
     for (_, final_action), action in zip(resolved, actions):
         if final_action != action.get("action"):
             return _failed_reports(context, "Resolved decision/action payload mismatch")
-    for event in original_events:
-        if event.get("run_id") != run_files.run_id:
-            return _failed_reports(context, "Event run identity mismatch")
     if not original_events or original_events[-1].get("type") != "GAME_ENDED":
         return _failed_reports(context, "Missing terminal GAME_ENDED event")
-    if not actions:
+    if not actions and operator_stop is None:
         return _failed_reports(context, "actions.jsonl is empty or missing")
     if not isinstance(run_config.get("seed"), int):
         return _failed_reports(context, "run_config.json missing integer seed")
@@ -226,6 +250,7 @@ def _verify_rows(
             ts_step_ms=int(run_config.get("ts_step_ms", 250)),
             max_trade_exchanges=int(run_config.get("max_trade_exchanges", 20)),
             max_auction_actions=int(run_config.get("max_auction_actions", 200)),
+            operator_stop=operator_stop,
         )
     except ValueError as exc:
         return _failed_reports(
@@ -613,7 +638,7 @@ def _build_replay_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "actor": event.get("actor"),
             "payload": event.get("payload", {}),
             "decision_id": _event_decision_id(event),
-            "is_major": event.get("type") in MAJOR_EVENT_TYPES,
+            "is_major": str(event.get("type")) in MAJOR_EVENT_TYPES,
             "event": event,
         }
         for index, event in enumerate(events)
@@ -623,7 +648,7 @@ def _build_replay_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _build_replay_flags(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     flags: list[dict[str, Any]] = []
     for index, event in enumerate(events):
-        event_type = event.get("type")
+        event_type = str(event.get("type"))
         if event_type not in MAJOR_EVENT_TYPES:
             continue
         flags.append(
@@ -637,8 +662,8 @@ def _build_replay_flags(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "event_id": event.get("event_id"),
                 "event_type": event_type,
                 "decision_id": _event_decision_id(event),
-                "category": _flag_category(str(event_type)),
-                "severity": _flag_severity(str(event_type)),
+                "category": _flag_category(event_type),
+                "severity": _flag_severity(event_type),
                 "summary": _flag_summary(event),
             }
         )
