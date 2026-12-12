@@ -96,7 +96,8 @@ export function JobListPage({ kind }: { kind: ListKind }) {
   query.set('kind', kind); query.set('search', search); query.set('cursor', String(cursor))
   const { data, error, refresh } = usePoll<{ jobs: CloudJob[]; next_cursor: number | null }>(`/jobs?${query}`)
   const { data: status, refresh: refreshStatus } = usePoll<CloudStatus>('/status')
-  const { data: campaigns } = usePoll<Pick<CloudCampaign, 'campaign_id' | 'display_name'>[]>('/campaigns?summary=true')
+  const { data: campaigns } = usePoll<Pick<CloudCampaign, 'campaign_id' | 'display_name'>[]>(
+    data?.jobs.some(job => job.campaign_id) ? '/campaigns?summary=true' : null)
   const campaignNames = new Map((campaigns ?? []).map(c => [c.campaign_id, campaignName(c)]))
   const [actionError, setActionError] = useState('')
   return <Shell section={kind === 'smoke' ? 'tests' : 'games'}>

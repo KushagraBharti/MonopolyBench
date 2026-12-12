@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CLOUD_API, cloudRequest, type CampaignCell, type CloudCampaign, type CloudExport, type CloudJob } from '@/net/jobs'
-import type { ResumeAllResult } from '@contracts/cloud'
+import type { CampaignTile, ResumeAllResult } from '@contracts/cloud'
 
 /** Bulk recovery never overrides manual holds; retain the server's reasons in the UI. */
 export async function retryEligibleGames(): Promise<string> {
@@ -14,12 +14,13 @@ export async function retryEligibleGames(): Promise<string> {
 }
 
 /** Polls a cloud endpoint. `replace` accepts a mutation response and discards older in-flight polls. */
-export function usePoll<T>(path: string) {
+export function usePoll<T>(path: string | null) {
   const [data, setData] = useState<T | null>(null)
   const [error, setError] = useState('')
   const [nonce, setNonce] = useState(0)
   const generation = useRef(0)
   useEffect(() => {
+    if (!path) return
     let active = true
     let timer: ReturnType<typeof setTimeout>
     const load = async () => {
@@ -80,10 +81,11 @@ export function jobStatus(status: string | null | undefined): [string, Tone] {
 }
 
 /** A cell's game status. The embedded game is the freshest source when the server sends it. */
-export function cellJobStatus(cell: CampaignCell) {
+type Tile = CampaignTile & Pick<CampaignCell, 'game'>
+export function cellJobStatus(cell: Tile) {
   return cell.game?.status ?? (cell.job_id ? cell.job_status : cell.status === 'cancelled' ? 'cancelled' : null)
 }
-export function cellJobId(cell: CampaignCell) {
+export function cellJobId(cell: Tile) {
   return cell.game?.job_id ?? cell.job_id
 }
 
@@ -94,12 +96,12 @@ export function waitingText(status: string | null | undefined) {
   return 'Board appears after the first saved move.'
 }
 
-export function cellStatus(cell: CampaignCell): [string, Tone] {
+export function cellStatus(cell: Tile): [string, Tone] {
   if (!cellJobId(cell) && cell.not_started_reason === 'code_identity_mismatch') return ['Blocked: code changed', 'bad']
   return jobStatus(cellJobStatus(cell))
 }
 
-export function campaignStatus(campaign: CloudCampaign): [string, Tone] {
+export function campaignStatus(campaign: Pick<CloudCampaign, 'status' | 'readiness'> & { cells: Tile[] }): [string, Tone] {
   const counts = cellCounts(campaign.cells)
   if (campaign.status === 'draft') return ['Draft file', 'idle']
   if (campaign.status === 'done') return counts.stopped ? ['Done, some stopped', 'warn'] : ['Finished', 'done']
@@ -111,7 +113,7 @@ export function campaignStatus(campaign: CloudCampaign): [string, Tone] {
 }
 
 /** Finished means completed. Stopped means failed or cancelled. Waiting means a game exists but hasn't got a slot yet. */
-export function cellCounts(cells: CampaignCell[]) {
+export function cellCounts(cells: Tile[]) {
   const counts = { total: cells.length, finished: 0, playing: 0, paused: 0, waiting: 0, notStarted: 0, stopped: 0, active: 0, done: false }
   for (const cell of cells) {
     const status = cellJobStatus(cell)
@@ -136,7 +138,7 @@ export function playerModels(config: { players: { player_id: string; openrouter_
   return Object.fromEntries(config.players.map(p => [p.player_id, p.openrouter_model_id]))
 }
 
-export function jobTitle(job: CloudJob) {
+export function jobTitle(job: Pick<CloudJob, 'kind' | 'cell_index'>) {
   if (job.kind === 'smoke') return 'Model test'
   if (job.kind === 'single') return 'Single game'
   return typeof job.cell_index === 'number' ? `Campaign game ${job.cell_index + 1}` : 'Campaign game'

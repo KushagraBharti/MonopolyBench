@@ -42,6 +42,51 @@
         "run_kind": {"enum": ["single", "smoke", "campaign", null]}
       }
     },
+    "campaignCard": {
+      "type": "object", "additionalProperties": false,
+      "required": ["campaign_id", "display_name", "status", "cells"],
+      "properties": {
+        "campaign_id": {"type": "string"}, "display_name": {"type": "string"}, "status": {"type": "string"},
+        "readiness": {"$ref": "#/$defs/campaignReadiness"},
+        "cells": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["cell_index", "execution_rank", "job_id", "job_status", "status", "not_started_reason"],
+          "properties": {
+            "cell_index": {"type": "integer"}, "execution_rank": {"type": "integer"},
+            "job_id": {"type": ["string","null"]}, "job_status": {"type": ["string","null"]},
+            "status": {"type": "string"}, "not_started_reason": {"type": ["string","null"]}
+          }
+        }}
+      }
+    },
+    "campaignCards": {
+      "type": "object", "required": ["campaigns", "preflight"],
+      "properties": {
+        "campaigns": {"type": "array", "items": {"$ref": "#/$defs/campaignCard"}},
+        "preflight": {"$ref": "#/$defs/dashboard/properties/status/properties/preflight"}
+      }
+    },
+    "dashboardCards": {
+      "type": "object", "required": ["totals", "activity", "recent_jobs", "recent_campaigns", "recent_exports", "status"],
+      "properties": {
+        "totals": {"$ref": "#/$defs/dashboard/properties/totals"},
+        "activity": {"$ref": "#/$defs/dashboard/properties/activity"},
+        "status": {"$ref": "#/$defs/dashboard/properties/status"},
+        "recent_exports": {"$ref": "#/$defs/dashboard/properties/recent_exports"},
+        "recent_campaigns": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/campaignCard"}},
+        "recent_jobs": {"type": "array", "maxItems": 6, "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["job_id","kind","status","created_at","export_status","cell_index","turn_index","models","campaign_name"],
+          "properties": {
+            "job_id": {"type": "string"}, "kind": {"$ref": "#/$defs/job/properties/kind"},
+            "status": {"$ref": "#/$defs/job/properties/status"}, "created_at": {"type": "number"},
+            "export_status": {"type": ["string","null"]}, "cell_index": {"type": ["integer","null"]},
+            "turn_index": {"type": ["integer","null"]}, "campaign_name": {"type": ["string","null"]},
+            "models": {"type": "array", "items": {"type": "string"}}
+          }
+        }}
+      }
+    },
     "dashboard": {
       "type": "object",
       "required": ["totals", "activity", "recent_jobs", "recent_campaigns", "recent_exports", "status"],

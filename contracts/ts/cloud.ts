@@ -90,6 +90,22 @@ export interface CloudDashboard {
   recent_exports: CloudExport[]
   status: { active_workers: number; account_stop: unknown; drain: boolean; free_disk: number; preflight: CloudPreflightState | null }
 }
+/** List views carry tile state only. Controls and boards come from detail responses. */
+export type CampaignTile = Pick<CampaignCell, 'cell_index' | 'execution_rank' | 'job_id' | 'job_status' | 'status' | 'not_started_reason'>
+export interface CampaignCard extends Pick<CloudCampaign, 'campaign_id' | 'status' | 'readiness'> {
+  display_name: string
+  cells: CampaignTile[]
+}
+export interface CampaignCards {
+  campaigns: CampaignCard[]
+  preflight: CloudPreflightState | null
+}
+export interface DashboardCards extends Omit<CloudDashboard, 'recent_jobs' | 'recent_campaigns'> {
+  recent_campaigns: CampaignCard[]
+  recent_jobs: (Pick<CloudJob, 'job_id' | 'kind' | 'status' | 'created_at' | 'cell_index' | 'export_status'> & {
+    campaign_name: string | null; turn_index: number | null; models: string[]
+  })[]
+}
 /** POST /api/campaigns/prepare: persisted seed draw, no games or provider calls. */
 export interface CampaignPrepareRequest { name: string; seed_blocks: number; concurrency: number; cost_budget?: number | null }
 export interface CampaignPreparation {

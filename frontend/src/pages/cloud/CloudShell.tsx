@@ -1,7 +1,8 @@
 import { useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { LabLogo } from '@/components/LabLogo'
 import { getSeatColor } from '@/domain/monopoly/colors'
-import { cloudRequest, type CampaignCell } from '@/net/jobs'
+import { cloudRequest } from '@/net/jobs'
+import type { CampaignTile } from '@contracts/cloud'
 import { cellStatus, errorText, modelInfo, parseBudget, type Tone } from './cloudUi'
 import '../cloud.css'
 
@@ -63,7 +64,7 @@ export function SeatTokens({ models, labelled = false }: { models: string[]; lab
 }
 
 /** One tile per game, like the property squares along a board edge. */
-export function GameTiles({ cells }: { cells: CampaignCell[] }) {
+export function GameTiles({ cells }: { cells: CampaignTile[] }) {
   const ordered = [...cells].sort((a, b) => a.execution_rank - b.execution_rank)
   return <ol className="cb-tiles" aria-hidden="true">
     {ordered.map(cell => <li key={cell.cell_index} data-tone={cellStatus(cell)[1]} />)}

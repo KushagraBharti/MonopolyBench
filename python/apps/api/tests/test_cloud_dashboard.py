@@ -78,3 +78,42 @@ def test_dashboard_remains_session_protected_and_export_token_scope_stays_narrow
     assert client.get("/api/dashboard", headers=bearer).status_code == 401
     assert client.get("/api/exports", headers=bearer).status_code == 200
     assert client.post("/api/campaigns/prepare", json={"name": "No session"}, headers=bearer).status_code == 401
+
+
+def test_cards_match_full_views_without_loading_games_or_ledgers(setup_client):
+    from test_campaign_budget_queries import traced
+    from monopoly_arena.journal import Journal
+
+    client, store, _ = setup_client
+    saved = save(client, prepare(client)).json()
+    path = f"/api/campaigns/{saved['campaign_id']}"
+    frozen = client.get("/api/campaigns?view=cards").json()
+    assert frozen["campaigns"][0]["readiness"] == saved["readiness"]
+    assert frozen["preflight"]["passed"]
+    assert client.post(path + "/run", json={}).is_success
+    job = store.rows("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 1")[0]
+    journal = Journal(store, job["job_id"], store.claim(job["job_id"]))
+    with journal.transition("advance", snapshot={"run_id": job["run_id"], "turn_index": 23}):
+        pass
+    full = client.get("/api/dashboard").json()
+    with traced(store) as statements:
+        cards = client.get("/api/dashboard?view=cards").json()
+        listing = client.get("/api/campaigns?view=cards").json()
+    assert not any("FROM calls" in sql for sql in statements)
+    validate(cards, "dashboardCards")
+    validate(listing, "campaignCards")
+    assert cards["activity"] == full["activity"]
+    assert cards["totals"] == full["totals"]
+    assert cards["recent_campaigns"] == listing["campaigns"][:1]
+    assert [c["campaign_id"] for c in listing["campaigns"]] == [c["campaign_id"] for c in client.get("/api/campaigns").json()]
+    for row, detail in zip(cards["recent_jobs"], full["recent_jobs"], strict=True):
+        assert row["job_id"] == detail["job_id"] and row["status"] == detail["status"]
+        assert row["campaign_name"] == saved["display_name"]
+        assert row["turn_index"] == (23 if row["job_id"] == job["job_id"] else None)
+        assert row["models"] == [p["openrouter_model_id"] for p in detail["config"]["players"]]
+    for cell, detail in zip(cards["recent_campaigns"][0]["cells"], full["recent_campaigns"][0]["cells"], strict=True):
+        assert cell["job_status"] == detail["game"]["status"]
+        assert cell["cell_index"] == detail["cell_index"]
+    store.pause(job["job_id"], "operator")
+    assert client.get("/api/dashboard?view=cards").json()["activity"]["paused"] == 1
+    assert client.get(path).json()["cells"][0]["game"]["snapshot"]

@@ -255,8 +255,24 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             raise HTTPException(400, "Invalid campaign id")
         return resolve_repo_root() / "campaigns" / f"{campaign_id}.json"
 
+    def connection_summary():
+        report = store.state("preflight")
+        return {key: report[key] for key in ("passed", "created_at") if key in report} if report else None
+
+    def campaign_card(row: dict):
+        # The lists need tile state, not the game, its controls or its ledger.
+        key = row["campaign_id"]
+        cells = [] if row["status"] == "draft" else store.rows("""SELECT c.cell_index,c.execution_rank,c.status,c.job_id,c.not_started_reason,
+            j.status AS job_status FROM cells c LEFT JOIN jobs j ON c.job_id=j.job_id
+            WHERE c.campaign_id=? ORDER BY c.execution_rank""", (key,))
+        card = {"campaign_id": key, "status": row["status"], "cells": cells,
+                "display_name": json.loads(row["config_json"]).get("study_label") or key}
+        if row["status"] == "frozen" or (row["status"] != "running" and any(not c["job_id"] for c in cells)):
+            card["readiness"] = readiness(store, row)
+        return card
+
     @app.get("/api/campaigns")
-    def campaigns(summary: bool = False):
+    def campaigns(summary: bool = False, view: str = ""):
         frozen = {row["campaign_id"]: row for row in store.rows("SELECT * FROM campaigns")}
         for path in (resolve_repo_root() / "campaigns").glob("*.json"):
             config = json.loads(path.read_text())
@@ -266,6 +282,8 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             return [{"campaign_id": key, "status": row["status"],
                      "display_name": json.loads(row["config_json"]).get("study_label") or key}
                     for key, row in frozen.items()]
+        if view == "cards":
+            return {"campaigns": [campaign_card(row) for row in frozen.values()], "preflight": connection_summary()}
         return [campaign(campaign_id) for campaign_id in frozen]
 
     @app.post("/api/campaigns/prepare")
@@ -354,14 +372,14 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
     def exports():
         return export_entries()
 
-    def export_entries(campaign_id: str | None = None):
+    def export_entries(campaign_id: str | None = None, limit: int = -1):
         rows = store.rows("""SELECT exports.*,jobs.kind AS job_kind,jobs.run_id,jobs.cell_index,
             COALESCE(jobs.campaign_id,CASE WHEN exports.scope='campaign' THEN exports.scope_id END) AS campaign_id,
             campaigns.config_json AS campaign_config_json
             FROM exports LEFT JOIN jobs ON exports.scope='job' AND exports.scope_id=jobs.job_id
             LEFT JOIN campaigns ON campaigns.campaign_id=COALESCE(jobs.campaign_id,CASE WHEN exports.scope='campaign' THEN exports.scope_id END)
             WHERE (? IS NULL OR (exports.scope='campaign' AND exports.scope_id=?))
-            ORDER BY exports.created_at DESC,exports.export_id DESC""", (campaign_id, campaign_id))
+            ORDER BY exports.created_at DESC,exports.export_id DESC LIMIT ?""", (campaign_id, campaign_id, limit))
         for row in rows:
             config_json = row.pop("campaign_config_json")
             campaign_name = json.loads(config_json).get("study_label") if config_json else None
@@ -380,8 +398,22 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             row["download_url"] = "/api/exports/" + row["export_id"] + "/download"
         return rows
 
+    def recent_job_cards():
+        rows = store.rows("""SELECT j.job_id,j.kind,j.cell_index,j.status,j.created_at,j.export_status,j.config_json,
+            c.config_json AS campaign_config, j.campaign_id,
+            (SELECT snapshot_path FROM commits WHERE job_id=j.job_id ORDER BY commit_seq DESC LIMIT 1) AS snapshot_path
+            FROM jobs j LEFT JOIN campaigns c ON c.campaign_id=j.campaign_id
+            WHERE j.archived=0 ORDER BY j.created_at DESC,j.job_id DESC LIMIT 6""")
+        for row in rows:
+            path = row.pop("snapshot_path")
+            row["turn_index"] = json.loads((store.root / path).read_bytes())["turn_index"] if path else None
+            row["models"] = [p["openrouter_model_id"] for p in json.loads(row.pop("config_json"))["players"]]
+            campaign_id = row.pop("campaign_id")
+            row["campaign_name"] = json.loads(row.pop("campaign_config") or "{}").get("study_label") or campaign_id
+        return rows
+
     @app.get("/api/dashboard")
-    def dashboard():
+    def dashboard(view: str = ""):
         groups = store.rows("SELECT kind,status,COUNT(*) AS count FROM jobs WHERE archived=0 GROUP BY kind,status")
         totals = {"games": sum(g["count"] for g in groups if g["kind"] == "single"),
                   "tests": sum(g["count"] for g in groups if g["kind"] == "smoke"),
@@ -389,17 +421,20 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
                   "exports": store.rows("SELECT COUNT(*) AS count FROM exports")[0]["count"]}
         activity = {name: sum(g["count"] for g in groups if g["status"] == name)
                     for name in ("running", "queued", "paused", "finalizing", "recovering")}
-        recent_jobs = store.rows("SELECT job_id FROM jobs WHERE archived=0 ORDER BY created_at DESC,job_id DESC LIMIT 6")
-        recent_campaigns = store.rows("SELECT campaign_id FROM campaigns ORDER BY frozen_at DESC,campaign_id DESC LIMIT 4")
-        preflight_report = store.state("preflight")
-        connection = {key: preflight_report[key] for key in ("passed", "created_at") if key in preflight_report} if preflight_report else None
+        recent_campaigns = store.rows("SELECT * FROM campaigns ORDER BY frozen_at DESC,campaign_id DESC LIMIT 4")
+        if view == "cards":
+            jobs_view = recent_job_cards()
+            campaigns_view = [campaign_card(row) for row in recent_campaigns]
+        else:
+            jobs_view = [detail(row["job_id"]) for row in store.rows(
+                "SELECT job_id FROM jobs WHERE archived=0 ORDER BY created_at DESC,job_id DESC LIMIT 6")]
+            campaigns_view = [campaign(row["campaign_id"]) for row in recent_campaigns]
         return {"totals": totals, "activity": activity,
-                "recent_jobs": [detail(row["job_id"]) for row in recent_jobs],
-                "recent_campaigns": [campaign(row["campaign_id"]) for row in recent_campaigns],
-                "recent_exports": export_entries()[:6],
+                "recent_jobs": jobs_view, "recent_campaigns": campaigns_view,
+                "recent_exports": export_entries(limit=6),
                 "status": {"active_workers": activity["running"], "account_stop": store.state("account_stop"),
                            "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free,
-                           "preflight": connection}}
+                           "preflight": connection_summary()}}
 
     @app.get("/api/exports/{export_id}/download")
     def download(export_id: str):

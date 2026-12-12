@@ -1,5 +1,6 @@
 import { useRef, useState, type ReactNode } from 'react'
-import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob, type CloudStatus } from '@/net/jobs'
+import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob } from '@/net/jobs'
+import type { CampaignCards } from '@contracts/cloud'
 import { Board } from '@/components/board/Board'
 import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill } from './CloudShell'
 import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, money, needsConnectionCheck, newestFirst, playerModels, settingsLine, usePoll, waitingText, when } from './cloudUi'
@@ -10,9 +11,8 @@ export function CampaignsRoute() {
 }
 
 function CampaignListPage() {
-  const { data, error } = usePoll<CloudCampaign[]>('/campaigns')
-  const { data: status, refresh: refreshStatus } = usePoll<CloudStatus>('/status')
-  const campaigns = (data ?? []).map(c => ({ ...c, cells: c.cells ?? [] }))
+  const { data, error, refresh } = usePoll<CampaignCards>('/campaigns?view=cards')
+  const campaigns = data?.campaigns ?? []
   const saved = campaigns.filter(c => c.status !== 'draft')
   const drafts = campaigns.filter(c => c.status === 'draft')
   return <Shell>
@@ -21,7 +21,8 @@ function CampaignListPage() {
         <div><h1>Campaigns</h1><p>A campaign is a planned set of research games, saved before anything is played.</p></div>
         <a className="cb-btn cb-btn-primary" href="/campaigns/new">Create campaign</a>
       </header>
-      {status && !status.preflight?.passed ? <Notice tone="warn" title="Model connections need a check"><p>The latest model connection check hasn’t passed. Campaigns can’t be saved or started until a check passes on the current code.</p><CheckConnections onDone={() => refreshStatus()} /></Notice> : null}
+      {data && !data.preflight?.passed ? <Notice tone="warn" title="Model connections need a check"><p>The latest model connection check hasn’t passed. Campaigns can’t be saved or started until a check passes on the current code.</p><CheckConnections onDone={refresh} /></Notice> : null}
+      {!data && !error ? <p role="status">Loading campaigns…</p> : null}
       {error ? <p className="cb-error" role="alert">{error}</p> : null}
       {data && saved.length === 0 ? <div className="cb-empty"><h2>No saved campaigns yet</h2><p>Create one to choose how many games to play. You’ll review it before saving, and games only start when you say so.</p><a className="cb-btn cb-btn-primary" href="/campaigns/new">Create campaign</a></div> : null}
       <div className="cb-campaign-grid">
@@ -36,7 +37,7 @@ function CampaignListPage() {
   </Shell>
 }
 
-function CampaignCard({ campaign }: { campaign: CloudCampaign }) {
+function CampaignCard({ campaign }: { campaign: CampaignCards['campaigns'][number] }) {
   const [label, tone] = campaignStatus(campaign)
   const counts = cellCounts(campaign.cells)
   const href = `/campaigns/${encodeURIComponent(campaign.campaign_id)}`
