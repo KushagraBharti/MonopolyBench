@@ -281,7 +281,7 @@ export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jo
   const setCompareAttempts = useGameStore((state) => state.setLlmIoCompareAttempts);
 
   const [decisions, setDecisions] = useState<DecisionSummary[]>([]);
-  const [bundle, setBundle] = useState<DecisionBundle | null>(null);
+  const [bundle, setBundle] = useState<{ runId: string; jobId?: string; data: DecisionBundle } | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
   const [bundleError, setBundleError] = useState<string | null>(null);
   const [loadingDecisions, setLoadingDecisions] = useState(false);
@@ -290,7 +290,13 @@ export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jo
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const selectedDecisionRef = useRef<string | null>(selectedDecisionId);
-  const activeBundle = selectedDecisionId ? bundle : null;
+  const activeBundle = bundle && bundle.runId === runId && bundle.jobId === jobId &&
+    bundle.data.decision_id === selectedDecisionId ? bundle.data : null;
+  const selectedRow = useRef<HTMLButtonElement>(null);
+  const hasRows = decisions.length > 0;
+  useEffect(() => {
+    selectedRow.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedDecisionId, hasRows]);
 
   const playerNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -345,7 +351,7 @@ export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jo
     fetchDecisionBundle(runId, selectedDecisionId, jobId)
       .then((data) => {
         if (!active) return;
-        setBundle(data);
+        setBundle({ runId, jobId, data });
       })
       .catch((err) => {
         if (!active) return;
@@ -450,6 +456,8 @@ export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jo
     return (
       <button
         key={entry.decision_id}
+        ref={isSelected ? selectedRow : undefined}
+        aria-pressed={isSelected}
         type="button"
         onClick={() => setSelectedDecisionId(entry.decision_id)}
         className={cn(
@@ -509,12 +517,13 @@ export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jo
           {copyNotice}
         </div>
       )}
-      <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)_minmax(0,1fr)] gap-3 h-full min-h-0">
+      <div className="grid grid-cols-1 grid-rows-[minmax(145px,35%)_minmax(0,1fr)] lg:grid-rows-1 lg:grid-cols-[240px_minmax(0,1fr)_minmax(0,1fr)] gap-3 h-full min-h-0">
         <div className="border border-black/15 bg-white rounded-[2px] flex flex-col min-h-0">
           <div className="px-2 py-2 border-b border-black/10 bg-neo-bg/60">
             <div className="text-[10px] font-black uppercase tracking-wider">Decisions</div>
             <input
               value={search}
+              aria-label="Search decisions"
               onChange={(event) => setSearch(event.target.value)}
               placeholder="Search..."
               className="mt-2 w-full border border-black/20 rounded-[2px] px-2 py-1 text-[11px] font-mono bg-white focus:outline-none focus:border-black/40"
@@ -541,7 +550,7 @@ export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jo
           <div className="border border-black/15 bg-white rounded-[2px]">
             <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-2 border-b border-black/10 bg-neo-bg/60">
               <div className="flex items-center gap-2">
-                <span className="text-[10px] font-black uppercase">LLM I/O</span>
+                <span className="text-[10px] font-black uppercase">LLM I/O {selectedDecisionId && `#${selectedDecisionId.slice(-6)}`}</span>
                 {activeBundle?.summary?.decision_type && (
                   <NeoBadge variant="neutral" className="text-[8px] py-0 px-1">
                     {activeBundle.summary.decision_type}
@@ -624,13 +633,13 @@ export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jo
           )}
 
           {activeBundle && !compareMode && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 flex-1 min-h-0">
-              <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1 brutal-scroll">
+            <div key={activeBundle.decision_id} className="grid grid-cols-1 overflow-y-auto lg:overflow-hidden lg:grid-cols-2 gap-3 flex-1 min-h-0">
+              <div className="flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto pr-1 brutal-scroll">
                 <ArtifactSection title="System Prompt" value={leftSystem} onCopied={setCopyNotice} />
                 <ArtifactSection title="Input Payload" value={leftPayload} onCopied={setCopyNotice} />
                 <ArtifactSection title="Tools Schema" value={leftTools} onCopied={setCopyNotice} />
               </div>
-              <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1 brutal-scroll">
+              <div className="flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto pr-1 brutal-scroll">
                 <ArtifactSection title="Raw Response" value={rightResponse} onCopied={setCopyNotice} />
                 <ArtifactSection title="Parsed Tool Call" value={rightParsed} onCopied={setCopyNotice} />
                 <ArtifactSection title="Validation Errors" value={rightErrors} onCopied={setCopyNotice} />

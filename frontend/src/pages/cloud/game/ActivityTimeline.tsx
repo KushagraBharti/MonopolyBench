@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { Event } from '@/net/contracts'
 import { fetchDecisionBundle, type DecisionAttempt, type DecisionBundle } from '@/net/decisions'
+import { hasFinalAction } from '@/domain/decisionOutcome'
 import { LabLogo } from '@/components/LabLogo'
 import { getGroupColor } from '@/domain/monopoly/colors'
 import { BOARD_TILES_BY_INDEX, SPACE_INDEX_BY_KEY, getSpaceName } from '@/domain/monopoly/constants'
@@ -30,29 +31,6 @@ const FILTERS: { value: ActivityFilter; label: string }[] = [
   { value: 'moves', label: 'Moves' },
 ]
 const NEAR_BOTTOM_PX = 48
-
-// A decision bundle is immutable only once the canonical record says it resolved with a
-// final action. Only those are cached (per job and decision, least recently used first out);
-// provisional, incomplete or failed loads always refetch.
-const BUNDLE_CACHE_LIMIT = 128
-const resolvedBundles = new Map<string, DecisionBundle>()
-const isResolved = (bundle: DecisionBundle) =>
-  bundle.summary?.phase === 'decision_resolved' && bundle.final_action !== null && bundle.final_action !== undefined
-async function loadBundle(runId: string, jobId: string, decisionId: string): Promise<DecisionBundle> {
-  const key = `${jobId}/${decisionId}`
-  const cached = resolvedBundles.get(key)
-  if (cached) {
-    resolvedBundles.delete(key)
-    resolvedBundles.set(key, cached)
-    return cached
-  }
-  const bundle = await fetchDecisionBundle(runId, decisionId, jobId)
-  if (isResolved(bundle)) {
-    resolvedBundles.set(key, bundle)
-    if (resolvedBundles.size > BUNDLE_CACHE_LIMIT) resolvedBundles.delete(resolvedBundles.keys().next().value!)
-  }
-  return bundle
-}
 
 const spaceColor = (index: number | null) => {
   if (index === null) return null
@@ -113,7 +91,7 @@ function DecisionDetails({ runId, jobId, decisionId, revision, seat, onOpenDecis
   const [result, setResult] = useState<{ key: string; nonce: number; bundle?: DecisionBundle; error?: string } | null>(null)
   useEffect(() => {
     let active = true
-    loadBundle(runId, jobId, decisionId).then(
+    fetchDecisionBundle(runId, decisionId, jobId).then(
       bundle => { if (active) setResult({ key, nonce, bundle }) },
       error => { if (active) setResult({ key, nonce, error: error instanceof Error ? error.message : 'Could not load this decision.' }) },
     )
@@ -134,7 +112,7 @@ function DecisionDetails({ runId, jobId, decisionId, revision, seat, onOpenDecis
     <p className="mba-outcome" data-tone={view.defaultActionApplied ? 'warn' : undefined}>{view.outcome}</p>
     {view.finalAction ? <p>Applied action: <strong>{humanize(view.finalAction)}</strong>{view.defaultActionApplied ? ' (engine default)' : ''}</p> : null}
     {!current ? <p className="mba-quiet" role="status">Updating…</p>
-      : !isResolved(bundle) ? <p className="mba-quiet">This record is not final yet. <button type="button" className="mba-link" onClick={() => setNonce(n => n + 1)}>Refresh</button></p> : null}
+      : !hasFinalAction(bundle) ? <p className="mba-quiet">This record is not final yet. <button type="button" className="mba-link" onClick={() => setNonce(n => n + 1)}>Refresh</button></p> : null}
     <ol className="mba-attempts">{view.attempts.map(a => {
       const record = records.get(a.index)
       return <li key={a.index}>

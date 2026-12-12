@@ -1,5 +1,6 @@
 import { getApiBaseUrl } from '@/net/ws';
 import { cloudRequest } from '@/net/jobs';
+import { hasFinalAction } from '@/domain/decisionOutcome';
 
 export type DecisionSummary = {
   decision_id: string;
@@ -63,12 +64,26 @@ export const fetchDecisionList = async (
   return data.decisions ?? [];
 };
 
+// Only resolved cloud decisions are immutable. The inspector and timeline
+// share these records, never provisional attempts or failed requests.
+const resolvedBundles = new Map<string, DecisionBundle>();
+
 export const fetchDecisionBundle = async (
   runId: string,
   decisionId: string,
   jobId?: string
 ): Promise<DecisionBundle> => {
-  if (jobId) return cloudRequest(`/jobs/${encodeURIComponent(jobId)}/decisions/${encodeURIComponent(decisionId)}`);
+  if (jobId) {
+    const path = `/jobs/${encodeURIComponent(jobId)}/decisions/${encodeURIComponent(decisionId)}`;
+    const bundle = resolvedBundles.get(path) ?? await cloudRequest<DecisionBundle>(path);
+    if (bundle.decision_id !== decisionId) throw new Error('The server returned a different decision.');
+    if (hasFinalAction(bundle)) {
+      resolvedBundles.delete(path);
+      resolvedBundles.set(path, bundle);
+      if (resolvedBundles.size > 128) resolvedBundles.delete(resolvedBundles.keys().next().value!);
+    }
+    return bundle;
+  }
   const base = getApiBaseUrl();
   const res = await fetch(
     `${base}/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(decisionId)}`

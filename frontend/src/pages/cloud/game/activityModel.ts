@@ -5,7 +5,7 @@
  */
 import type { Event } from '@/net/contracts'
 import type { DecisionAttempt, DecisionBundle } from '@/net/decisions'
-import { isDecisionResolved } from '../../../domain/decisionOutcome.ts'
+import { hasFinalAction } from '../../../domain/decisionOutcome.ts'
 
 /** Names supplied by the page so this module needs no board data at runtime. */
 export type ActivityNames = {
@@ -556,7 +556,7 @@ export function describeDecision(bundle: DecisionBundle, participantModel: strin
   }))
   // Provisional response artifacts can exist before an infrastructure failure. Only
   // the canonical resolved decision record establishes that an action was applied.
-  const applied = isDecisionResolved(bundle.summary) && bundle.final_action !== null && bundle.final_action !== undefined
+  const applied = hasFinalAction(bundle)
   const defaultActionApplied = applied && bundle.fallback_used === true
   const retried = bundle.retry_used === true || attempts.length > 1
   const finalAction = applied ? actionName(bundle.final_action) : null
