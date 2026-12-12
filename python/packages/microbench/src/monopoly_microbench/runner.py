@@ -64,8 +64,10 @@ async def run_scenario(
     runs_dir: Path | None = None,
     openrouter_factory: Callable[[], Any] = OpenRouterClient,
 ) -> dict[str, Any]:
-    scenario = load_scenario(config.scenario_id)
-    return await run_fixture(config, scenario, runs_dir=runs_dir, openrouter_factory=openrouter_factory)
+    run = await run_fixture(
+        config, load_scenario(config.scenario_id), runs_dir=runs_dir, openrouter_factory=openrouter_factory,
+    )
+    return run.result
 
 
 @asynccontextmanager
@@ -81,13 +83,30 @@ async def _managed_client(factory: Callable[[], Any]) -> AsyncIterator[Any]:
                 await maybe
 
 
+@dataclass(frozen=True)
+class MicroRun:
+    result: dict[str, Any]
+    directory: Path
+    validation_errors: list[str]
+
+    def review(self) -> dict[str, Any]:
+        paths = _artifact_paths(self.directory)
+        return {
+            "schema_version": "v1",
+            "validation_errors": self.validation_errors,
+            "result_path": paths["result"],
+            "summary_path": paths["summary"],
+            "prompt_count": len(paths["prompts"]),
+        }
+
+
 async def run_fixture(
     config: MicroRunConfig,
     scenario: dict[str, Any],
     *,
     runs_dir: Path | None,
     openrouter_factory: Callable[[], Any],
-) -> dict[str, Any]:
+) -> MicroRun:
     """Execute a private copy. Batch callers screen their entire selection before starting."""
     if scenario["scenario_id"] != config.scenario_id:
         raise ValueError("Fixture ID differs from the requested scenario")
@@ -193,7 +212,7 @@ async def run_fixture(
         batch_type="micro_single",
     )
     run_files.write_artifact_manifest()
-    return result
+    return MicroRun(result, run_files.run_dir, [error for attempt in outcome.attempts for error in attempt.validation_errors])
 
 
 async def run_suite(
@@ -210,19 +229,18 @@ async def run_suite(
     selected = preflight_selection(suite["scenario_ids"], catalog=catalog)
     results: list[dict[str, Any]] = []
     for scenario_id in suite["scenario_ids"]:
-        results.append(
-            await run_fixture(
-                MicroRunConfig(
-                    scenario_id=scenario_id,
-                    openrouter_model_id=model_id,
-                    prompt_condition=prompt_condition,
-                    reasoning=reasoning,
-                ),
-                json.loads(selected[scenario_id]),
-                runs_dir=runs_dir,
-                openrouter_factory=openrouter_factory,
-            )
+        run = await run_fixture(
+            MicroRunConfig(
+                scenario_id=scenario_id,
+                openrouter_model_id=model_id,
+                prompt_condition=prompt_condition,
+                reasoning=reasoning,
+            ),
+            json.loads(selected[scenario_id]),
+            runs_dir=runs_dir,
+            openrouter_factory=openrouter_factory,
         )
+        results.append(run.result)
     return results
 
 
@@ -282,7 +300,7 @@ class MicroBatch:
         }
         self._entries.append(entry)
         try:
-            result = await run_fixture(
+            run = await run_fixture(
                 MicroRunConfig(
                     scenario_id=scenario_id, openrouter_model_id=model, run_id=run_id,
                     prompt_condition=self.request.prompt_condition, reasoning=self.request.reasoning,
@@ -302,9 +320,9 @@ class MicroBatch:
                 raise
             return None
         entry["status"] = "completed"
-        self.results.append(result)
-        append_jsonl(self.out_dir / "results.jsonl", compact_result_for_jsonl(result))
-        return result
+        self.results.append(run.result)
+        append_jsonl(self.out_dir / "results.jsonl", compact_result_for_jsonl(run.result))
+        return run.result
 
     @contextmanager
     def accounting(self) -> Iterator[None]:

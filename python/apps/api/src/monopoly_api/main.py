@@ -370,12 +370,13 @@ def micro_scenario_detail(request: Request, scenario_id: str) -> Response:
 
 
 @app.post("/micro/run")
-async def micro_run(body: MicroRunRequest) -> dict:
+async def micro_run(body: MicroRunRequest, view: Literal["full", "review"] = "full") -> dict:
     try:
         return await run_micro_scenario(
             settings=settings,
             request=body,
             openrouter_factory=OpenRouterClient,
+            review=view == "review",
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro scenario not found") from exc

@@ -14,10 +14,10 @@ from monopoly_microbench import (
     MicroBatchRequest,
     MicroRunConfig,
     MicroRunRequest,
+    load_scenario,
     run_batch,
-    run_scenario,
 )
-from monopoly_microbench.runner import MicroBatch
+from monopoly_microbench.runner import MicroBatch, run_fixture
 
 from .settings import Settings
 
@@ -69,8 +69,9 @@ async def run_micro_scenario(
     settings: Settings,
     request: MicroRunRequest,
     openrouter_factory: Callable[[], OpenRouterClient],
+    review: bool = False,
 ) -> dict[str, Any]:
-    result = await run_scenario(
+    run = await run_fixture(
         MicroRunConfig(
             scenario_id=request.scenario_id,
             openrouter_model_id=request.openrouter_model_id,
@@ -78,10 +79,14 @@ async def run_micro_scenario(
             reasoning=request.reasoning,
             prompt_condition=request.prompt_condition,
         ),
+        load_scenario(request.scenario_id),
         runs_dir=settings.runs_dir,
         openrouter_factory=openrouter_factory,
     )
-    return {"run_id": result["run_id"], "result": result}
+    response = {"run_id": run.result["run_id"], "result": run.result}
+    if review:
+        response["review"] = run.review()
+    return response
 
 
 async def stream_micro_scenario(

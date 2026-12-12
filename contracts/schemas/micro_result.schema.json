@@ -3,6 +3,18 @@
   "$id": "micro_result.schema.json",
   "title": "MicroResult",
   "$defs": {
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "validation_errors", "result_path", "summary_path", "prompt_count"],
+      "properties": {
+        "schema_version": { "const": "v1" },
+        "validation_errors": { "type": "array", "items": { "type": "string" } },
+        "result_path": { "type": "string", "minLength": 1 },
+        "summary_path": { "type": "string", "minLength": 1 },
+        "prompt_count": { "type": "integer", "minimum": 0 }
+      }
+    },
     "categoryScores": {
       "type": "object",
       "propertyNames": { "$ref": "micro_scenario.schema.json#/properties/category" },

@@ -230,6 +230,14 @@ export interface MicroExpertLabel {
   human_review_only: true;
 }
 
+export interface MicroRunReview {
+  schema_version: "v1";
+  validation_errors: string[];
+  result_path: string;
+  summary_path: string;
+  prompt_count: number;
+}
+
 export interface MicroResult {
   schema_version: "v1";
   run_id: string;

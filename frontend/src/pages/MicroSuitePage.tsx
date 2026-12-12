@@ -6,16 +6,15 @@ import { Board } from '@/components/board/Board'
 import { PlayerCard } from '@/components/panels/PlayerCard'
 import { NeoBadge, NeoButton, NeoCard } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
-import type { MicroLeaderboard, MicroScenario } from '@/net/contracts'
+import type { MicroLeaderboard, MicroResult, MicroRunReview, MicroScenario } from '@/net/contracts'
 import { BatchFailures } from '@/components/panels/BatchFailures'
 import {
-  fetchMicroRun,
+  fetchMicroReview,
   fetchMicroScenario,
   fetchMicroScenarios,
   legalActionArgKeys,
   runMicroBatch,
   runMicroScenario,
-  type MicroRunDetail,
 } from '@/net/micro'
 
 type ScenarioCategory = 'ALL' | MicroScenario['category']
@@ -87,11 +86,6 @@ const formatArgLabel = (value: string): string =>
     .replace(/_/g, ' ')
     .replace(/\b\w/g, (char) => char.toUpperCase())
 
-const extractAttemptErrors = (run: MicroRunDetail | null): string[] => {
-  if (!run?.decision_bundle?.attempts?.length) return []
-  return run.decision_bundle.attempts.flatMap((attempt) => attempt.validation_errors ?? [])
-}
-
 export const MicroSuitePage = () => {
   const catalog = useResource(getApiBaseUrl(), fetchMicroScenarios)
   const [selectedCategory, setSelectedCategory] = useState<ScenarioCategory>('ALL')
@@ -101,7 +95,7 @@ export const MicroSuitePage = () => {
   const [error, setError] = useState<string | null>(null)
   const [hovered, setHovered] = useState<{ id: string; action: string } | null>(null)
   const [highlight, setHighlight] = useState<{ id: string; index: number | null } | null>(null)
-  const [lastRun, setRun] = useState<MicroRunDetail | null>(null)
+  const [lastRun, setRun] = useState<{ result: MicroResult; review?: MicroRunReview } | null>(null)
   const [running, setRunning] = useState(false)
   const [batchRunning, setBatchRunning] = useState(false)
   const [batchId, setBatchId] = useState<string | null>(null)
@@ -136,7 +130,9 @@ export const MicroSuitePage = () => {
   const deedHighlight = highlight?.id === selectedScenarioId ? highlight.index : null
   const setSelectedActionName = (action: string) => scenario && setHovered({ id: scenario.scenario_id, action })
   const setDeedHighlight = (index: number | null) => scenario && setHighlight({ id: scenario.scenario_id, index })
-  const run = lastRun && lastRun.summary.scenario_id === scenario?.scenario_id ? lastRun : null
+  const run = lastRun && lastRun.result.scenario_id === scenario?.scenario_id ? lastRun.result : null
+  const savedReview = useResource(run && !lastRun?.review ? run.run_id : null, fetchMicroReview)
+  const review = run ? lastRun?.review ?? savedReview.data : null
 
   const highlightIndices = useMemo(
     () => scenarioHighlightIndices(scenario, selectedActionName),
@@ -146,7 +142,8 @@ export const MicroSuitePage = () => {
   const focalPlayerId = scenario?.focal_player_id ?? null
   const focalPlayerName =
     snapshot?.players.find((player) => player.player_id === focalPlayerId)?.name ?? focalPlayerId ?? 'Focal player'
-  const attemptErrors = extractAttemptErrors(run)
+  const effort = run?.model.reasoning?.effort
+  const attemptErrors = review?.validation_errors ?? []
 
   const handleRun = async () => {
     if (!scenario || filtering || running) return
@@ -158,18 +155,13 @@ export const MicroSuitePage = () => {
       setRunning(true)
       setRun(null)
       setError(null)
-      const { run_id } = await runMicroScenario({
+      setRun(await runMicroScenario({
         scenario_id: scenario.scenario_id,
         openrouter_model_id: modelValue,
         name: modelName || null,
         reasoning: { effort: reasoningEffort },
         prompt_condition: MICRO_PROMPT_CONDITION,
-      })
-      const detail = await fetchMicroRun(run_id)
-      if (detail.run_id !== run_id || detail.summary.scenario_id !== scenario.scenario_id) {
-        throw new Error('The server returned a different scenario result.')
-      }
-      setRun(detail)
+      }))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to run micro scenario.')
     } finally {
@@ -336,7 +328,7 @@ export const MicroSuitePage = () => {
                     key={item.scenario_id}
                     type="button"
                     aria-pressed={item.scenario_id === selectedScenarioId}
-                    onClick={() => { setChosenScenario(item.scenario_id); setRun(null) }}
+                    onClick={() => setChosenScenario(item.scenario_id)}
                     className={cn(
                       'w-full text-left border-2 border-black rounded-[3px] px-3 py-2 transition-all duration-100',
                       item.scenario_id === selectedScenarioId
@@ -403,8 +395,8 @@ export const MicroSuitePage = () => {
               {snapshot?.players.map(player => {
                 const focal = player.player_id === focalPlayerId
                 return <PlayerCard key={player.player_id} player={player} snapshot={snapshot}
-                  modelId={focal && !readOnlyCloud ? run?.summary.player.openrouter_model_id ?? modelId : 'fixture player'}
-                  latestThought={focal ? run?.decision_bundle?.final_action?.private_thought : null}
+                  modelId={focal && !readOnlyCloud ? run?.model.openrouter_model_id ?? modelId : 'fixture player'}
+                  latestThought={focal ? run?.outcome.action.private_thought : null}
                   deedHighlight={deedHighlight} setDeedHighlight={setDeedHighlight} />
               })}
             </div>
@@ -509,8 +501,8 @@ export const MicroSuitePage = () => {
           {!readOnlyCloud && <><NeoCard className="p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-500">Latest Result</div>
-              {run?.summary.player.reasoning?.effort ? (
-                <NeoBadge variant="warning">{run.summary.player.reasoning.effort}</NeoBadge>
+              {typeof effort === 'string' ? (
+                <NeoBadge variant="warning">{effort}</NeoBadge>
               ) : null}
             </div>
             {run ? (
@@ -522,46 +514,46 @@ export const MicroSuitePage = () => {
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="uppercase font-bold text-gray-500">Model</span>
-                    <span className="font-mono text-right">{run.summary.player.openrouter_model_id}</span>
+                    <span className="font-mono text-right">{run.model.openrouter_model_id}</span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="uppercase font-bold text-gray-500">Prompt</span>
-                    <span className="font-mono text-right">{run.summary.prompt_condition ?? run.result?.prompt_condition ?? 'default'}</span>
+                    <span className="font-mono text-right">{run.prompt_condition}</span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="uppercase font-bold text-gray-500">Action</span>
-                    <span className="font-mono">{run.decision_bundle?.final_action?.action ?? 'n/a'}</span>
+                    <span className="font-mono">{run.outcome.action.action ?? 'n/a'}</span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="uppercase font-bold text-gray-500">Latency</span>
-                    <span className="font-mono">{run.summary.result.latency_ms == null ? 'n/a' : `${run.summary.result.latency_ms} ms`}</span>
+                    <span className="font-mono">{run.outcome.latency_ms == null ? 'n/a' : `${run.outcome.latency_ms} ms`}</span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="uppercase font-bold text-gray-500">Score</span>
                     <span className="font-mono">
-                      {run.result?.score.total ?? run.summary.result.score?.total ?? 'n/a'}{' '}
-                      {run.result?.score.label ?? run.summary.result.score?.label ?? ''}
+                      {run.score.total}{' '}
+                      {run.score.label}
                     </span>
                   </div>
                 </div>
 
                 <div>
-                  <NeoBadge variant={run.summary.result.retry_used ? 'warning' : 'success'}>
-                    {run.summary.result.retry_used ? 'Retry Used' : 'First Pass'}
+                  <NeoBadge variant={run.outcome.retry_used ? 'warning' : 'success'}>
+                    {run.outcome.retry_used ? 'Retry Used' : 'First Pass'}
                   </NeoBadge>
                 </div>
 
                 <div>
                   <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Public Message</div>
                   <div className="mt-1 rounded-[3px] border border-black/10 bg-white p-2.5 leading-relaxed text-gray-700">
-                    {run.decision_bundle?.final_action?.public_message || <span className="text-gray-400 italic">No public message.</span>}
+                    {run.outcome.action.public_message || <span className="text-gray-400 italic">No public message.</span>}
                   </div>
                 </div>
 
                 <div>
                   <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Private Thought</div>
                   <div className="mt-1 rounded-[3px] border border-black/10 bg-neo-bg/70 p-2.5 leading-relaxed text-gray-700">
-                    {run.decision_bundle?.final_action?.private_thought || <span className="text-gray-400 italic">No private thought.</span>}
+                    {run.outcome.action.private_thought || <span className="text-gray-400 italic">No private thought.</span>}
                   </div>
                 </div>
 
@@ -578,11 +570,11 @@ export const MicroSuitePage = () => {
                   </div>
                 ) : null}
 
-                {(run.result?.score.breakdown ?? run.summary.result.score?.breakdown ?? []).length ? (
+                {run.score.breakdown.length ? (
                   <div>
                     <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Score Breakdown</div>
                     <div className="mt-1 space-y-1">
-                      {(run.result?.score.breakdown ?? run.summary.result.score?.breakdown ?? []).map((entry) => (
+                      {run.score.breakdown.map((entry) => (
                         <div key={entry.criterion_id} className="rounded-[3px] border border-black/10 bg-white px-2.5 py-2">
                           <div className="flex justify-between gap-2 font-mono text-[10px]">
                             <span>{entry.criterion_id}</span>
@@ -595,13 +587,14 @@ export const MicroSuitePage = () => {
                   </div>
                 ) : null}
 
-                {run.artifact_paths ? (
+                <LoadState {...savedReview} label="saved review" />
+                {review ? (
                   <div>
                     <div className="text-[9px] font-black uppercase tracking-[0.2em] text-gray-500">Artifacts</div>
                     <div className="mt-1 rounded-[3px] border border-black/10 bg-neo-bg/70 p-2.5 space-y-1 font-mono text-[10px] text-gray-700">
-                      <div>result: {run.artifact_paths.result}</div>
-                      <div>summary: {run.artifact_paths.summary}</div>
-                      <div>prompts: {run.artifact_paths.prompts.length}</div>
+                      <div>result: {review.result_path}</div>
+                      <div>summary: {review.summary_path}</div>
+                      <div>prompts: {review.prompt_count}</div>
                     </div>
                   </div>
                 ) : null}

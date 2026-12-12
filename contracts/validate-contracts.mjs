@@ -70,6 +70,7 @@ function check(name, schema) {
 const examples = {
   micro_catalog: "micro_scenario.catalog",
   micro_result: "micro_result",
+  micro_run_review: "micro_result.review",
   "micro_result.invalid": "micro_result",
   micro_leaderboard: "micro_result.leaderboard",
   micro_expert_label: "micro_research.expertLabel",
