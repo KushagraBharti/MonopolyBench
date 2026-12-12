@@ -10,7 +10,7 @@ from monopoly_telemetry.export import package_zip, unpack_verified
 from monopoly_telemetry.inventory import write_inventory
 from monopoly_telemetry.writer_jsonl import atomic_write
 from .job_store import JobStore, encode
-from .worker import writer_lock
+from .ownership import writer_lock
 
 
 def export_campaign(store: JobStore, campaign_id: str) -> str:

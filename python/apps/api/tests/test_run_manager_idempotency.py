@@ -10,7 +10,7 @@ from monopoly_api import main
 from monopoly_api.run_manager import RunManager
 from monopoly_arena import OpenRouterResult
 from monopoly_arena.replay_verification import completed_run_exists
-from monopoly_arena.treatment import treatment_fingerprint
+from monopoly_arena.treatment import local_run_id, treatment_fingerprint
 from monopoly_engine.replay import load_jsonl
 from monopoly_telemetry import init_run_files
 from monopoly_telemetry.commit import write_commit
@@ -100,6 +100,11 @@ def test_stop_during_a_call_saves_its_action_and_releases_resources_even_if_http
         await asyncio.wait_for(waiting.wait(), 2)
         assert await manager.start_run(123, roster(), max_turns=1) == run_id
         await manager.pause()
+        other = RunManager(tmp_path, openrouter_factory=lambda: pytest.fail("Reserved run opened twice"))
+        with pytest.raises(ValueError, match="active writer"):
+            await other.recover_run(run_id)
+        with pytest.raises(ValueError, match="active writer"):
+            await other.start_run(123, roster(), max_turns=1)
         await manager.resume()
         await manager.pause()
         stop = asyncio.create_task(manager.stop_run())
@@ -189,14 +194,14 @@ def test_rejected_recovery_never_publishes_another_run_or_appends_unverified_rep
 def test_run_identity_separates_prompts_routes_reasoning_and_executable_changes(monkeypatch):
     players = roster()
     kwargs = {"seed": 5, "players": players, "max_turns": 5, "max_trade_exchanges": 20, "max_auction_actions": 200}
-    ids = {RunManager._generate_run_id(**kwargs)}
+    ids = {local_run_id("mock", **kwargs)}
     first = players[0]
     for change in ({"provider": {"only": ["openai"]}}, {"reasoning": {"effort": "high"}}, {"system_prompt": "other"}):
         players[0] = replace(first, **change)
-        ids.add(RunManager._generate_run_id(**kwargs))
+        ids.add(local_run_id("mock", **kwargs))
     players[0] = first
-    monkeypatch.setattr("monopoly_api.run_manager.treatment_fingerprint", lambda: "other")
-    assert len(ids) == 4 and RunManager._generate_run_id(**kwargs) not in ids
+    monkeypatch.setattr("monopoly_arena.treatment.treatment_fingerprint", lambda: "other")
+    assert len(ids) == 4 and local_run_id("mock", **kwargs) not in ids
 
 
 def test_status_is_opt_in_and_ordered_with_the_same_replay_received_by_legacy_viewers(tmp_path, monkeypatch):

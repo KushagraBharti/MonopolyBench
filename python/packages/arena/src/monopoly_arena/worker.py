@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import signal
 import time
-from typing import Iterator, Any
+from typing import Any
 
 from monopoly_telemetry.writer_jsonl import atomic_write, read_jsonl_strict
 from .cloud_client import CloudClient
@@ -16,19 +15,8 @@ from .execution_policy import OperationalPause, VERSION, data_root, matches_prov
 from .job_store import JobStore, encode
 from .journal import Journal, JournalRunFiles
 from .llm_runner import LlmRunner
+from .ownership import writer_lock as writer_lock
 from .player_config import build_single_player_config
-
-
-@contextmanager
-def writer_lock(path: Path) -> Iterator[None]:
-    import fcntl
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def build_identity() -> dict[str, Any]:

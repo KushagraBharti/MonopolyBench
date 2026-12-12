@@ -14,7 +14,7 @@ from .campaign_controls import resume_campaign_jobs
 from .cloud_preflight import preflight
 from .execution_policy import data_root, worker_limits
 from .job_store import JobStore, CampaignClosed, boot_ready
-from .worker import writer_lock
+from .ownership import writer_lock
 
 
 class Supervisor:

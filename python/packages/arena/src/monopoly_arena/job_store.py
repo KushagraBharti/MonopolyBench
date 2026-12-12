@@ -13,6 +13,7 @@ from typing import Any, Iterator
 import uuid
 
 from monopoly_telemetry.writer_jsonl import atomic_write
+from .ownership import writer_lock
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -210,7 +211,6 @@ class JobStore:
             raise ValueError("This game has finished or changed state. Refresh before retrying.")
 
     def resume(self, job_id: str, *, individual: bool = False, expected_reason: str | None = None) -> None:
-        from .worker import writer_lock
         job = self.job(job_id)
         try:
             with writer_lock(self.root / "runs" / job["run_id"] / ".writer.lock"), self.connect() as db:

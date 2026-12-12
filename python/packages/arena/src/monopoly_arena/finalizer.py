@@ -17,7 +17,8 @@ from monopoly_telemetry.writer_jsonl import atomic_write
 from .cloud_client import CloudClient
 from .execution_policy import data_root, storage_full
 from .job_store import JobStore, encode
-from .worker import make_runner, writer_lock
+from .ownership import writer_lock
+from .worker import make_runner
 
 
 def _generate_analysis(staging: Path) -> None:

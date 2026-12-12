@@ -2,82 +2,56 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
-import json
 from typing import Any
 
-from monopoly_telemetry import init_run_files
+from monopoly_telemetry import RunFiles, build_run_files
 
 from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient
+from .ownership import claim_output
 from .paths import artifact_id, default_players_config_path, resolve_repo_root, resolve_repo_path
 from .player_config import PlayerConfig, build_player_configs
-from .treatment import treatment_fingerprint
-
-
-def _generate_run_id(
-    seed: int,
-    players: list[PlayerConfig],
-    *,
-    max_trade_exchanges: int,
-    max_auction_actions: int,
-    max_turns: int = 200,
-) -> str:
-    players_blob = [
-        {
-            "player_id": player.player_id,
-            "name": player.name,
-            "openrouter_model_id": player.openrouter_model_id,
-            "system_prompt": player.system_prompt,
-            "provider": player.provider,
-            "reasoning": player.reasoning,
-        }
-        for player in players
-    ]
-    seed_blob = json.dumps(
-        {
-            "seed": seed,
-            "max_turns": max_turns,
-            "treatment_fingerprint": treatment_fingerprint(),
-            "players": players_blob,
-            "max_trade_exchanges": max_trade_exchanges,
-            "max_auction_actions": max_auction_actions,
-        },
-        sort_keys=True,
-    )
-    digest = hashlib.sha1(seed_blob.encode("utf-8")).hexdigest()[:8]
-    return f"headless-{seed}-{digest}"
+from .treatment import local_run_id
 
 
 async def _run(args: argparse.Namespace) -> int:
     runs_dir = resolve_repo_path(args.runs_dir) if args.runs_dir else resolve_repo_root() / "runs"
     players_path = resolve_repo_path(args.players) if args.players else default_players_config_path()
     players = build_player_configs(requested_players=None, config_path=players_path)
-    run_id = artifact_id(args.run_id) if args.run_id is not None else _generate_run_id(
-        args.seed,
+    run_id = artifact_id(args.run_id) if args.run_id is not None else local_run_id(
+        "headless", args.seed,
         players,
         max_trade_exchanges=args.max_trade_exchanges,
         max_auction_actions=args.max_auction_actions,
         max_turns=args.max_turns,
     )
-    run_files = init_run_files(runs_dir, run_id)
-    if run_files.events_path.exists() or run_files.run_config_path.exists():
-        raise ValueError("Run already exists; use recovery or a distinct run id")
+    files = build_run_files(runs_dir, run_id)
+    with claim_output(files.run_dir, new_run=True):
+        await _play(args, players, files)
+    print(str(files.run_dir))
+    return 0
 
-    runner = LlmRunner(
-        seed=args.seed,
-        players=players,
-        run_id=run_id,
-        openrouter=OpenRouterClient(),
-        run_files=run_files,
-        max_turns=args.max_turns,
-        event_delay_s=args.event_delay_s,
-        start_ts_ms=0,
-        ts_step_ms=args.ts_step_ms,
-        max_trade_exchanges=args.max_trade_exchanges,
-        max_auction_actions=args.max_auction_actions,
-    )
-    run_files.write_snapshot(runner.get_snapshot())
+
+async def _play(args: argparse.Namespace, players: list[PlayerConfig], run_files: RunFiles) -> None:
+    client = OpenRouterClient()
+    try:
+        runner = LlmRunner(
+            seed=args.seed,
+            players=players,
+            run_id=run_files.run_id,
+            openrouter=client,
+            run_files=run_files,
+            max_turns=args.max_turns,
+            event_delay_s=args.event_delay_s,
+            start_ts_ms=0,
+            ts_step_ms=args.ts_step_ms,
+            max_trade_exchanges=args.max_trade_exchanges,
+            max_auction_actions=args.max_auction_actions,
+        )
+        run_files.write_snapshot(runner.get_snapshot())
+    except Exception:
+        await client.aclose()
+        raise
 
     stop_after_decisions = args.stop_after_decisions
     if stop_after_decisions == 0:
@@ -93,8 +67,6 @@ async def _run(args: argparse.Namespace) -> int:
                 runner.request_stop("STOP_AFTER_DECISIONS")
 
     await runner.run(on_decision=on_decision)
-    print(str(run_files.run_dir))
-    return 0
 
 
 def _positive_int(value: str) -> int:
