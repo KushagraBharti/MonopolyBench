@@ -1,0 +1,223 @@
+"""Shared, read-only joins for the trace, game and negotiation exports."""
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from .writer_jsonl import decode_json, iter_jsonl_strict
+
+Row = dict[str, Any]
+TERMINALS = {
+    "TRADE_PROPOSED": {"TRADE_ACCEPTED", "TRADE_REJECTED", "TRADE_EXPIRED"},
+    "AUCTION_STARTED": {"AUCTION_ENDED"},
+}
+
+
+@dataclass
+class ResearchLogs:
+    run_id: str
+    events: list[Row]
+    decisions: dict[str, Row]
+    actions: list[Row]
+    hashes: dict[str, str]
+    starts: int
+    pending: str | None = None
+
+
+def _compact(decision: Row, review: bool) -> Row:
+    # Prompt copies and raw generations dominate the log. Keep only the fields
+    # needed after the current line has been validated and fingerprinted.
+    fields = ("decision_id", "turn_index", "phase", "decision_type", "player_id", "openrouter_model_id",
+              "model_display_name", "fallback_used", "fallback_reason", "applied", "latency_ms",
+              "retry_used", "final_action", "emitted_event_ids", "emitted_event_seq_start", "emitted_event_seq_end")
+    row = {key: decision[key] for key in fields if key in decision}
+    attempts = []
+    for a in decision.get("attempts", []):
+        if not isinstance(a, dict):
+            raise ValueError(f"Invalid attempt in {row['decision_id']}")
+        keys = ["outcome", "reason", "validation_errors", "response_condition", "requested_model"]
+        if review:
+            keys += ["assistant_content", "parsed_tool_call", "parsed_tool_calls"]
+        item = {k: a[k] for k in keys if k in a}
+        raw = a.get("raw_response")
+        if isinstance(raw, dict):
+            item["response_model"] = raw.get("model")
+        attempts.append(item)
+    row["attempts"] = attempts
+    return row
+
+
+def _identifier(row: Row, key: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Missing {key} in research log")
+    return value
+
+
+def _stop_marker(run: Path, events: list[Row], hashes: dict[str, str], *, actions: bool) -> Row | None:
+    path = run / "operator_stop.json"
+    if not path.exists():
+        return None
+    if actions:
+        raise ValueError("Operator-stopped runs are diagnostic only")
+    data = path.read_bytes()
+    marker = decode_json(data)
+    last = events[-1]
+    if (not isinstance(marker, dict)
+            or marker.keys() != {"schema_version", "run_id", "reason", "action_count", "event_count"}
+            or marker["schema_version"] != "v1" or marker["run_id"] != events[0]["run_id"]
+            or type(marker["action_count"]) is not int or type(marker["event_count"]) is not int
+            or marker["event_count"] != (0 if len(events) == 2 else len(events) - 1)
+            or last["type"] != "GAME_ENDED" or events[0]["type"] != "GAME_STARTED"
+            or marker["reason"] != last["payload"].get("reason")
+            or not isinstance(marker["reason"], str) or not marker["reason"].strip()
+            or marker["reason"] in {"TURN_LIMIT", "BANKRUPTCY"}):
+        raise ValueError("Operator stop does not match the event boundary")
+    hashes[path.name] = sha256(data).hexdigest()
+    return marker
+
+
+def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> ResearchLogs:
+    """Join by explicit identities. Never infer a decision from turn number or list position."""
+    hashes: dict[str, str] = {}
+
+    def rows(name: str) -> Iterator[Row]:
+        if not (run / name).is_file():
+            raise FileNotFoundError(run / name)
+        digest = sha256()
+        yield from iter_jsonl_strict(run / name, observe_bytes=digest.update)
+        hashes[name] = digest.hexdigest()
+
+    events = list(rows("events.jsonl"))
+    if not events:
+        raise ValueError(f"{run}: empty event log")
+    run_id = _identifier(events[0], "run_id")
+    by_event: dict[str, Row] = {}
+    last = -1
+    for event in events:
+        eid = _identifier(event, "event_id")
+        seq = event.get("seq")
+        if event.get("run_id") != run_id or eid in by_event or type(seq) is not int or seq <= last:
+            raise ValueError(f"{run_id}: duplicate, foreign or unordered event {eid}")
+        if not isinstance(event.get("payload"), dict) or not event.get("type"):
+            raise ValueError(f"{run_id}: incomplete event {eid}")
+        by_event[eid] = event
+        last = seq
+
+    decisions: dict[str, Row] = {}
+    starts: dict[str, tuple[Any, ...]] = {}
+    started = 0
+    emitted: dict[str, str] = {}
+    requested = [_identifier(e["payload"], "decision_id") for e in events if e["type"] == "LLM_DECISION_REQUESTED"]
+    stop = _stop_marker(run, events, hashes, actions=actions)
+    # A stopped run may end at a menu, before a provider call or while
+    # waiting for a valid response. Only that exact last request can be open.
+    pending = requested.pop() if stop and events[-2]["type"] == "LLM_DECISION_REQUESTED" else None
+    # A game can finish without reaching a single decision. The live writer
+    # creates journals lazily. Missing records otherwise invalidate the export.
+    needs_decisions = bool(requested) or (run / "decisions.jsonl").is_file() or (run / "actions.jsonl").is_file()
+    for line, d in enumerate(rows("decisions.jsonl") if needs_decisions else (), 1):
+        key = _identifier(d, "decision_id")
+        identity = tuple(d.get(k) for k in ("player_id", "turn_index", "decision_type", "openrouter_model_id"))
+        if d.get("run_id") != run_id or key in decisions or identity != starts.get(key, identity):
+            raise ValueError(f"{run_id}: conflicting or repeated decision {key} on line {line}")
+        if d.get("phase") == "decision_started":
+            started += 1
+            starts[key] = identity
+            continue
+        if d.get("phase") != "decision_resolved":
+            raise ValueError(f"{run_id}: unknown decision phase on line {line}")
+        decision = _compact(d, review)
+        decision["source_line"] = line
+        decisions[key] = decision
+        ids = decision.get("emitted_event_ids", [])
+        if not isinstance(ids, list):
+            raise ValueError(f"{key}: invalid event references")
+        for eid in ids:
+            if eid in emitted or eid not in by_event:
+                raise ValueError(f"{key}: missing or multiply claimed event {eid}")
+            emitted[eid] = key
+        if ids:
+            seqs = [by_event[eid]["seq"] for eid in ids]
+            if any(left >= right for left, right in zip(seqs, seqs[1:])):
+                raise ValueError(f"{key}: unordered emitted events")
+            for field, eid in (("start", ids[0]), ("end", ids[-1])):
+                expected = by_event[eid]["seq"]
+                if decision.setdefault(f"emitted_event_seq_{field}", expected) != expected:
+                    raise ValueError(f"{key}: event range mismatch")
+            evidence = [eid for eid in ids if by_event[eid]["type"] != "LLM_DECISION_REQUESTED"]
+            decision["evidence_event_ids"] = evidence
+            if evidence:
+                decision["evidence_end"] = by_event[evidence[-1]]["seq"]
+    if stop and (len(decisions) != stop["action_count"] or pending in decisions):
+        raise ValueError(f"{run_id}: incorrect operator stop action count or pending request")
+    if pending and pending in starts:
+        p = events[-2]["payload"]
+        if starts.pop(pending)[:3] != (p["player_id"], events[-2]["turn_index"], p["decision_type"]):
+            raise ValueError(f"{pending}: stopped request and start differ")
+    if (starts or actions) and starts.keys() != decisions.keys():
+        raise ValueError(f"{run_id}: incomplete start/resolution join")
+    if (requested or stop) and (len(requested) != len(decisions) or set(requested) != decisions.keys()):
+        raise ValueError(f"{run_id}: incomplete request/resolution join")
+    for event in events:
+        # One move can emit the request for the *next* decision. That request
+        # identifies its own subject. Do not label it with the preceding move.
+        direct = event["payload"].get("decision_id")
+        cause = emitted.get(event["event_id"])
+        if direct and cause and cause != direct and event["type"] != "LLM_DECISION_REQUESTED":
+            raise ValueError(f"{run_id}: inconsistent decision for {event['event_id']}")
+        event["source_decision_id"] = direct or cause
+
+    applied = list(rows("actions.jsonl")) if actions and needs_decisions else []
+    if actions:
+        _check_actions(applied, decisions)
+    return ResearchLogs(run_id, events, decisions, applied, hashes, started, pending)
+
+
+def _check_actions(actions: list[Row], decisions: dict[str, Row]) -> None:
+    if len(actions) != len(decisions):
+        raise ValueError("Action and resolution counts differ")
+    seen: set[str] = set()
+    for row in actions:
+        key = _identifier(row, "decision_id")
+        d = decisions.get(key)
+        if key in seen or d is None:
+            raise ValueError(f"Repeated or unmatched action {key}")
+        seen.add(key)
+        action = row.get("action")
+        if (d.get("applied") is not True or not isinstance(action, dict) or not action.get("action")
+                or row.get("actor_player_id") != d.get("player_id") or d.get("final_action") != action
+                or action.get("decision_id", key) != key
+                or any(row.get(k, d.get(k)) != d.get(k) for k in ("decision_type", "turn_index"))):
+            raise ValueError(f"{key}: action differs from resolution")
+
+
+def episodes(events: list[Row], opening: str) -> Iterator[tuple[list[Row], str | None]]:
+    """A trade or auction is serial. Each missing terminal stays visible as a censored episode."""
+    prefix = opening.split("_")[0] + "_"
+    closed = TERMINALS[opening]
+    active: list[Row] = []
+    for event in events:
+        kind = event["type"]
+        if not kind.startswith(prefix):
+            continue
+        if kind == opening:
+            if active:
+                yield active, "SUPERSEDED"
+            active = [event]
+            continue
+        if not active:
+            raise ValueError(f"{event['event_id']}: {kind} without {opening}")
+        first = active[0]["payload"]
+        fields = ("initiator_player_id", "counterparty_player_id") if opening == "TRADE_PROPOSED" else ("property_space",)
+        if any(event["payload"].get(k, first.get(k)) != first.get(k) for k in fields):
+            raise ValueError(f"{event['event_id']}: changed participants or auction property")
+        active.append(event)
+        if kind in closed:
+            yield active, None
+            active = []
+    if active:
+        yield active, "OPEN_AT_RUN_END"

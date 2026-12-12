@@ -57,6 +57,8 @@ For newly written `usage.json`, check `token_coverage` and `missing_token_attemp
 
 ### Review and trace
 
+See [research export versions and join rules](research_exports.md) before comparing derived tables across runs.
+
 | Files | Purpose |
 | --- | --- |
 | `trace_findings.jsonl`, `trace_summary.json`, `failure_findings.jsonl`, `failure_summary.json` | Evidence, severity, candidate status and findings by type |
