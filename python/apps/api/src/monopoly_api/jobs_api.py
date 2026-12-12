@@ -12,14 +12,14 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from monopoly_arena.cloud_campaign import freeze, amend, run_config
 from monopoly_arena.campaign_setup import prepare as prepare_campaign, create as create_campaign, readiness
 from monopoly_arena.campaign_controls import pause_campaign, run_campaign, cancel_campaign, start_cell
 from monopoly_arena.budget import BudgetStatus, account_cost, budget_status, campaign_budget_statuses
 from monopoly_arena.cloud_preflight import preflight
-from monopoly_arena.execution_policy import MODELS, MAX_ACTIVE_GAMES, data_root
+from monopoly_arena.execution_policy import MODELS, MAX_ACTIVE_GAMES, data_root, matches_provider_mode, provider_mode
 from monopoly_arena.job_store import JobStore
 from monopoly_telemetry.inventory import file_fingerprint
 from .auth import Auth, COOKIE, SESSION_SECONDS
@@ -40,21 +40,20 @@ class Login(BaseModel):
     password: str
 
 
-class Smoke(BaseModel):
+class GameSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    models: list[str] = Field(default_factory=lambda: list(MODELS))
+    models: list[str] = Field(default_factory=lambda: list(MODELS), min_length=4, max_length=4)
     effort: str = "medium"
-    max_turns: int = Field(default=5, ge=5, le=10)
-    count: int = Field(default=1, ge=1, le=20)
     cost_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
 
 
-class SingleGame(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    models: list[str] = Field(default_factory=lambda: list(MODELS))
-    effort: str = "medium"
+class Smoke(GameSettings):
+    max_turns: int = Field(default=5, ge=5, le=10, strict=True)
+    count: int = Field(default=1, ge=1, le=20, strict=True)
+
+
+class SingleGame(GameSettings):
     max_turns: int | None = Field(default=None, ge=1, le=10000, strict=True)
-    cost_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
 
 
 class Launch(BaseModel):
@@ -64,7 +63,8 @@ class Launch(BaseModel):
 
 
 class Amendment(BaseModel):
-    seeds: list[int]
+    model_config = ConfigDict(extra="forbid")
+    seeds: list[StrictInt]
     reason: str
 
 
@@ -110,10 +110,6 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         response.delete_cookie(COOKIE, secure=auth.cookie_secure(request), httponly=True, samesite="lax")
         return response
 
-    def mock_demo() -> bool:
-        # Only test mode enforces the loopback-only provider boundary.
-        return os.getenv("MB_DEMO") == "1" and os.getenv("MB_TEST_MODE") == "1"
-
     @app.get("/api/status")
     def status():
         with store.connect() as db:
@@ -124,7 +120,7 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             workers = db.execute("SELECT count(*) FROM jobs WHERE status='running'").fetchone()[0]
             cost = account_cost(db)
         return {
-            "demo": mock_demo(), "account_stop": state.get("account_stop"), "drain": state.get("drain", False),
+            "demo": provider_mode() == "demo", "account_stop": state.get("account_stop"), "drain": state.get("drain", False),
             "free_disk": shutil.disk_usage(store.root).free, "active_workers": workers, "cost": cost,
             "preflight": state.get("preflight"), "models": MODELS,
         }
@@ -142,7 +138,7 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         next_cursor = cursor + 50 if more else None
         if view == "cards":
             return view_response(request, {"jobs": [job_card(row) for row in rows], "next_cursor": next_cursor,
-                "workspace": {"demo": mock_demo(), "account_stop": bool(store.state("account_stop"))}})
+                "workspace": {"demo": provider_mode() == "demo", "account_stop": bool(store.state("account_stop"))}})
         return {"jobs": rows, "next_cursor": next_cursor}
 
     @app.get("/api/jobs/{job_id}")
@@ -151,6 +147,20 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         if not result:
             raise KeyError(job_id)
         return result[0]
+
+    def resume_reasons(job: dict, budgets: dict[str, BudgetStatus] | None = None) -> list[str]:
+        config = json.loads(job["config_json"])
+        if "provider_mode" in config and not matches_provider_mode(config["provider_mode"]):
+            return ["The server provider mode differs from the reviewed game."]
+        check = readiness(store, {
+            "status": "paused", "config": {"seeds": [job["seed"]]},
+            "git_sha": job["git_sha"], "image_digest": job["image_digest"],
+        }, require_study=job["campaign_id"] is not None)
+        budget = (budgets or {}).get(job["job_id"]) or budget_status(store, job["job_id"])
+        reasons = check["reasons"]
+        if budget["blocked"]:
+            reasons.append(budget["detail"])
+        return reasons
 
     @app.post("/api/jobs/{job_id}/{action}")
     def control(job_id: str, action: str):
@@ -161,10 +171,9 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             store.pause(job_id, "operator", expected_status=job["status"])
             store.set_state("individual_start:" + job_id, False)
         elif action == "resume":
-            check = readiness(store, {"status": "paused", "config": {"seeds": [job["seed"]]}, "git_sha": job["git_sha"], "image_digest": job["image_digest"]}, require_study=job["campaign_id"] is not None)
-            budget = budget_status(store, job_id)
-            if not check["can_start"] or budget["blocked"]:
-                raise HTTPException(409, " ".join(check["reasons"]) or budget["detail"])
+            reasons = resume_reasons(job)
+            if reasons:
+                raise HTTPException(409, " ".join(reasons))
             store.resume(job_id)
             if job["campaign_id"]:
                 store.set_state("individual_start:" + job_id, True)
@@ -195,12 +204,7 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             else:
                 if campaign_id and campaign_id not in budgets:
                     budgets[campaign_id] = campaign_budget_statuses(store, campaign_id)
-                scoped = budgets.get(campaign_id, {})
-                reasons = readiness(store, {"status": "paused", "config": {"seeds": [job["seed"]]}, "git_sha": job["git_sha"], "image_digest": job["image_digest"]},
-                                    require_study=campaign_id is not None, budgets=scoped)["reasons"]
-                budget = scoped.get(job_id) or budget_status(store, job_id)
-                if budget["blocked"] and budget["detail"] not in reasons:
-                    reasons.append(budget["detail"])
+                reasons = resume_reasons(job, budgets.get(campaign_id))
             if reasons:
                 skipped.append({"job_id": job_id, "reasons": reasons})
                 continue
@@ -211,26 +215,30 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         store.audit("resume_all", {"waiting_for_worker": waiting, "skipped": [entry["job_id"] for entry in skipped]}, "dashboard")
         return {"ok": True, "waiting_for_worker": waiting, "skipped": skipped}
 
-    def prepare_games(models: list[str], effort: str, max_turns: int | None, count: int, cost_budget: float | None, kind: str, summary: bool):
+    def prepare_games(body: Smoke | SingleGame, kind: str, summary: bool):
         preparation = secrets.token_hex(16)
-        configs = [run_config(secrets.randbits(32), f"{kind}-{preparation}-{i}", models, effort, max_turns) for i in range(count)]
-        if cost_budget is not None:
-            for config in configs:
-                config["cost_budget"] = cost_budget
+        mode = provider_mode()
+        configs = []
+        for i in range(body.count if isinstance(body, Smoke) else 1):
+            config = run_config(secrets.randbits(32), f"{kind}-{preparation}-{i}", body.models, body.effort, body.max_turns)
+            config["provider_mode"] = mode
+            if body.cost_budget is not None:
+                config["cost_budget"] = body.cost_budget
+            configs.append(config)
         result = {"preparation_id": preparation, "kind": kind, "configs": configs, "created_at": time.time(), "cost_estimate": None, "preflight": store.state("preflight")}
         store.set_state("prepare:"+preparation, result)
         if summary:
             return {"preparation_id": preparation, "configs": configs, "created_at": result["created_at"],
-                    "demo": mock_demo()}
+                    "demo": mode == "demo"}
         return result
 
     @app.post("/api/smoke/prepare")
     def prepare(body: Smoke, summary: bool = False):
-        return prepare_games(body.models, body.effort, body.max_turns, body.count, body.cost_budget, "smoke", summary)
+        return prepare_games(body, "smoke", summary)
 
     @app.post("/api/games/prepare")
     def prepare_single(body: SingleGame, summary: bool = False):
-        return prepare_games(body.models, body.effort, body.max_turns, 1, body.cost_budget, "single", summary)
+        return prepare_games(body, "single", summary)
 
     def launch_games(body: Launch, kind: str, summary: bool):
         prepared = store.state("prepare:"+body.preparation_id)
@@ -238,6 +246,8 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             raise HTTPException(404, "Preparation not found")
         if prepared.get("kind", "smoke") != kind:
             raise HTTPException(409, "This preparation belongs to a different run type.")
+        if any(not matches_provider_mode(config.get("provider_mode")) for config in prepared["configs"]):
+            raise HTTPException(409, "The provider mode differs from review. Check the server mode and prepare the game again.")
         from monopoly_arena.worker import build_identity
         identity = build_identity()
         if any(config.get(key) != identity[key] for config in prepared["configs"] for key in ("git_sha", "image_digest")):
@@ -468,14 +478,14 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
                 "recent_jobs": jobs_view, "recent_campaigns": campaigns_view,
                 "recent_exports": export_entries(limit=6),
                 "status": {"active_workers": activity["running"], "account_stop": store.state("account_stop"),
-                           **({"demo": mock_demo()} if view == "cards" else {}),
+                           **({"demo": provider_mode() == "demo"} if view == "cards" else {}),
                            "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free,
                            "preflight": connection_summary()}}
 
     @app.get("/api/exports/{export_id}/download")
     def download(export_id: str):
         rows = store.rows("SELECT * FROM exports WHERE export_id=?", (export_id,))
-        if not rows:
+        if not rows or not Path(rows[0]["path"]).is_file():
             raise KeyError(export_id)
         store.audit("export_download", {"export_id": export_id})
         return FileResponse(rows[0]["path"], media_type="application/zip", filename=f"{export_id}.zip")
@@ -513,14 +523,14 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         source = root / path
         if root.is_symlink() or source.is_symlink() or not source.resolve().is_relative_to(root.resolve()):
             raise KeyError(path)
-        if not entry.get("append"):
-            if file_fingerprint(source)["sha256"] != entry["sha256"]:
-                raise ValueError("Committed artifact changed")
-            return FileResponse(source)
-
+        if not source.is_file():
+            raise ValueError("Committed artifact missing")
         end = entry["bytes"]
-        if source.stat().st_size < end:
-            raise ValueError("Committed artifact truncated")
+        actual = file_fingerprint(source, limit=end if entry.get("append") else None)
+        if actual["bytes"] != end or actual["sha256"] != entry["sha256"]:
+            raise ValueError("Committed artifact changed")
+        if not entry.get("append"):
+            return FileResponse(source)
 
         def committed_bytes():
             with source.open("rb") as stream:

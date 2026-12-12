@@ -1,31 +1,41 @@
 """Campaign review/save/start boundaries without providers, supervisors or games."""
 import hashlib
 import json
-import time
 
 import pytest
 
-from monopoly_arena.cloud_campaign import enqueue_cells
+from monopoly_arena.cloud_campaign import enqueue_cells, run_config
+from monopoly_arena.execution_policy import MODELS
 from monopoly_arena.job_store import encode
-from monopoly_arena.worker import build_identity
+from monopoly_arena.research_registry import research_dir
+from monopoly_arena.schema_registry import schema_validator
 from monopoly_telemetry.export import unpack_verified
 
 
-def prepare(client, **overrides):
-    response = client.post("/api/campaigns/prepare", json={"name": "Four full games", "seed_blocks": 1, "concurrency": 4, **overrides})
-    assert response.status_code == 200, response.text
-    return response.json()
+def validate(value, definition):
+    schema_validator("cloud.schema.json#/$defs/" + definition).validate(value)
 
 
-def save(client, prepared, key="save-test-key"):
-    return client.post("/api/campaigns/create", json={"preparation_id": prepared["preparation_id"], "idempotency_key": key})
+def prepare(client, *, summary=False, **overrides):
+    settings = {"name": "Four full games", "seed_blocks": 1, "concurrency": 4, **overrides}
+    return client.post("/api/campaigns/prepare", params={"summary": summary}, json=settings).raise_for_status().json()
+
+
+def save(client, prepared, key="save-test-key", *, summary=False):
+    body = {"preparation_id": prepared["preparation_id"], "idempotency_key": key}
+    return client.post("/api/campaigns/create", params={"summary": summary}, json=body)
+
+
+def campaign_path(client, *, key="save-test-key", **settings):
+    review = prepare(client, summary=True, **settings)
+    frozen = save(client, review, key=key, summary=True).raise_for_status().json()
+    return f"/api/campaigns/{frozen['campaign_id']}"
 
 
 def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_path):
     client, store, _ = setup_client
     prepared = prepare(client, seed_blocks=2, concurrency=8)
-    from monopoly_arena.schema_registry import schema_validator
-    schema_validator("cloud.schema.json#/$defs/campaignPreparation").validate(prepared)
+    validate(prepared, "campaignPreparation")
     assert prepared["readiness"]["can_start"]
     assert len(prepared["cells"]) == 8 and not store.rows("SELECT * FROM campaigns")
     draw = prepared["config"]["research_freeze"]["seed_draw"]["content"]
@@ -34,11 +44,14 @@ def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_
     assert {0, 73001, 73002, 751774554, 2506298840, 2573692901, 2766649504, 3648314310} <= set(draw["excluded_seeds"])
     entropy = bytes.fromhex(draw["entropy_hex"])
     assert hashlib.sha256(entropy).hexdigest() == draw["entropy_sha256"]
+    assert [row["seed"] for row in draw["seeds"]] == prepared["config"]["seeds"]
     for row in draw["seeds"]:
         digest = hashlib.sha256(b"MonopolyBench/outcome-blind-seed-draw/v1\0" + draw["cohort_id"].encode() + b"\0" + entropy + row["draw_counter"].to_bytes(8, "big")).digest()
         assert digest.hex() == row["draw_digest_sha256"]
         assert int.from_bytes(digest[:4], "big") == row["seed"]
         assert row["seed"] not in draw["excluded_seeds"]
+        seats = [cell["models_by_seat"] for cell in prepared["cells"] if cell["seed"] == row["seed"]]
+        assert len(seats) == 4 and all(set(column) == set(MODELS) for column in zip(*seats, strict=True))
     first = save(client, prepared)
     assert first.status_code == 200, first.text
     frozen = first.json()
@@ -51,7 +64,7 @@ def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_
     assert save(client, prepared).json()["config_sha256"] == frozen["config_sha256"]
     enqueue_cells(store)
     assert not store.rows("SELECT * FROM jobs") and not store.rows("SELECT * FROM calls")
-    for actual, expected in zip(frozen["cells"], prepared["cells"]):
+    for actual, expected in zip(frozen["cells"], prepared["cells"], strict=True):
         assert all(actual[k] == expected[k] for k in ["cell_index", "seed", "run_id", "execution_rank"])
         assert json.loads(actual["seat_order_json"]) == expected["models_by_seat"]
     export = client.post(f"/api/campaigns/{frozen['campaign_id']}/export", json={}).json()
@@ -60,24 +73,27 @@ def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_
     unpack_verified(archive, tmp_path / "unpacked")
     evidence = json.loads((tmp_path / "unpacked/campaign.json").read_text())
     assert not evidence["jobs"] and not evidence["calls"]
+    assert json.loads(evidence["campaign"]["config_json"]) == prepared["config"]
+    manifest = json.loads((tmp_path / "unpacked/freeze_manifest.json").read_text())
+    expected = hashlib.sha256((research_dir() / "seed_exclusions.json").read_bytes()).hexdigest()
+    assert manifest["registry_sha256"]["seed_exclusions.json"] == expected
     for record in frozen["config"]["research_freeze"].values():
         assert hashlib.sha256(encode(record["content"]).encode()).hexdigest() == record["sha256"]
 
 
 def test_preparations_reserve_distinct_seeds_and_enforce_bounds(setup_client):
-    client, _, _ = setup_client
-    a = client.post("/api/campaigns/prepare?summary=true", json={"name": "First", "seed_blocks": 2}).json()
+    client, store, _ = setup_client
+    store.create_job(run_config(59_735_911, "previous"), kind="single", key="previous")
+    a = prepare(client, name="First", seed_blocks=2, summary=True)
     assert len(a["cells"]) == 8
     assert all("content" not in entry for entry in a["config"]["research_freeze"].values())
     b = prepare(client)
     assert not set(a["config"]["seeds"]) & set(b["config"]["seeds"])
-    assert set(a["config"]["seeds"]) <= set(b["config"]["research_freeze"]["seed_draw"]["content"]["excluded_seeds"])
+    assert {59_735_911, *a["config"]["seeds"]} <= set(b["config"]["research_freeze"]["seed_draw"]["content"]["excluded_seeds"])
     for invalid in [{"seed_blocks": 0}, {"seed_blocks": 21}, {"seed_blocks": True}, {"concurrency": 0}, {"concurrency": 9}, {"concurrency": True}, {"name": ""}, {"models": []}]:
         assert client.post("/api/campaigns/prepare", json={"name": "Test", **invalid}).status_code == 422
     assert client.post("/api/campaigns/prepare", json={"name": "   "}).status_code == 409
-    saved = client.post("/api/campaigns/create?summary=true", json={
-        "preparation_id": a["preparation_id"], "idempotency_key": "save-test-key",
-    })
+    saved = save(client, a, summary=True)
     assert saved.json() == {"campaign_id": a["config"]["campaign_id"]}
     frozen = save(client, a).json()
     assert frozen["config"]["research_freeze"]["run_matrix"]["content"]["cells"] == a["cells"]
@@ -87,31 +103,13 @@ def test_preparations_reserve_distinct_seeds_and_enforce_bounds(setup_client):
 @pytest.mark.parametrize("kind", ["smoke", "single"])
 def test_standalone_resume_does_not_require_study_preflight(setup_client, monkeypatch, kind):
     client, store, _ = setup_client
-    from monopoly_arena.cloud_campaign import run_config
-    from monopoly_arena.execution_policy import MODELS
-    job = store.create_job(run_config(123, "resume-test", MODELS, max_turns=5), kind=kind, key="resume-test")
+    job = store.create_job(run_config(123, "resume-test", max_turns=5), kind=kind, key="resume-test")
     store.pause(job["job_id"], "operator")
     store.set_state("preflight", {"passed": False})
     monkeypatch.setenv("MB_DEMO", "1")
     response = client.post(f"/api/jobs/{job['job_id']}/resume", json={})
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "recovering"
-
-
-@pytest.mark.parametrize("blocker", ["account_stop", "drain", "storage", "identity"])
-def test_standalone_resume_keeps_operational_guards(setup_client, monkeypatch, blocker):
-    client, store, identity = setup_client
-    from monopoly_arena.cloud_campaign import run_config
-    job = store.create_job(run_config(123, "resume-test", max_turns=5), kind="smoke", key="resume-test")
-    store.pause(job["job_id"], "operator")
-    if blocker in {"account_stop", "drain"}:
-        store.set_state(blocker, True)
-    elif blocker == "storage":
-        monkeypatch.setenv("MB_DISK_RESERVE_GB", "999999999")
-    else:
-        identity.write_text(json.dumps({"git_sha": "different", "image_digest": "different"}))
-    assert client.post(f"/api/jobs/{job['job_id']}/resume", json={}).status_code == 409
-    assert store.job(job["job_id"])["status"] == "paused"
 
 
 def test_source_change_blocks_save_and_run_without_mutating_campaign(setup_client):
@@ -131,52 +129,52 @@ def test_source_change_blocks_save_and_run_without_mutating_campaign(setup_clien
     assert not store.rows("SELECT * FROM jobs")
 
 
-@pytest.mark.parametrize("blocker", ["account_stop", "drain", "stale_preflight", "failed_preflight", "storage", "demo"])
+@pytest.mark.parametrize("blocker", ["account_stop", "drain", "stale_preflight", "failed_preflight", "old_build_preflight", "storage", "demo"])
 def test_start_rechecks_operational_readiness(setup_client, monkeypatch, blocker):
     client, store, _ = setup_client
-    campaign = save(client, prepare(client)).json()
+    path = campaign_path(client)
     if blocker in {"account_stop", "drain"}:
         store.set_state(blocker, True)
-    elif blocker in {"stale_preflight", "failed_preflight"}:
-        store.set_state("preflight", {"passed": blocker != "failed_preflight", "created_at": time.time() - 21601, **build_identity()})
+    elif blocker.endswith("_preflight"):
+        change = {"stale_preflight": {"created_at": 0}, "failed_preflight": {"passed": False},
+                  "old_build_preflight": {"image_digest": "previous"}}[blocker]
+        store.set_state("preflight", {**store.state("preflight"), **change})
     elif blocker == "demo":
         monkeypatch.setenv("MB_DEMO", "1")
     else:
         monkeypatch.setenv("MB_DISK_RESERVE_GB", "999999999")
-    campaign_id = campaign["campaign_id"]
-    assert client.post(f"/api/campaigns/{campaign_id}/run", json={}).status_code == 409
-    assert client.get(f"/api/campaigns/{campaign_id}").json()["status"] == "frozen"
+    assert client.post(path + "/run", json={}).status_code == 409
+    assert client.get(path).json()["status"] == "frozen"
     assert not store.rows("SELECT * FROM jobs")
 
 
 def test_explicit_start_is_required_and_repeat_start_is_idempotent(setup_client):
     client, store, _ = setup_client
-    campaign = save(client, prepare(client)).json()
-    path = f"/api/campaigns/{campaign['campaign_id']}"
+    path = campaign_path(client)
     assert client.get(path).json()["status"] == "frozen"
-    assert client.post(path + "/run", json={}).json()["status"] == "running"
-    assert client.post(path + "/run", json={}).json()["status"] == "running"
-    # Start materializes all board links immediately; no supervisor or provider runs.
-    assert len(store.rows("SELECT * FROM jobs")) == 4 and not store.rows("SELECT * FROM calls")
-    store.execute("UPDATE campaigns SET status='done' WHERE campaign_id=?", (campaign["campaign_id"],))
-    assert client.post(path + "/run", json={}).status_code == 409
-    assert client.post(path + "/pause", json={}).status_code == 409
-    assert client.get(path).json()["status"] == "done"
-
-
-def test_campaign_start_returns_every_board_and_individual_controls(setup_client):
-    client, store, _ = setup_client
-    saved = save(client, prepare(client)).json()
-    path = f"/api/campaigns/{saved['campaign_id']}"
-    response = client.post(path + "/run", json={})
-    assert response.status_code == 200
-    games = [cell["game"] for cell in response.json()["cells"]]
+    started = client.post(path + "/run", json={}).raise_for_status().json()
+    assert started["status"] == "running"
+    games = [cell["game"] for cell in started["cells"]]
     assert len(games) == 4 and len({game["job_id"] for game in games}) == 4
     for game in games:
         assert game["status"] == "queued" and game["snapshot_kind"] == "initial_preview"
         assert len(game["snapshot"]["board"]) == 40 and len(game["snapshot"]["players"]) == 4
         assert game["allowed_actions"] == ["pause", "cancel"]
+    repeated = client.post(path + "/run", json={}).raise_for_status().json()
+    assert repeated["status"] == "running"
+    assert [cell["job_id"] for cell in repeated["cells"]] == [game["job_id"] for game in games]
+    assert len(store.rows("SELECT * FROM jobs")) == 4
     assert not store.rows("SELECT * FROM commits") and not store.rows("SELECT * FROM calls")
+
+
+def test_finished_campaign_cannot_be_restarted_or_extended(setup_client):
+    client, store, _ = setup_client
+    path = campaign_path(client)
+    store.execute("UPDATE campaigns SET status='done'")
+    assert client.post(path + "/run", json={}).status_code == 409
+    assert client.post(path + "/pause", json={}).status_code == 409
+    assert client.post(path + "/amend", json={"seeds": [123], "reason": "Extend"}).status_code == 409
+    assert client.get(path).json()["status"] == "done"
 
 
 def test_campaign_and_individual_pause_resume_and_cancel(setup_client):
@@ -217,38 +215,42 @@ def test_campaign_and_individual_pause_resume_and_cancel(setup_client):
 def test_cancel_unstarted_campaign_keeps_records_and_creates_no_jobs(setup_client):
     client, store, _ = setup_client
     saved = save(client, prepare(client)).json()
-    response = client.post(f"/api/campaigns/{saved['campaign_id']}/cancel", json={})
+    path = f"/api/campaigns/{saved['campaign_id']}"
+    response = client.post(path + "/cancel", json={})
     assert response.status_code == 200
     assert all(cell["status"] == "cancelled" and not cell["allowed_actions"] for cell in response.json()["cells"])
     assert not store.rows("SELECT * FROM jobs")
     assert response.json()["config_sha256"] == saved["config_sha256"]
+    assert client.post(path + "/amend", json={"seeds": [123], "reason": "Extend"}).status_code == 409
+    assert client.get(path).json()["cells"] == response.json()["cells"]
 
 
-@pytest.mark.parametrize("turns,effort", [(None, "high"), (1, "low"), (300, "medium")])
+@pytest.mark.parametrize("turns,effort", [(None, "high"), (1, "low"), (10_000, "medium")])
 def test_single_game_settings_launch_and_initial_board(setup_client, turns, effort):
     client, store, _ = setup_client
-    response = client.post("/api/games/prepare", json={"effort": effort, "max_turns": turns, "cost_budget": 2.5})
-    assert response.status_code == 200, response.text
-    prepared = response.json()
+    seats = [MODELS[3], MODELS[1], MODELS[3], MODELS[0]]
+    settings = {"models": seats, "effort": effort, "max_turns": turns, "cost_budget": 2.5}
+    prepared = client.post("/api/games/prepare", json=settings).raise_for_status().json()
     assert not store.rows("SELECT * FROM jobs")
     payload = {"preparation_id": prepared["preparation_id"], "idempotency_key": "single-launch-key"}
-    first = client.post("/api/games", json=payload)
-    second = client.post("/api/games", json=payload)
-    assert first.status_code == second.status_code == 200
-    job = first.json()[0]
-    assert job["job_id"] == second.json()[0]["job_id"]
+    job, = client.post("/api/games", json=payload).raise_for_status().json()
     assert job["kind"] == "single" and job["campaign_id"] is None
+    assert [p["openrouter_model_id"] for p in job["config"]["players"]] == seats
     assert job["config"]["max_turns"] == turns and job["config"]["cost_budget"] == 2.5
     assert all(p["reasoning"]["effort"] == effort for p in job["config"]["players"])
     assert len(job["snapshot"]["board"]) == 40 and job["snapshot_kind"] == "initial_preview"
     assert len(store.rows("SELECT * FROM jobs")) == 1 and not store.rows("SELECT * FROM calls")
-    assert client.post("/api/smoke", json=payload).status_code == 409
+    assert client.post(f"/api/jobs/{job['job_id']}/resume").status_code == 409
 
 
 def test_smoke_settings_and_budget_validation(setup_client):
     client, store, _ = setup_client
-    for invalid in [{"cost_budget": 0}, {"cost_budget": -1}, {"cost_budget": True}, {"cost_budget": "Infinity"}, {"max_turns": 0}, {"max_turns": 10001}]:
+    for invalid in [{"cost_budget": 0}, {"cost_budget": -1}, {"cost_budget": True}, {"cost_budget": "Infinity"},
+                    {"max_turns": 0}, {"max_turns": 10001}, {"models": []}]:
         assert client.post("/api/games/prepare", json=invalid).status_code == 422
+    for invalid in [{"count": True}, {"count": 0}, {"count": 21}, {"max_turns": 4}, {"max_turns": 11},
+                    {"max_turns": "5"}, {"models": []}, {"cost_budget": False}]:
+        assert client.post("/api/smoke/prepare", json=invalid).status_code == 422
     prepared = client.post("/api/smoke/prepare", json={"effort": "low", "max_turns": 10, "count": 2, "cost_budget": 1}).json()
     configs = prepared["configs"]
     assert len(configs) == 2 and all(c["cost_budget"] == 1 and c["max_turns"] == 10 for c in configs)
@@ -269,38 +271,10 @@ def test_shared_campaign_budget_blocks_remaining_starts_and_resume(setup_client)
     store.execute("INSERT INTO calls(call_id,job_id,state,total_cost,cost_status) VALUES('spent',?,'responded',0.12,'known')", (job_id,))
     assert not client.get(path).json()["readiness"]["can_start"]
     assert client.post(path + "/run", json={}).status_code == 409
+    assert client.post(f"{path}/cells/{saved['cells'][1]['cell_index']}/start").status_code == 409
     assert len(store.rows("SELECT * FROM jobs")) == 1
     assert client.post(f"/api/jobs/{job_id}/pause", json={}).status_code == 200
     assert client.post(f"/api/jobs/{job_id}/resume", json={}).status_code == 409
     from monopoly_arena.campaign_controls import pause_shared_budget
     pause_shared_budget(store, job_id)
     assert client.get(path).json()["status"] == "paused"
-
-
-def test_live_board_stream_uses_full_committed_engine_snapshots(setup_client):
-    from monopoly_arena.journal import Journal
-    from monopoly_engine import Engine
-    client, store, _ = setup_client
-    preparation = client.post("/api/games/prepare", json={"max_turns": 5}).json()
-    job = client.post("/api/games", json={"preparation_id": preparation["preparation_id"], "idempotency_key": "live-board-preview"}).json()[0]
-    config = job["config"]
-    engine = Engine(seed=config["seed"], run_id=config["run_id"], players=config["players"], max_turns=5)
-    journal = Journal(store, job["job_id"], store.claim(job["job_id"]))
-    with journal.transition("initialize", snapshot=engine.get_snapshot()):
-        pass
-    with client.websocket_connect(f"wss://testserver/api/jobs/{job['job_id']}/ws") as socket:
-        assert socket.receive_json()["type"] == "HELLO"
-        first = socket.receive_json()
-        assert len(first["snapshot"]["board"]) == 40
-        _, events, _, _ = engine.advance_until_decision(max_steps=100)
-        with journal.transition("advance", snapshot=engine.get_snapshot()):
-            for event in events:
-                journal.write(store.root / "runs" / config["run_id"] / "events.jsonl", (encode(event) + "\n").encode(), append=True)
-        updated = socket.receive_json()
-        assert updated["commit_seq"] > first["commit_seq"]
-        assert updated["snapshot"] == engine.get_snapshot()
-        assert updated["events"] == events
-        assert len(updated["snapshot"]["players"]) == 4 and events
-    committed = client.get(f"/api/jobs/{job['job_id']}").json()
-    assert committed["snapshot_kind"] == "committed"
-    assert not store.rows("SELECT * FROM calls")

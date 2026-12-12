@@ -13,6 +13,7 @@ export interface CloudPlayer {
 }
 export interface CloudConfig {
   seed: number; run_id: string; players: CloudPlayer[]; max_turns: number | null; git_sha: string
+  provider_mode?: 'demo' | 'test' | 'live'
   /** Pause threshold on recorded spend in USD. Calls already underway can exceed it. */
   cost_budget?: number | null
   response_policy?: { version: string; fallback_models: Record<string, string>; stages: string[]; trigger: string; max_resolver_calls: number }

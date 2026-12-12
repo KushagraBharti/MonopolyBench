@@ -29,6 +29,7 @@
       "properties": {
         "seed": {"type": "integer"}, "run_id": {"type": "string"}, "git_sha": {"type": "string"},
         "max_turns": {"type": ["integer", "null"], "minimum": 1},
+        "provider_mode": {"enum": ["demo", "test", "live"]},
         "cost_budget": {"type": ["number", "null"], "exclusiveMinimum": 0},
         "players": {"type": "array", "minItems": 4, "maxItems": 4, "items": {
           "type": "object", "required": ["player_id", "name", "openrouter_model_id", "reasoning", "provider"],
