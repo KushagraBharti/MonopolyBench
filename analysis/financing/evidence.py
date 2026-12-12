@@ -52,13 +52,56 @@ def payments(signature: list[Any], emitted: list[Row]) -> str | None:
     return "paid"
 
 
+def canonical_bytes(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def check_witness(witness: Row, bill: list[Any], debt: Row, board: Row) -> int:
+    """Reconcile the three recorded alternatives to declaration without running the engine."""
+    key, cash = debt["decision_id"], debt["cash"]
+    steps = witness["steps"]
+    require(steps and debt["actions"] == ["declare_bankruptcy"], f"Wrong witness opening at {key}")
+    for i, step in enumerate(steps):
+        events = step["events"]
+        match(step, key, decision_id=key, events_sha256=sha256(canonical_bytes(events)).hexdigest())
+        response, credit, asset = events[:3]
+        match(response, key, type="LLM_DECISION_RESPONSE")
+        match(response["payload"], key, decision_id=key, player_id=bill[0], valid=True, action_name=step["action"])
+        if step["action"] == SALE:
+            house, = step["args"]["sell_plan"]
+            match(house, key, kind="HOUSE", count=1)
+            deed = house["space_key"]
+            kind, reason, amount = "HOUSE_SOLD", "SELL_BUILDING", board["salvage"][deed]
+            match(asset["payload"], key, count=1)
+        else:
+            match(step, key, action="mortgage_property")
+            deed = step["args"]["space_key"]
+            kind, reason, amount = "PROPERTY_MORTGAGED", "MORTGAGE", board["prices"][deed]
+            match(asset["payload"], key, amount=amount)
+        match(asset, key, type=kind)
+        match(asset["payload"], key, player_id=bill[0], space_index=board["indices"][deed])
+        match(credit, key, type="CASH_CHANGED")
+        match(credit["payload"], key, player_id=bill[0], reason=reason, delta=amount)
+        last = i == len(steps) - 1
+        require(sum(e["type"] == "CASH_CHANGED" for e in events) == (3 if last else 1),
+                f"Unexpected cash movement in rent witness at {key}")
+        cash += amount
+        require((cash >= bill[2]) == last and payments(bill, events) == ("paid" if last else None),
+                f"Witness settlement at {key}")
+        if not last:
+            match(events[-1], key, type="LLM_DECISION_REQUESTED")
+            key = events[-1]["payload"]["decision_id"]
+    match(witness, key, paid=True, cash_after=cash - bill[2])
+    return len(steps)
+
+
 def events_for(game: int, run: str, events: list[Row], files: Sources, replay: Row) -> None:
     """Compare stored events with the separately frozen October per-event and stream digests."""
     hashes = files.document(f"{OCTOBER}/inputs/g{game:02}/event_hashes.json")
     stream = sha256()
     for i, (event, expected) in enumerate(zip(events, hashes, strict=True)):
         match(event, f"G{game} event {i}", seq=i, run_id=run, event_id=f"{run}-evt-{i:06}")
-        canonical = json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+        canonical = canonical_bytes(event)
         require(sha256(canonical).hexdigest() == expected, f"G{game} event {i} differs from October")
         stream.update(canonical + b"\n")
     match(replay, run, game=game, terminal=True, canonical_events=len(events),
@@ -253,6 +296,7 @@ class Debts:
             if cert["certificate"] == "legal_payment_witness":
                 payable = True
                 require(position in {(12, 190), (12, 249), (17, 234)}, "Unexpected payment witness")
+                self.totals["witness_steps"] += check_witness(cert["witness"], self.bill, debt, self.board)
             else:
                 require((debt["Ustar"] < debt["debt"]) == (cert["certificate"] == "upper_bound_impossibility"),
                         f"Bound disagreement at {ids[0]}")
@@ -290,7 +334,8 @@ def census() -> Counter[str]:
     for key, space in spaces.items():
         if space["kind"] == "PROPERTY":
             groups.setdefault(space["group"], set()).add(key)
-    values = {"prices": {k: s["price"] // 2 for k, s in spaces.items() if s.get("price")},
+    values = {"indices": {k: s["index"] for k, s in spaces.items()},
+              "prices": {k: s["price"] // 2 for k, s in spaces.items() if s.get("price")},
               "salvage": {k: board["house_cost_by_group"].get(s.get("group"), 0) // 2 for k, s in spaces.items()}}
     audit = data["historical_audit_results"]
     offers = index(data["offers"], "game", "decision_id")
@@ -352,7 +397,7 @@ def census() -> Counter[str]:
           episodes=188, paid=128, bankrupt=60, declared=56, automatic=4, upper_bound_impossibility=56,
           exhaustive_financing_impossibility=1, legal_payment_witness=3, buildings=30, kept=28,
           sale_available=29, kept_with_sale_available=27, recorded_payable=131,
-          required_collateral=16, additional_fields=21)
+          required_collateral=16, additional_fields=21, witness_steps=18)
     return totals
 
 

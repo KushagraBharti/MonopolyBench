@@ -15,7 +15,7 @@ Historical runs used earlier treatments and remain exploratory evidence.
 
 ## Research paper
 
-**Does paying the bill demonstrate planning?** [Four mortgages, one deed left out](paper/financing.pdf) shows why counting successful moves can be misleading. Two simple rules paid the same 131 historical bills. With buildings at stake and enough immediate collateral, one kept every building in 30 of 30 cases and the other in one.
+**Does paying the bill demonstrate planning?** [Four mortgages, one deed left out](paper/financing.pdf) shows why counting successful moves can be misleading. Two rules with opposite priorities paid exactly the same 131 historical bills. Where immediate mortgages sufficed and a sale was possible, those priorities forced different choices. The recorded players kept every building on 27 of the 29 occasions.
 
 In a separate offline comparison, checking up to two deeds to take or omit solved 1,024 of 1,024 smaller portfolios and 263 of 1,024 larger ones. The [interactive figure](paper/financing.html) explains the arithmetic. The [review guide](docs/review/README.md) separates these deterministic results from the [earlier model receipts](docs/review/receipt_totals.md) and a [proposed instruction-following study](analysis/financing/trial/protocol.md). No new model study has run.
 

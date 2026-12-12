@@ -48,7 +48,7 @@ To inspect an original source without running it, use the file name from the ind
 
 ```sh
 REV=8591a7eb77e47159ffc6ef1c3c0fc3ad478d5e23
-git show "$REV:scripts/research/simulate_e1_design.py" | sed -n '405,453p'
+git show "${REV}:scripts/research/simulate_e1_design.py" | sed -n '405,453p'
 mkdir -p output
 D=$(mktemp -d output/legacy-sources.XXXXXX)
 git archive "$REV" scripts/research analysis/unify_legacy_qualitative_contract.py | tar -x -C "$D"

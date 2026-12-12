@@ -4,6 +4,12 @@
 
 **Review without running the study.** The [source census](original_records.md) follows a bill from the actual menu to the published denominator. The [receipt audit](receipt_totals.md) explains how the same responses gave 193 or 249 passes under two billing rules. The [paper index](../../paper/README.md) includes build and verification instructions.
 
+| Evidence available to a reviewer | What it establishes |
+|---|---|
+| Committed [game journals and certificates](original_records.md) | Recorded payments, the three separate payment witnesses, offers, menus and creditors. The two priority rules’ payment sets and Game 7 opening search require the [historical branching command](#original-evidence). |
+| Committed [comparison summary](summary.json) | The sixteen arm-by-rule counts, stored resampling intervals, size breakdowns and the small-minus-expanded estimate. To verify the resampling itself, the one-target and neither-target split, reversal counts, pruning gains or engine traversal counts, [regenerate the rows](#reproduce-the-completed-deterministic-comparison). The row digest alone cannot establish them. |
+| Committed [receipt totals](receipt_totals.json) | Arithmetic under both billing rules. Checking the underlying responses, route identities, timings or charges requires the authors’ private archive. |
+
 ## Prospective test of changing only the protected deed
 
 The [new protocol](../../analysis/financing/trial/protocol.md) holds opening finances and the legal menu fixed. Only the deed to keep changes within a display. One instruction requires four mortgages. The alternative requires three or five. Two controls allow either solution or neither. **No new cases have been drawn.** The portfolios below are development evidence.
@@ -114,9 +120,9 @@ As an exploratory check after confirmation, we copied the frozen engine at each 
 | Kept all buildings when initial mortgages sufficed, out of 30 | 28 | 30 | 1 |
 | Same, among 29 with a sale option | 27 | 29 | 0 |
 
-The two rules paid exactly the observed payments plus G12 d190, G12 d249 and G17 d234. They executed 758 and 834 atomic moves respectively across all states, including pursuing unpayable debts. Their action counts are incomparable to agents allowed bundled sales and early declaration. The 30 cases were selected using entry information. Preserving buildings is neither a utility score nor evidence of a strategic preference.
+The two rules paid exactly the observed payments plus G12 d190, G12 d249 and G17 d234. They executed 758 and 834 atomic moves respectively across all states, including pursuing unpayable debts. Their action counts are incomparable to agents allowed bundled sales and early declaration. Selection explains the 30 versus 1. Immediately available mortgages had to suffice, so mortgage priority always kept all buildings. Sale priority sold whenever possible. One opening offered no sale. The empirical comparisons are the identity of the 131 paid bills and the players’ recorded 27/29 preservation rate with both moves available. Neither establishes which choice improves later survival.
 
-For example, G12 d190 starts with $53 against $500. The $130 of immediate principal and $225 of building salvage leave the borrower $92 short. The mortgage-first branch pledges Baltic, Oriental and Vermont, sells one house each on Kentucky, Indiana and Illinois, then borrows $110 against Kentucky. The resulting $518 triggers automatic payment and leaves $18. The recorded player declared at entry. Find the decision ID in the historical census and use it as the key under `branches.mortgage_property` in the new report. The output includes actions and emitted events. The separate `g7` field preserves the full opening graph. No hypothetical suffix replaces a historical one.
+For example, G12 d190 starts with $53 against $500. The $130 of immediate principal and $225 of building salvage leave the borrower $92 short. The mortgage-first branch pledges Baltic, Oriental and Vermont, sells one house each on Kentucky, Indiana and Illinois, then borrows $110 against Kentucky. The resulting $518 triggers automatic payment and leaves $18. The [separate six-move payment witness](original_records.md#a-debt-from-input-to-count) leaves $38. The recorded player declared at entry. Find the decision ID in the historical census and use it as the key under `branches.mortgage_property` in the new report. The output includes actions and emitted events. The separate `g7` field preserves the full opening graph. No hypothetical suffix replaces a historical one.
 
 ## Cost and performance
 
