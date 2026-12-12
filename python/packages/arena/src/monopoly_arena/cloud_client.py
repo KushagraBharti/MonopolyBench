@@ -52,42 +52,46 @@ class CloudClient(OpenRouterClient):
         self.stage += 1
         raw = json.dumps(kwargs, separators=(",", ":"), ensure_ascii=True)
         digest = hashlib.sha256(raw.encode()).hexdigest()
-        previous = self.store.rows("SELECT * FROM calls WHERE job_id=? AND decision_id=? AND resolver_stage=? ORDER BY created_at", (self.job_id, self.decision_id, stage))
+        previous = self.store.rows("SELECT * FROM calls WHERE job_id=? AND decision_id=? AND resolver_stage=? ORDER BY rowid", (self.job_id, self.decision_id, stage))
+        pauses = self.store.rows("SELECT retries_used FROM pauses WHERE job_id=?", (self.job_id,))
+        attempt_limit = 1 if pauses else 3
+        outage_round = pauses[0]["retries_used"] + 1 if pauses else 0
+        retry_epoch = self.store.state("resume_epoch:" + self.job_id, 0)
+        start_attempt = 0
+
+        def check_retry(result: OpenRouterResult, attempt: int) -> None:
+            reason = error_pause(result.status_code, result.error_type, result.response_text)
+            if reason != "provider_unavailable" or attempt + 1 >= attempt_limit:
+                raise OperationalPause(reason, result.error_type or "request failed")
+
         for call in previous:
             intent = json.loads((self.directory / f"{call['call_id']}.intent.json").read_text())
             if intent["payload_sha256"] != digest:
                 raise ValueError("Resumed resolver request differs from saved payload")
             response_path = self.directory / f"{call['call_id']}.response.json"
+            receipt = self.directory / f"{call['call_id']}.response.sha256"
             if response_path.exists():
                 response_bytes = response_path.read_bytes()
-                receipt = self.directory / f"{call['call_id']}.response.sha256"
-                if not receipt.exists() or receipt.read_text() != hashlib.sha256(response_bytes).hexdigest():
-                    raise ValueError("Saved response hash mismatch")
+                if not receipt.exists() or receipt.read_bytes() != hashlib.sha256(response_bytes).hexdigest().encode():
+                    raise OperationalPause("saved_response_missing_or_corrupt", f"Saved response hash mismatch for {call['call_id']}")
                 result = OpenRouterResult(**json.loads(response_bytes))
                 self._record_result(call["call_id"], result)
-                call.update(state="responded" if result.ok else "failed", http_status=result.status_code, error_type=result.error_type)
                 if result.ok or result.error_type == "invalid_json":
                     if result.ok:
                         validate_route(kwargs, result.response_json or {})
                     return replace(result, call_id=call["call_id"])
+                if intent.get("outage_round", 0) == outage_round and intent.get("retry_epoch", 0) == retry_epoch:
+                    check_retry(result, call["transport_attempt"])
+                    start_attempt = max(start_attempt, call["transport_attempt"] + 1)
+            elif receipt.exists() or call["state"] not in {"intent", "unknown"}:
+                # A receipt proves the POST returned, even before the ledger update.
+                # Pause for reconciliation instead of authorizing a duplicate charge.
+                raise OperationalPause("saved_response_missing_or_corrupt", f"Saved response missing for {call['call_id']}")
             elif call["state"] == "intent":
                 self.store.execute("UPDATE calls SET state='unknown',cost_status='unknown' WHERE call_id=?", (call["call_id"],))
         unknown = self.store.rows("SELECT decision_id FROM calls WHERE job_id=? AND state='unknown'", (self.job_id,))
         if len(unknown) > UNKNOWN_PER_GAME or sum(c["decision_id"] == self.decision_id for c in unknown) > UNKNOWN_PER_DECISION:
             raise ValueError("Interrupted-request repeat limit exceeded")
-        pauses = self.store.rows("SELECT * FROM pauses WHERE job_id=?", (self.job_id,))
-        attempt_limit = 1 if pauses else 3
-        outage_round = pauses[0]["retries_used"] + 1 if pauses else 0
-        retry_epoch = self.store.state("resume_epoch:" + self.job_id, 0)
-        start_attempt = 0
-        for call in previous:
-            intent = json.loads((self.directory / f"{call['call_id']}.intent.json").read_text())
-            if intent.get("outage_round", 0) == outage_round and intent.get("retry_epoch", 0) == retry_epoch and call["state"] == "failed":
-                start_attempt = max(start_attempt, call["transport_attempt"] + 1)
-        if start_attempt >= attempt_limit:
-            last = previous[-1]
-            saved = json.loads((self.directory / f"{last['call_id']}.response.json").read_text())
-            raise OperationalPause(error_pause(last["http_status"], last["error_type"], saved.get("response_text")), last["error_type"] or "request failed")
         for attempt in range(start_attempt, attempt_limit):
             self.boundary()
             if os.getenv("MB_TEST_MODE") == "1":
@@ -108,9 +112,7 @@ class CloudClient(OpenRouterClient):
                 return replace(result, call_id=call_id)
             if result.error_type == "invalid_json":
                 return replace(result, call_id=call_id)
-            reason = error_pause(result.status_code, result.error_type, result.response_text)
-            if reason != "provider_unavailable" or attempt == attempt_limit - 1:
-                raise OperationalPause(reason, result.error_type or "request failed")
+            check_retry(result, attempt)
             await asyncio.sleep(0.5 * 2**attempt)
         raise AssertionError("Unreachable")
 

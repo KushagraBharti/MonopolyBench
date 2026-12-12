@@ -76,11 +76,13 @@ class Journal:
                 data = old + data
             prior.update(data=base64.b64encode(data).decode(), length=len(data), sha256=hashlib.sha256(data).hexdigest())
             return
-        existing = path.read_bytes() if path.exists() else b""
+        # Append intents need only the offset. _apply verifies the actual committed
+        # prefix once all targets are known, before making any changes.
+        existing = path.read_bytes() if not append and path.exists() else b""
         if not append and existing == data:
             return
         # Overwrites preserve their exact previous bytes in the durable record.
-        self.pending[name] = {"path": name, "offset": len(existing) if append else 0,
+        self.pending[name] = {"path": name, "offset": path.stat().st_size if append and path.exists() else 0,
                               "previous_sha256": hashlib.sha256(existing).hexdigest() if not append else None,
                               "previous": base64.b64encode(existing).decode() if not append else None,
                               "length": len(data), "sha256": hashlib.sha256(data).hexdigest(),
@@ -93,6 +95,7 @@ class Journal:
             raise ValueError("Journal sequence gap")
         offsets = json.loads(last["offsets_json"])
         repairs = []
+        validated = []
         # Validate all targets before changing any file.
         for target in record["targets"]:
             path = self.target_path(target["path"])
@@ -111,21 +114,24 @@ class Journal:
                 raise ValueError(f"Journal overwrite contradiction: {path}")
             if repairing and ((target["append"] and len(old) < offset+len(data)) or (not target["append"] and old != data)):
                 repairs.append({"path": target["path"], "start": len(old) if target["append"] else 0, "end": offset+len(data), "sha256": target["sha256"]})
+            # A pending append may already have a matching partial tail after a crash.
+            # Keep its length, never an entire log per target, until all checks pass.
+            validated.append((target, path, data, len(old), b"" if target["append"] else old))
+            del old
         # Persist the repair intent before touching bytes. A restart after the writes
         # but before the ledger commit must retain evidence that repair was needed.
         receipt = self.directory / "recovery" / "repairs" / f"{record['journal_seq']}.json"
         if repairs and not receipt.exists():
             atomic_write(receipt, encode({"commit_seq": record["journal_seq"], "files": repairs}).encode())
-        for target in record["targets"]:
-            path = self.root / target["path"]
-            data = base64.b64decode(target["data"])
-            old = path.read_bytes() if path.exists() else b""
+        for target, path, data, length, old in validated:
             if target["append"]:
                 offset = target["offset"]
-                if len(old) < offset+len(data):
+                if length < offset+len(data):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with path.open("ab") as handle:
-                        handle.write(data[len(old)-offset:])
+                        if handle.tell() != length:
+                            raise ValueError(f"Journal target changed during append: {path}")
+                        handle.write(data[length-offset:])
                         handle.flush()
                         os.fsync(handle.fileno())
                     fsync_directory(path.parent)
@@ -207,9 +213,8 @@ class Journal:
                     old = previous
             if not path.exists() or len(old) != expected["bytes"] or hashlib.sha256(old).hexdigest() != expected["sha256"]:
                 raise ValueError(f"Committed file contradiction: {name}")
-        job = self.store.job(self.job_id)
         tracked = set(expected_files) | set(pending_targets)
-        for directory in (self.root / "runs" / job["run_id"], self.root / "quality_check" / job["run_id"], self.directory / "snapshots"):
+        for directory in self.allowed_roots:
             for path in directory.rglob("*"):
                 if path.is_symlink():
                     raise ValueError("Symlink in canonical artifacts")
@@ -230,17 +235,6 @@ class Journal:
                     raise ValueError(f"Unjournaled canonical file: {path}")
         for record in pending:
             self._apply(record, repairing=True)
-
-    def compact(self) -> None:
-        records = read_jsonl_strict(self.path)
-        index = []
-        for record in records:
-            for target in record["targets"]:
-                target.pop("data", None)
-                target.pop("previous", None)
-            index.append(encode(record))
-        atomic_write(self.directory / "journal_index.jsonl", ("\n".join(index)+"\n").encode())
-        # Keep the journal until the immutable package is published; deletion is a separate operation.
 
 
 class JournalRunFiles(RunFiles):

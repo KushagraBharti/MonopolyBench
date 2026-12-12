@@ -73,14 +73,26 @@ def freeze(store: JobStore, config: dict[str, Any]) -> dict[str, Any]:
     return store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))[0]
 
 
-def insert_cells(db: Any, campaign_id: str, seeds: list[int], order_seed: int, start: int) -> None:
+def planned_cells(campaign_id: str, seeds: list[int], order_seed: int, start: int = 0) -> list[dict[str, Any]]:
+    """Use the same cell identity, rotation and rank for review, freeze and amendments."""
     matrix = [(seed, MODELS[offset:] + MODELS[:offset]) for seed in seeds for offset in range(4)]
     order = list(range(len(matrix)))
     random.Random(order_seed).shuffle(order)
-    ranks = {index: rank+start for rank, index in enumerate(order)}
+    ranks = {index + start: rank + start for rank, index in enumerate(order)}
+    cells = []
     for index, (seed, models) in enumerate(matrix, start):
-        run_id = f"{campaign_id}-{index}-{hashlib.sha256(encode([seed, models, None]).encode()).hexdigest()[:10]}"
-        db.execute("INSERT INTO cells(campaign_id,cell_index,run_id,seed,seat_order_json,execution_rank,status) VALUES(?,?,?,?,?,?,'queued')", (campaign_id, index, run_id, seed, encode(models), ranks[index-start]))
+        suffix = hashlib.sha256(encode([seed, models, None]).encode()).hexdigest()[:10]
+        cells.append({"campaign_id": campaign_id, "cell_index": index, "run_id": f"{campaign_id}-{index}-{suffix}",
+                      "seed": seed, "execution_rank": ranks[index], "models_by_seat": models, "status": "planned_not_started"})
+    return cells
+
+
+def insert_cells(db: Any, campaign_id: str, seeds: list[int], order_seed: int, start: int) -> None:
+    db.executemany(
+        "INSERT INTO cells(campaign_id,cell_index,run_id,seed,seat_order_json,execution_rank,status) VALUES(?,?,?,?,?,?,'queued')",
+        ((campaign_id, cell["cell_index"], cell["run_id"], cell["seed"], encode(cell["models_by_seat"]), cell["execution_rank"])
+         for cell in planned_cells(campaign_id, seeds, order_seed, start)),
+    )
 
 
 def amend(store: JobStore, campaign_id: str, seeds: list[int], reason: str) -> None:

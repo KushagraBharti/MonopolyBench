@@ -5,14 +5,13 @@ import copy
 import hashlib
 import json
 import os
-import random
 import shutil
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Mapping
 
-from .cloud_campaign import freeze
-from .execution_policy import MODELS, MAX_ACTIVE_GAMES
+from .cloud_campaign import freeze, planned_cells
+from .execution_policy import MAX_ACTIVE_GAMES
 from .job_store import JobStore, encode
 from .research_registry import load_seed_registry, research_dir, validate_campaign_config
 from .worker import build_identity
@@ -106,17 +105,7 @@ def prepare(store: JobStore, *, name: str, seed_blocks: int, concurrency: int, c
             analysis["billing"]["recorded_spend_pause_threshold_usd"] = cost_budget
             analysis["billing"]["launch_gate"] = "Pause new requests at the reported-spend threshold; missing costs pause capped execution. In-flight and concurrent calls may overshoot. Existing funds only, no purchases."
             limits["monetary_stop"] = analysis["billing"]["launch_gate"]
-        order = list(range(seed_blocks * 4))
-        random.Random(order_seed).shuffle(order)
-        ranks = {index: rank for rank, index in enumerate(order)}
-        cells: list[dict[str, Any]] = []
-        for index in range(seed_blocks * 4):
-            seed = seeds[index // 4]
-            offset = index % 4
-            models = MODELS[offset:] + MODELS[:offset]
-            suffix = hashlib.sha256(encode([seed, models, None]).encode()).hexdigest()[:10]
-            cells.append({"campaign_id": campaign_id, "cell_index": index, "run_id": f"{campaign_id}-{index}-{suffix}",
-                          "seed": seed, "execution_rank": ranks[index], "models_by_seat": models, "status": "planned_not_started"})
+        cells = planned_cells(campaign_id, seeds, order_seed)
         cells.sort(key=lambda r: r["execution_rank"])
         draw = {"cohort_id": campaign_id, "count": seed_blocks, "created_at": time.time(), "source_commit": identity["git_sha"],
                 "status": "recorded_before_execution", "entropy_hex": entropy.hex(), "entropy_sha256": hashlib.sha256(entropy).hexdigest(),
