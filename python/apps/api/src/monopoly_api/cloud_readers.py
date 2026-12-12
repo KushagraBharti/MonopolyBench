@@ -1,103 +1,133 @@
-"""Incremental, bounded indexes over published cloud artifacts."""
+"""Per-job indexes over published bytes. Read the journal only to discover file names."""
 from __future__ import annotations
 
 from collections import OrderedDict
 import json
-from pathlib import Path
-import threading
+from threading import Lock
 from typing import Any
 
 from monopoly_arena.job_store import JobStore
 from monopoly_telemetry.inventory import safe_path
 from monopoly_telemetry.run_files import build_run_files
-from .decision_index import DecisionIndex
+from .decision_index import DecisionIndex, Stamp, file_stamp
 
 
 class JobReadIndex:
     def __init__(self, store: JobStore, job: dict[str, Any]):
-        self.store, self.job = store, job
-        self.files: dict[str, dict[str, Any]] = {}
-        self.journal_offset = 0
-        self.decision_offset = 0
-        self.revision = 0
-        self.inventory_key: tuple[int, int] | None = None
+        self.store = store
+        self.job_id = job["job_id"]
+        self.directory = store.root / "jobs" / self.job_id
         self.run_files = build_run_files(store.root / "runs", job["run_id"])
-        self.prompt_paths: list[Path] = []
-        self.decisions = DecisionIndex(self.run_files, entries=[], prompt_paths=self.prompt_paths)
+        self.prefix = f"runs/{job['run_id']}/"
+        self.lock = Lock()
+        self._reset()
 
-    def refresh(self) -> None:
-        store, job = self.store, self.job
-        rows = store.rows("SELECT commit_seq,offsets_json FROM commits WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1", (job["job_id"],))
+    def _reset(self) -> None:
+        self.files: dict[str, dict[str, Any]] = {}
+        self.journal_offset = self.file_revision = self.decision_offset = self.revision = 0
+        self.inventory_key: Stamp = None
+        self.decisions = DecisionIndex(self.run_files, entries=())
+
+    def refresh(self, *, decisions: bool = False, files: bool = False) -> None:
+        rows = self.store.rows(
+            "SELECT commit_seq,offsets_json FROM commits WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1",
+            (self.job_id,),
+        )
         revision = rows[0]["commit_seq"] if rows else 0
         offsets = json.loads(rows[0]["offsets_json"]) if rows else {}
-        directory = store.root / "jobs" / job["job_id"]
-        frozen = directory / "artifact_inventory.json"
-        changed = False
-        if frozen.exists():
-            stat = frozen.stat()
-            key = (stat.st_mtime_ns, stat.st_size)
-            if key != self.inventory_key:
-                self.files = {safe_path(entry["path"]): {"path": entry["path"], "bytes": entry["bytes"]} for entry in json.loads(frozen.read_text())["files"] if entry["path"] != ".writer.lock"}
-                self.inventory_key = key
-                changed = True
-        elif revision > self.revision:
-            prefix = f"runs/{job['run_id']}/"
-            with (directory / "journal.jsonl").open("rb") as handle:
-                handle.seek(self.journal_offset)
-                while True:
-                    line = handle.readline()
-                    if not line or not line.endswith(b"\n"):
-                        break
-                    record = json.loads(line)
-                    if record["journal_seq"] > revision:
-                        break
-                    for target in record["targets"]:
-                        if target["path"].startswith(prefix):
-                            name = safe_path(target["path"][len(prefix):])
-                            self.files[name] = {"path": name, "bytes": target["offset"] + target["length"]}
-                            changed = True
-                    self.journal_offset = handle.tell()
-        if changed:
-            self.prompt_paths[:] = [self.run_files.run_dir / name for name in self.files if name.startswith("prompts/")]
-        end = offsets.get(f"runs/{job['run_id']}/decisions.jsonl", {}).get("bytes", 0)
-        if end > self.decision_offset:
+        end = offsets.get(self.prefix + "decisions.jsonl", {}).get("bytes", 0)
+        if revision < self.revision or end < self.decision_offset:
+            self._reset()
+        if decisions and end > self.decision_offset:
             with self.run_files.decisions_path.open("rb") as handle:
                 handle.seek(self.decision_offset)
                 while handle.tell() < end:
-                    line = handle.readline(end-handle.tell())
+                    line = handle.readline(end - handle.tell())
                     if not line.endswith(b"\n"):
                         raise ValueError("Incomplete committed decision record")
                     self.decisions.record_entry(json.loads(line))
-                self.decision_offset = end
+                    self.decision_offset = handle.tell()
+        if files:
+            self._read_files(revision)
+            # Append ledgers can already have a later physical tail. Only the
+            # offset from this same database read authorizes a download.
+            for name, limit in offsets.items():
+                if name.startswith(self.prefix):
+                    relative = name[len(self.prefix):]
+                    if relative in self.files:
+                        self.files[relative].update(limit, append=True)
         self.revision = revision
+
+    def _read_files(self, revision: int) -> None:
+        frozen = self.directory / "artifact_inventory.json"
+        key = file_stamp(frozen)
+        if key is not None:
+            if key != self.inventory_key:
+                self.files = {safe_path(row["path"]): row for row in json.loads(frozen.read_bytes())["files"]
+                              if row["path"] != ".writer.lock"}
+                self.inventory_key = key
+            return
+        if self.inventory_key is not None:
+            self.files.clear()
+            self.inventory_key = None
+            self.journal_offset = self.file_revision = 0
+        if revision == self.file_revision:
+            return
+        with (self.directory / "journal.jsonl").open("rb") as handle:
+            handle.seek(self.journal_offset)
+            while self.file_revision < revision:
+                line = handle.readline()
+                if not line.endswith(b"\n"):
+                    raise ValueError("Incomplete committed journal")
+                record = json.loads(line)
+                if record["journal_seq"] != self.file_revision + 1:
+                    raise ValueError("Journal sequence gap")
+                for target in record["targets"]:
+                    if target["path"].startswith(self.prefix):
+                        name = safe_path(target["path"][len(self.prefix):])
+                        self.files[name] = {"path": name, "bytes": target["offset"] + target["length"],
+                                            "sha256": target["sha256"]}
+                self.journal_offset = handle.tell()
+                self.file_revision += 1
 
 
 class CloudReaders:
     def __init__(self, store: JobStore, capacity: int = 32):
         self.store, self.capacity = store, capacity
         self.indexes: OrderedDict[str, JobReadIndex] = OrderedDict()
-        self.lock = threading.RLock()
+        self.lock = Lock()
 
     def _index(self, job: dict[str, Any]) -> JobReadIndex:
-        job_id = job["job_id"]
-        index = self.indexes.get(job_id)
-        if index is None:
-            index = JobReadIndex(self.store, job)
-            self.indexes[job_id] = index
-        self.indexes.move_to_end(job_id)
-        while len(self.indexes) > self.capacity:
-            self.indexes.popitem(last=False)
-        index.refresh()
-        return index
+        with self.lock:
+            job_id = job["job_id"]
+            index = self.indexes.get(job_id)
+            if index is None or index.run_files.run_id != job["run_id"]:
+                index = self.indexes[job_id] = JobReadIndex(self.store, job)
+            self.indexes.move_to_end(job_id)
+            if len(self.indexes) > self.capacity:
+                self.indexes.popitem(last=False)
+            return index
 
     def artifacts(self, job: dict[str, Any]) -> list[dict[str, Any]]:
-        with self.lock:
-            return [dict(entry) for entry in self._index(job).files.values()]
+        index = self._index(job)
+        with index.lock:
+            index.refresh(files=True)
+            return [{"path": name, "bytes": row["bytes"]} for name, row in index.files.items()]
+
+    def artifact(self, job: dict[str, Any], path: str) -> dict[str, Any]:
+        index = self._index(job)
+        with index.lock:
+            index.refresh(files=True)
+            return dict(index.files[safe_path(path)])
 
     def decisions(self, job: dict[str, Any], cursor: int) -> list[dict[str, Any]]:
-        with self.lock:
-            return self._index(job).decisions.ordered(limit=cursor+50)[cursor:]
+        index = self._index(job)
+        with index.lock:
+            index.refresh(decisions=True)
+            return index.decisions.ordered(limit=50, offset=cursor)
 
     def bundle(self, job: dict[str, Any], decision_id: str) -> dict[str, Any] | None:
-        with self.lock:
-            return self._index(job).decisions.get_bundle(decision_id)
+        index = self._index(job)
+        with index.lock:
+            index.refresh(decisions=True, files=True)
+            return index.decisions.get_bundle(decision_id, published=index.files)

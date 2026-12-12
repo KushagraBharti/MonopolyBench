@@ -11,7 +11,7 @@ import time
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,7 +22,7 @@ from monopoly_arena.budget import BudgetStatus, account_cost, budget_status, cam
 from monopoly_arena.cloud_preflight import preflight
 from monopoly_arena.execution_policy import MODELS, MAX_ACTIVE_GAMES, data_root
 from monopoly_arena.job_store import JobStore
-from monopoly_telemetry.inventory import safe_path
+from monopoly_telemetry.inventory import file_fingerprint
 from .auth import Auth, COOKIE, SESSION_SECONDS
 from .live import live, LiveHub
 from .cloud_readers import CloudReaders
@@ -506,21 +506,34 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
     @app.get("/api/jobs/{job_id}/artifacts")
     def artifacts(job_id: str, path: str | None = None):
         job = store.job(job_id)
-        directory = store.root / "runs" / job["run_id"]
-        published = readers.artifacts(job)
-        entries = {entry["path"]: directory / entry["path"] for entry in published}
-        commits = store.rows("SELECT offsets_json FROM commits WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1", (job_id,))
-        offsets = json.loads(commits[0]["offsets_json"]) if commits else {}
         if path is None:
-            return published
-        safe_path(path)
-        if path not in entries or not entries[path].resolve().is_relative_to(directory.resolve()):
+            return readers.artifacts(job)
+        entry = readers.artifact(job, path)
+        root = store.root / "runs" / job["run_id"]
+        source = root / path
+        if root.is_symlink() or source.is_symlink() or not source.resolve().is_relative_to(root.resolve()):
             raise KeyError(path)
-        committed = offsets.get(f"runs/{job['run_id']}/{path}")
-        if committed:
-            with entries[path].open("rb") as handle:
-                return Response(handle.read(committed["bytes"]), media_type="application/x-ndjson")
-        return FileResponse(entries[path])
+        if not entry.get("append"):
+            if file_fingerprint(source)["sha256"] != entry["sha256"]:
+                raise ValueError("Committed artifact changed")
+            return FileResponse(source)
+
+        end = entry["bytes"]
+        if source.stat().st_size < end:
+            raise ValueError("Committed artifact truncated")
+
+        def committed_bytes():
+            with source.open("rb") as stream:
+                remaining = end
+                while remaining:
+                    chunk = stream.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("Committed artifact truncated")
+                    remaining -= len(chunk)
+                    yield chunk
+
+        return StreamingResponse(committed_bytes(), media_type="application/x-ndjson",
+                                 headers={"Content-Length": str(end)})
 
     @app.websocket("/api/jobs/{job_id}/ws")
     async def websocket(websocket: WebSocket, job_id: str):

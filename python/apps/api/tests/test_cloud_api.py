@@ -245,6 +245,13 @@ def test_decision_pages_and_artifacts_only_expose_committed_bytes(cloud, monkeyp
     assert bundle["attempts"][0]["system_prompt"] == "committed prompt"
     assert client.get(base + "/decisions/unpublished").status_code == 404
     assert client.get(base + "/artifacts?path=decisions.jsonl").content == committed
+    prompt = files.prompts_dir / "decision_d300_system.txt"
+    assert client.get(base + "/artifacts?path=prompts/" + prompt.name).content == b"committed prompt"
+    prompt.write_bytes(b"unpublished data")
+    assert client.get(base + "/decisions/d300").status_code == 409
+    assert client.get(base + "/artifacts?path=prompts/" + prompt.name).status_code == 409
+    files.decisions_path.write_bytes(committed[:-1])
+    assert client.get(base + "/artifacts?path=decisions.jsonl").status_code == 409
 
 
 def test_shared_tailer_disconnects_only_slow_viewer(cloud):
@@ -346,6 +353,7 @@ def test_decision_cache_tails_new_commits_without_rescanning_journal(cloud, monk
     monkeypatch.setattr(Path, "open", opened)
     readers = CloudReaders(store)
     assert readers.decisions(job, 0)[0]["decision_id"] == "first"
+    assert positions == []  # Published byte limits suffice to render a decision page.
     assert readers.bundle(job, "first")["attempts"][0]["system_prompt"] == "x" * 100_000
     readers.artifacts(job)
     assert positions == [0]

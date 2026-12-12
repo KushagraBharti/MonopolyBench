@@ -212,11 +212,19 @@ def model_detail(model_id: str) -> dict:
 
 
 @app.get("/runs/{run_id}/decisions")
-def runs_decisions(run_id: str, limit: int | None = Query(None, ge=1, le=1000)) -> dict:
-    decisions = run_manager.get_decisions_for_run(run_id, limit=limit)
+def runs_decisions(
+    run_id: str, limit: int | None = Query(None, ge=1, le=1000), cursor: int | None = Query(None, ge=0),
+) -> dict:
+    page_size = limit if cursor is None else (limit or 50)
+    take = page_size + 1 if cursor is not None and page_size else page_size
+    decisions = run_manager.get_decisions_for_run(run_id, limit=take, offset=cursor or 0)
     if decisions is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    return {"run_id": run_id, "decisions": decisions}
+    result: dict[str, Any] = {"run_id": run_id, "decisions": decisions}
+    if cursor is not None and page_size:
+        result["next_cursor"] = cursor + page_size if len(decisions) > page_size else None
+        result["decisions"] = decisions[:page_size]
+    return result
 
 
 @app.get("/runs/{run_id}/decisions/{decision_id}")

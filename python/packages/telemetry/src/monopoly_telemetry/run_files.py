@@ -134,7 +134,7 @@ class RunFiles:
         response: dict[str, Any] | None,
         parsed: dict[str, Any] | None,
     ) -> None:
-        prefix = _prompt_file_prefix(decision_id, attempt_index=attempt_index)
+        prefix = prompt_file_prefix(decision_id, attempt_index)
         self.prompts_dir.mkdir(parents=True, exist_ok=True)
         try:
             self._write_prompt_artifact_files(
@@ -146,7 +146,7 @@ class RunFiles:
                 parsed=parsed,
             )
         except OSError:
-            compact_prefix = _compact_prompt_file_prefix(decision_id, attempt_index=attempt_index)
+            compact_prefix = prompt_file_prefix(decision_id, attempt_index, compact=True)
             if compact_prefix == prefix:
                 raise
             self._write_prompt_artifact_files(
@@ -201,7 +201,7 @@ class RunFiles:
     ) -> None:
         if self.quality_dir is None:
             return
-        prefix = _prompt_file_prefix(decision_id, attempt_index=attempt_index)
+        prefix = prompt_file_prefix(decision_id, attempt_index)
         self.quality_dir.mkdir(parents=True, exist_ok=True)
         if request_text is not None:
             self._write_evidence(self.quality_dir / f"{prefix}_request.txt", request_text)
@@ -228,7 +228,9 @@ def evidence_paths(directory: Path, pattern: str = "*.json") -> list[Path]:
 
 
 def init_run_files(runs_dir: Path, run_id: str) -> RunFiles:
-    return build_run_files(runs_dir, run_id)
+    files = build_run_files(runs_dir, run_id)
+    files.snapshots_dir.mkdir(parents=True, exist_ok=True)
+    return files
 
 
 def read_json_object(path: Path) -> dict[str, Any]:
@@ -246,12 +248,12 @@ def build_run_files(
     *,
     quality_base_dir: Path | None = None,
 ) -> RunFiles:
+    """Describe a run without creating directories on a reader's behalf."""
     run_dir = runs_dir / run_id
     snapshots_dir = run_dir / "state"
     prompts_dir = run_dir / "prompts"
     quality_root = quality_base_dir if quality_base_dir is not None else runs_dir.parent / "quality_check"
     quality_dir = quality_root / run_id
-    snapshots_dir.mkdir(parents=True, exist_ok=True)
     return RunFiles(
         run_id=run_id,
         run_dir=run_dir,
@@ -397,19 +399,13 @@ def _relative_path(root: Path, path: Path) -> str:
         return str(path)
 
 
-def _prompt_file_prefix(decision_id: str, *, attempt_index: int) -> str:
+def prompt_file_prefix(decision_id: str, attempt_index: int = 0, *, compact: bool = False) -> str:
+    """The normal and path-length fallback names shared by writers and readers."""
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", decision_id.strip())
     safe = safe.strip("._-") or "decision"
-    if attempt_index <= 0:
-        return f"decision_{safe}"
-    return f"decision_{safe}_retry{attempt_index}"
-
-
-def _compact_prompt_file_prefix(decision_id: str, *, attempt_index: int) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", decision_id.strip())
-    safe = safe.strip("._-") or "decision"
-    digest = hashlib.sha1(safe.encode("utf-8")).hexdigest()[:10]
-    safe = f"{safe[:23]}-{digest}"
+    if compact:
+        digest = hashlib.sha1(safe.encode("utf-8")).hexdigest()[:10]
+        safe = f"{safe[:23]}-{digest}"
     if attempt_index <= 0:
         return f"decision_{safe}"
     return f"decision_{safe}_retry{attempt_index}"

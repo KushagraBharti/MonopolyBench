@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -62,11 +62,14 @@ def _atomic_write_chunks(path: Path, chunks: Iterable[bytes]) -> None:
 
 
 def read_jsonl_strict(path: Path, *, allow_partial_tail: bool = False) -> list[dict[str, Any]]:
+    return list(iter_jsonl_strict(path, allow_partial_tail=allow_partial_tail))
+
+
+def iter_jsonl_strict(path: Path, *, allow_partial_tail: bool = False) -> Iterator[dict[str, Any]]:
     """Parse every complete row strictly. Readers that can race an in-progress append
     may ignore an unterminated final fragment; recovery must not."""
     if not path.exists():
-        return []
-    rows = []
+        return
     with path.open("rb") as handle:
         for index, line in enumerate(handle, 1):
             if not line.endswith(b"\n"):
@@ -79,8 +82,7 @@ def read_jsonl_strict(path: Path, *, allow_partial_tail: bool = False) -> list[d
                 raise ValueError(f"{path}:{index}: malformed JSON") from exc
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{index}: expected object")
-            rows.append(row)
-    return rows
+            yield row
 
 
 def read_jsonl_lenient(path: Path) -> list[dict[str, Any]]:

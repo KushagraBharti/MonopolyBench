@@ -82,7 +82,7 @@ class RunManager:
                 await self._stop_run_locked()
             self._run_id = run_id
             self._telemetry = init_run_files(self._runs_dir, run_id)
-            self._decision_index = DecisionIndex(self._telemetry)
+            self._decision_index = DecisionIndex(self._telemetry, entries=())
             self._players = players
             self._runner = self._runner_factory(
                 seed=seed,
@@ -140,7 +140,7 @@ class RunManager:
 
             self._run_id = run_id
             self._telemetry = init_run_files(self._runs_dir, run_id)
-            self._decision_index = DecisionIndex(self._telemetry)
+            self._decision_index = DecisionIndex(self._telemetry, entries=decisions)
             self._players = players
             self._runner = self._runner_factory(
                 seed=int(run_config["seed"]),
@@ -321,12 +321,14 @@ class RunManager:
             return None
         return self._decision_index.get_bundle(decision_id)
 
-    def get_decisions_for_run(self, run_id: str, limit: int | None = None) -> list[dict[str, Any]] | None:
+    def get_decisions_for_run(
+        self, run_id: str, limit: int | None = None, *, offset: int = 0,
+    ) -> list[dict[str, Any]] | None:
         run_files = self._resolve_run_files(run_id)
         if run_files is None:
             return None
         index = self._resolve_decision_index(run_id, run_files)
-        return index.ordered(limit=limit)
+        return index.ordered(limit=limit, offset=offset)
 
     def get_decision_bundle_for_run(self, run_id: str, decision_id: str) -> dict[str, Any] | None:
         run_files = self._resolve_run_files(run_id)
@@ -765,7 +767,7 @@ class RunManager:
     def _resolve_decision_index(self, run_id: str, run_files: RunFiles) -> DecisionIndex:
         if self._decision_index is not None and self._run_id == run_id:
             return self._decision_index
-        return DecisionIndex(run_files)
+        return DecisionIndex.saved(run_files)
 
     def _resolve_batch_dir(self, batch_id: str) -> Path | None:
         if not _is_safe_run_id(batch_id):

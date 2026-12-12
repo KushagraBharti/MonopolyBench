@@ -1,255 +1,165 @@
+"""Small per-decision summaries. Prompt and response bodies stay on disk."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
-from typing import Any, Iterable
+from threading import Lock
+from typing import Any
 
-from monopoly_telemetry import RunFiles
+from monopoly_telemetry import RunFiles, build_run_files
+from monopoly_telemetry.run_files import prompt_file_prefix
+from monopoly_telemetry.writer_jsonl import iter_jsonl_strict
 
 
-@dataclass
-class DecisionSummary:
-    decision_id: str
-    turn_index: int | None = None
-    player_id: str | None = None
-    decision_type: str | None = None
-    retry_used: bool | None = None
-    fallback_used: bool | None = None
-    timestamp: str | None = None
-    request_start_ms: int | None = None
-    response_end_ms: int | None = None
-    latency_ms: int | None = None
-    phase: str | None = None
+_TIMING = ("request_start_ms", "response_end_ms", "latency_ms")
+_SUMMARY = ("decision_id", "turn_index", "player_id", "decision_type", "timestamp", *_TIMING, "phase")
+_RESULT = ("final_action", "retry_used", "fallback_used", "fallback_reason")
+_PARSED = ("parsed_tool_call", "parsed_tool_calls", "validation_errors", "error_reason",
+           "tool_action", "sequence_meta", "requested_model", "response_condition")
+_PROMPT = re.compile(r"(decision_.+?)(?:_retry([0-9]+))?_(system\.txt|(?:user|tools|response|parsed)\.json)")
+Stamp = tuple[int, int, int, int] | None
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "decision_id": self.decision_id,
-            "turn_index": self.turn_index,
-            "player_id": self.player_id,
-            "decision_type": self.decision_type,
-            "retry_used": self.retry_used,
-            "fallback_used": self.fallback_used,
-            "timestamp": self.timestamp,
-            "request_start_ms": self.request_start_ms,
-            "response_end_ms": self.response_end_ms,
-            "latency_ms": self.latency_ms,
-            "phase": self.phase,
-        }
+
+def file_stamp(path: Path) -> Stamp:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=6)
+def _saved_index(directory: Path, stamp: Stamp) -> DecisionIndex:
+    return DecisionIndex(build_run_files(directory.parent, directory.name))
+
+
+@lru_cache(maxsize=6)
+def _local_prompts(directory: Path, stamp: Stamp) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    if stamp:
+        for name in os.listdir(directory):
+            if match := _PROMPT.fullmatch(name):
+                grouped.setdefault(match[1], []).append(name)
+    return grouped
 
 
 class DecisionIndex:
-    def __init__(self, run_files: RunFiles, *, entries: Iterable[dict[str, Any]] | None = None, prompt_paths: list[Path] | None = None) -> None:
-        self._run_files = run_files
-        self._summaries: dict[str, DecisionSummary] = {}
-        self._resolved_entries: dict[str, dict[str, Any]] = {}
-        self._order: list[str] = []
-        self._prompt_prefixes: dict[str, str] = {}
-        self._loaded = False
-        self._prompt_paths = prompt_paths
-        if entries is not None:
-            self._loaded = True
-            for entry in entries:
-                self.record_entry(entry)
+    def __init__(self, run_files: RunFiles, *, entries: Iterable[dict[str, Any]] | None = None) -> None:
+        self._directory = run_files.prompts_dir
+        self._lock = Lock()
+        self._rows: dict[str, dict[str, Any]] = {}
+        if entries is None:
+            entries = iter_jsonl_strict(run_files.decisions_path, allow_partial_tail=True)
+        for entry in entries:
+            self.record_entry(entry)
+
+    @staticmethod
+    def saved(files: RunFiles) -> DecisionIndex:
+        return _saved_index(files.run_dir, file_stamp(files.decisions_path))
 
     def record_entry(self, entry: dict[str, Any]) -> None:
         decision_id = entry.get("decision_id")
-        if not decision_id:
+        if not isinstance(decision_id, str) or not decision_id:
             return
-        summary = self._summaries.get(decision_id)
-        if summary is None:
-            summary = DecisionSummary(decision_id=str(decision_id))
-            self._summaries[decision_id] = summary
-            self._order.append(decision_id)
-            self._prompt_prefixes[decision_id] = f"decision_{_safe_decision_id(str(decision_id))}"
-        summary.turn_index = entry.get("turn_index", summary.turn_index)
-        summary.player_id = entry.get("player_id", summary.player_id)
-        summary.decision_type = entry.get("decision_type", summary.decision_type)
-        summary.timestamp = entry.get("timestamp", summary.timestamp)
-        summary.phase = entry.get("phase", summary.phase)
-        summary.request_start_ms = entry.get("request_start_ms", summary.request_start_ms)
-        summary.response_end_ms = entry.get("response_end_ms", summary.response_end_ms)
-        summary.latency_ms = entry.get("latency_ms", summary.latency_ms)
-        if entry.get("phase") == "decision_resolved":
-            summary.retry_used = entry.get("retry_used", summary.retry_used)
-            summary.fallback_used = entry.get("fallback_used", summary.fallback_used)
-            # Attempts can contain large provider responses. Bundle requests load
-            # those artifacts on demand; retain only the resolved summary here.
-            self._resolved_entries[decision_id] = {key: entry.get(key) for key in (
-                "final_action", "retry_used", "fallback_used", "fallback_reason",
-                "request_start_ms", "response_end_ms", "latency_ms",
-            )}
+        with self._lock:
+            # Replacing the value retains the decision's position and lets a reader
+            # hold a consistent row after releasing the lock.
+            previous = self._rows.get(decision_id, {})
+            row = {key: entry.get(key, previous.get(key)) for key in _SUMMARY}
+            for key in _RESULT:
+                row[key] = entry.get(key, previous.get(key)) if entry.get("phase") == "decision_resolved" else previous.get(key)
+            self._rows[decision_id] = row
+
+    @staticmethod
+    def _summary(row: dict[str, Any]) -> dict[str, Any]:
+        return {key: row[key] for key in (*_SUMMARY, "retry_used", "fallback_used")}
 
     def recent(self, limit: int = 50) -> list[dict[str, Any]]:
-        self._ensure_loaded()
-        limit = max(0, int(limit))
-        results: list[dict[str, Any]] = []
-        for decision_id in reversed(self._order):
-            summary = self._summaries.get(decision_id)
-            if summary is None:
-                continue
-            results.append(summary.to_dict())
-            if len(results) >= limit:
-                break
-        return results
+        with self._lock:
+            return [self._summary(row) for row in islice(reversed(self._rows.values()), max(0, limit))]
 
-    def ordered(self, limit: int | None = None) -> list[dict[str, Any]]:
-        self._ensure_loaded()
-        results: list[dict[str, Any]] = []
-        for decision_id in self._order:
-            summary = self._summaries.get(decision_id)
-            if summary is None:
-                continue
-            results.append(summary.to_dict())
-            if limit is not None and len(results) >= limit:
-                break
-        return results
+    def ordered(self, limit: int | None = None, *, offset: int = 0) -> list[dict[str, Any]]:
+        end = None if limit is None else offset + max(0, limit)
+        with self._lock:
+            if offset >= len(self._rows):
+                return []
+            return [self._summary(row) for row in islice(self._rows.values(), offset, end)]
 
-    def get_bundle(self, decision_id: str) -> dict[str, Any] | None:
-        self._ensure_loaded()
-        summary = self._summaries.get(decision_id)
-        attempts = self._load_attempts(decision_id)
-        resolved = self._resolved_entries.get(decision_id)
-        if summary is None and not attempts and resolved is None:
+    def get_bundle(
+        self, decision_id: str, *, published: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._rows.get(decision_id, {})
+        attempts = []
+        parsed: dict[str, Any] = {}
+        for attempt in self._load_attempts(decision_id, published):
+            parsed = attempt.pop("parsed", None) or {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            attempt.update({key: parsed.get(key) for key in _PARSED})
+            if parsed:
+                attempt["validation_errors"] = parsed.get("validation_errors") or []
+            attempts.append(attempt)
+        if not row and not attempts:
             return None
-
-        final_action = None
-        retry_used = None
-        fallback_used = None
-        fallback_reason = None
-        if resolved:
-            final_action = resolved.get("final_action")
-            retry_used = resolved.get("retry_used")
-            fallback_used = resolved.get("fallback_used")
-            fallback_reason = resolved.get("fallback_reason")
-
-        if attempts:
-            parsed = attempts[-1].get("parsed")
-            if isinstance(parsed, dict):
-                final_action = final_action or parsed.get("final_action")
-                retry_used = retry_used if retry_used is not None else parsed.get("retry_used")
-                fallback_used = fallback_used if fallback_used is not None else parsed.get("fallback_used")
-                fallback_reason = fallback_reason if fallback_reason is not None else parsed.get("fallback_reason")
-
-        timing: dict[str, int | None] = {
-            "request_start_ms": None,
-            "response_end_ms": None,
-            "latency_ms": None,
-        }
-        if resolved:
-            timing["request_start_ms"] = resolved.get("request_start_ms")
-            timing["response_end_ms"] = resolved.get("response_end_ms")
-            timing["latency_ms"] = resolved.get("latency_ms")
-        elif summary is not None:
-            timing["request_start_ms"] = summary.request_start_ms
-            timing["response_end_ms"] = summary.response_end_ms
-            timing["latency_ms"] = summary.latency_ms
-
         return {
             "decision_id": decision_id,
-            "summary": summary.to_dict() if summary else None,
-            "attempts": [
-                {
-                    "attempt_index": attempt.get("attempt_index"),
-                    "system_prompt": attempt.get("system"),
-                    "user_payload": attempt.get("user"),
-                    "tools": attempt.get("tools"),
-                    "response": attempt.get("response"),
-                    "parsed_tool_call": attempt.get("parsed_tool_call"),
-                    "parsed_tool_calls": attempt.get("parsed_tool_calls"),
-                    "validation_errors": attempt.get("validation_errors"),
-                    "error_reason": attempt.get("error_reason"),
-                    "tool_action": attempt.get("tool_action"),
-                    "sequence_meta": attempt.get("sequence_meta"),
-                    "requested_model": attempt.get("requested_model"),
-                    "response_condition": attempt.get("response_condition"),
-                }
-                for attempt in attempts
-            ],
-            "final_action": final_action,
-            "retry_used": retry_used,
-            "fallback_used": fallback_used,
-            "fallback_reason": fallback_reason,
-            "timing": timing,
+            "summary": self._summary(row) if row else None,
+            "attempts": attempts,
+            **{key: row[key] if row.get(key) is not None else parsed.get(key) for key in _RESULT},
+            "timing": {key: row.get(key) for key in _TIMING},
         }
 
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
+    def _load_attempts(
+        self, decision_id: str, published: dict[str, dict[str, Any]] | None,
+    ) -> Iterator[dict[str, Any]]:
+        if self._directory.is_symlink():
             return
-        self._loaded = True
-        if not self._run_files.decisions_path.exists():
-            return
-        for line in self._run_files.decisions_path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(entry, dict):
-                self.record_entry(entry)
-
-    def _load_attempts(self, decision_id: str) -> list[dict[str, Any]]:
-        prompts_dir = self._run_files.prompts_dir
-        if not prompts_dir.exists():
-            return []
-        safe = _safe_decision_id(decision_id)
-        base_prefix = self._prompt_prefixes.get(decision_id, f"decision_{safe}")
+        prefixes = (prompt_file_prefix(decision_id), prompt_file_prefix(decision_id, compact=True))
+        if published is None:
+            groups = _local_prompts(self._directory, file_stamp(self._directory))
+            names = [name for prefix in prefixes for name in groups.get(prefix, ())]
+        else:
+            # Cloud readers must never fall back to the directory, which can
+            # contain bytes from an interrupted, uncommitted transition.
+            names = [name[8:] for name in published if name.startswith("prompts/")]
         attempts: dict[int, dict[str, Any]] = {}
-        for path in self._prompt_paths if self._prompt_paths is not None else prompts_dir.iterdir():
-            name = path.name
-            if not name.startswith(base_prefix):
+        for name in names:
+            if not name.startswith(prefixes):
                 continue
-            suffix = name[len(base_prefix):]
-            if not suffix.startswith("_"):
+            match = _PROMPT.fullmatch(name)
+            if not match or match[1] not in prefixes:
                 continue
-            if not path.is_file():
+            path = self._directory / name
+            if path.is_symlink() or not path.is_file():
                 continue
-            attempt_index = 0
-            remainder = suffix[1:]
-            if remainder.startswith("retry"):
-                remainder = remainder[len("retry"):]
-                attempt_split = remainder.split("_", 1)
-                if len(attempt_split) != 2:
-                    continue
-                try:
-                    attempt_index = int(attempt_split[0])
-                except ValueError:
-                    continue
-                remainder = attempt_split[1]
-            kind_split = remainder.split(".", 1)
-            if len(kind_split) != 2:
-                continue
-            kind = kind_split[0]
-            if kind not in {"system", "user", "tools", "response", "parsed"}:
-                continue
-            attempt = attempts.setdefault(attempt_index, {"attempt_index": attempt_index})
+            index, kind = int(match[2] or 0), match[3].split(".")[0]
+            attempt = attempts.setdefault(index, {
+                "attempt_index": index, "system_prompt": None, "user_payload": None,
+                "tools": None, "response": None,
+            })
+            if published is None:
+                data = path.read_bytes()
+            else:
+                size = published[f"prompts/{name}"]["bytes"]
+                with path.open("rb") as stream:
+                    data = stream.read(size)
+                if len(data) != size or hashlib.sha256(data).hexdigest() != published[f"prompts/{name}"]["sha256"]:
+                    raise ValueError("Committed prompt artifact changed")
             if kind == "system":
-                attempt["system"] = path.read_text(encoding="utf-8")
-                continue
-            parsed = _load_json(path)
-            attempt[kind] = parsed
-            if kind == "parsed" and isinstance(parsed, dict):
-                attempt["parsed_tool_call"] = parsed.get("parsed_tool_call")
-                attempt["parsed_tool_calls"] = parsed.get("parsed_tool_calls")
-                attempt["validation_errors"] = parsed.get("validation_errors") or []
-                attempt["error_reason"] = parsed.get("error_reason")
-                attempt["tool_action"] = parsed.get("tool_action")
-                attempt["sequence_meta"] = parsed.get("sequence_meta")
-                attempt["requested_model"] = parsed.get("requested_model")
-                attempt["response_condition"] = parsed.get("response_condition")
-        return [attempts[idx] for idx in sorted(attempts)]
-
-
-def _safe_decision_id(decision_id: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", decision_id.strip())
-    safe = safe.strip("._-") or "decision"
-    return safe
-
-
-def _load_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+                attempt["system_prompt"] = data.decode("utf-8")
+            else:
+                try:
+                    attempt["user_payload" if kind == "user" else kind] = json.loads(data)
+                except ValueError:
+                    # Unfinished local runs may have only part of an attempt.
+                    if published is not None:
+                        raise
+        for index in sorted(attempts):
+            yield attempts[index]
