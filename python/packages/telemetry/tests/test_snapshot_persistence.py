@@ -3,6 +3,7 @@ import json
 import pytest
 
 from monopoly_telemetry import (
+    build_scorecard,
     init_run_files,
     write_scorecard_artifacts,
     write_trace_failure_artifacts,
@@ -131,10 +132,16 @@ def test_bankruptcy_distinguishes_bank_repossession_from_creditor_transfers(tmp_
         (1, "CASH_CHANGED", "a", {"player_id": "a", "delta": 0, "reason": "BANKRUPTCY"}),
         (1, "CASH_CHANGED", "a", {"player_id": "a", "delta": 0, "reason": "BANKRUPTCY_ASSETS_TO_BANK"}),
         (2, "PROPERTY_PURCHASED", "b", {"player_id": "b", "space_index": 1, "price": 60}),
+        (2, "PROPERTY_PURCHASED", "d", {"player_id": "d", "space_index": 6, "price": 100}),
         (3, "CASH_CHANGED", "b", {"player_id": "b", "delta": -42, "reason": "BANKRUPTCY_CASH"}),
         (3, "CASH_CHANGED", "c", {"player_id": "c", "delta": 42, "reason": "BANKRUPTCY_CASH"}),
         (3, "CASH_CHANGED", "b", {"player_id": "b", "delta": 0, "reason": "BANKRUPTCY"}),
         (3, "PROPERTY_PURCHASED", "c", {"player_id": "c", "space_index": 1, "price": 0}),
+        # Several payers can fail on one birthday card. One has only a deed,
+        # another has neither deeds nor cash to identify their creditor.
+        (3, "CASH_CHANGED", "d", {"player_id": "d", "delta": 0, "reason": "BANKRUPTCY"}),
+        (3, "PROPERTY_PURCHASED", "c", {"player_id": "c", "space_index": 6, "price": 0}),
+        (3, "CASH_CHANGED", "e", {"player_id": "e", "delta": 0, "reason": "BANKRUPTCY"}),
         (3, "GAME_ENDED", None, {"winner_player_id": "c", "reason": "BANKRUPTCY"}),
     ])
     summary = build_summary(files)
@@ -142,14 +149,20 @@ def test_bankruptcy_distinguishes_bank_repossession_from_creditor_transfers(tmp_
     assert summary["players"]["b"]["bankrupt"]
     assert summary["players"]["c"]["building_value_estimate"] == 0
     files.write_summary(summary)
-    card = write_scorecard_artifacts(files)
-    a, b, c = card["players"]
+    a, b, c, d, e = build_scorecard(files)["players"]
     assert a["bankruptcy_creditor_type"] == "bank" and a["properties_lost_by_bankruptcy"] == 2
     assert b["bankruptcy_creditor_player_id"] == "c" and b["properties_lost_by_bankruptcy"] == 1
-    assert c["opponents_bankrupted"] == 1 and not c["bankrupt"]
-    assert c["final_property_count"] == 1 and c["final_building_value_estimate"] == 0
-    assert card["run"]["total_property_purchase_count"] == 3
-    assert card["run"]["total_property_purchase_volume"] == 180
+    assert d["bankruptcy_creditor_player_id"] == "c" and e["bankruptcy_creditor_player_id"] is None
+    assert c["opponents_bankrupted"] == 2 and not c["bankrupt"]
+    assert c["final_property_count"] == 2 and c["final_building_value_estimate"] == 0
+    files.write_snapshot({
+        "turn_index": 3, "phase": "GAME_OVER", "players": [{"player_id": "e", "bankrupt_to": "c"}],
+        "board": [{"index": 1, "owner_id": "c"}, {"index": 6, "owner_id": "c"}],
+    })
+    card = write_scorecard_artifacts(files)
+    assert card["players"][2]["opponents_bankrupted"] == 3
+    assert card["run"]["total_property_purchase_count"] == 4
+    assert card["run"]["total_property_purchase_volume"] == 280
 
 
 def test_scorecard_turn_observations_ignore_duplicate_snapshots_and_idle_seats(tmp_path) -> None:
@@ -165,20 +178,25 @@ def test_scorecard_turn_observations_ignore_duplicate_snapshots_and_idle_seats(t
         (1, "CASH_CHANGED", "b", {"player_id": "b", "delta": -1450, "reason": "RENT"}),
         (1, "CASH_CHANGED", "b", {"player_id": "b", "delta": 50, "reason": "MORTGAGE"}),
         (1, "TURN_ENDED", None, {}),
+        (2, "TURN_STARTED", None, {}),
+        (2, "DICE_ROLLED", "c", {}),
+        (2, "CASH_CHANGED", "c", {"player_id": "c", "delta": -1500, "reason": "BANKRUPTCY_CASH"}),
+        (2, "CASH_CHANGED", "c", {"player_id": "c", "delta": 0, "reason": "BANKRUPTCY"}),
+        (2, "TURN_ENDED", None, {}),
     ])
     for _ in range(3):
         files.write_snapshot({"phase": "AWAITING_DECISION", "turn_index": 1,
                               "players": [{"player_id": "a", "cash": 70}, {"player_id": "b", "cash": 50}]})
-    a, b = write_scorecard_artifacts(files)["players"]
+    a, b, c = write_scorecard_artifacts(files)["players"]
     assert (a["jail_turns"], b["jail_turns"]) == (1, 0)
-    assert (a["ended_turn_low_cash_count"], b["ended_turn_low_cash_count"]) == (1, 0)
+    assert (a["ended_turn_low_cash_count"], b["ended_turn_low_cash_count"], c["ended_turn_low_cash_count"]) == (1, 0, 0)
     assert b["lowest_cash_reached"] == 50
 
 
 def test_scorecard_winner_not_bankrupt_even_if_summary_is_stale(tmp_path) -> None:
     files = init_run_files(tmp_path, "winner")
     _record_events(files, [(10, "GAME_ENDED", None, {"winner_player_id": "winner", "reason": "BANKRUPTCY"})])
-    files.write_summary({"winner_player_id": "winner", "turn_count": 10,
+    files.write_summary({"winner_player_id": None, "turn_count": 10,
                          "players": {"winner": {"cash": 2000, "net_worth_estimate": 2000, "bankrupt": True}}})
     winner, = write_scorecard_artifacts(files)["players"]
     assert winner["winner"] and not winner["bankrupt"] and winner["survival_censored"]
