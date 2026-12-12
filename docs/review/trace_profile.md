@@ -23,3 +23,19 @@ Revision `e79b5bac6144547f7b2b42e04f6947c00ffd9693`, Python 3.14.7 on Apple M5 P
 The queue selects eight failures, including four with missing token totals. All 96 uncompressed members match the individual files byte for byte, including the request bodies, replies, manifests and snapshots. The extra index records both reasons. ZIP sizes can vary slightly with the timestamped ledger digest. Each run uses the same sealed bytes for both modes. Unstarted slots require no private trace.
 
 This saves 84.1% of median wall time and 78.6% of stored product bytes on the fixture. It does not avoid verifying the ledger. A single verification still has to read all attempts, including unselected ones. The archive digest requires a separate 90,602-byte read. SQL payloads, file reads and products are distinct logical measures. Never add them to estimate physical disk traffic. These counts exclude source verification, journal pages, file metadata and temporary storage. There is no external traffic, billing or inference in this measurement.
+
+## Read each distinct request once
+
+The [repeat measurements](trace_recheck.jsonl) at `8b4b7a02347da08458421ae922b8073ce590865c` use the same command and host in a separate session. The 28 attempt records include 14 distinct requests. The old SQL query returned 28,954 compressed request bytes per pass on this ledger. The new reader verifies 14,477 bytes once per pass and checks the reconstructed digest against **every** attempt. The 5,790 compressed response bytes are unchanged. This reduces model payload reads in a pass by 41.7%. A changed stored body and a valid request attached to the wrong step both fail.
+
+| Eight selected traces | Individual | Queue |
+|---|---:|---:|
+| Wall time, ms | 138.4 [135.8, 193.9] | 25.2 [23.4, 33.1] |
+| Traces/s | 57.8 [41.3, 58.9] | 317.8 [241.8, 341.8] |
+| Peak process MiB | 58.12 [57.80, 58.47] | 57.88 [57.75, 58.38] |
+| SQLite digest bytes | 622,592 | 77,824 |
+| Other repository input bytes | 14,320,793 | 1,795,668 |
+| ZIP digest bytes | 0 | 90,620 |
+| Product bytes | 423,929 | 90,620 |
+
+The profiler charges full length per read open of other repository files, including the source tree commitments. This overhead now dominates logical input volume here. Skipping source verification would weaken the run lock. The two timing sessions differ substantially even for identical paths. Compare individual to queue within a session. No time saving is attributed to the SQL change alone. All 96 files agreed again.
