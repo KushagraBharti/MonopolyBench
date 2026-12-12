@@ -3,7 +3,11 @@
   "$id": "micro_result.schema.json",
   "title": "MicroResult",
   "$defs": {
-    "categoryScores": { "type": "object", "additionalProperties": { "type": "number" } },
+    "categoryScores": {
+      "type": "object",
+      "propertyNames": { "$ref": "micro_scenario.schema.json#/properties/category" },
+      "additionalProperties": { "type": "number" }
+    },
     "leaderboard": {
       "type": "object",
       "additionalProperties": false,
@@ -50,7 +54,7 @@
     "run_id": { "type": "string" },
     "suite_id": { "type": "string" },
     "scenario_id": { "type": "string" },
-    "category": { "type": "string" },
+    "category": { "$ref": "micro_scenario.schema.json#/properties/category" },
     "model": {
       "type": "object",
       "additionalProperties": true,
@@ -58,10 +62,11 @@
       "properties": {
         "openrouter_model_id": { "type": "string" },
         "model_display_name": { "type": "string" },
+        "provider": { "type": ["object", "null"], "additionalProperties": true },
         "reasoning": { "type": ["object", "null"], "additionalProperties": true }
       }
     },
-    "prompt_condition": { "type": "string" },
+    "prompt_condition": { "$ref": "micro_suite.schema.json#/properties/prompt_conditions/items" },
     "outcome": {
       "type": "object",
       "additionalProperties": false,
@@ -78,6 +83,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["total", "label", "breakdown"],
+      "if": { "required": ["scoring_version"], "properties": { "scoring_version": { "const": "action_only_v2" } } },
+      "then": {
+        "required": ["communication", "interpretation"],
+        "properties": {
+          "total": { "type": "number", "maximum": 1 },
+          "interpretation": { "const": "single_fixture_action_quality_not_realized_game_outcome" }
+        }
+      },
       "properties": {
         "total": { "type": "number", "minimum": 0 },
         "scoring_version": { "type": "string" },

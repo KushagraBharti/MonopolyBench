@@ -2,6 +2,15 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import re
+
+
+def artifact_id(value: object) -> str:
+    """Require a single portable directory component for a run, batch or campaign."""
+    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}", value)
+            or value.endswith(".") or re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", value.split(".")[0].upper())):
+        raise ValueError(f"Invalid artifact ID: {value!r}")
+    return value
 
 
 @lru_cache(maxsize=1)

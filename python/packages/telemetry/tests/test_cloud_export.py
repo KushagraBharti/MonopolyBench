@@ -27,11 +27,20 @@ def test_byok_cost_keeps_missing_unknown_and_zero_distinct():
     assert call_cost({"cost": 0.1, "is_byok": True, "cost_details": {"upstream_inference_cost": 1}})["total_cost"] == 1.1
 
 
-@pytest.mark.parametrize("usage", [{"cost": "unavailable"}, {"cost": True}, {"cost": float("nan")}, {"cost": 0, "is_byok": True, "cost_details": []}])
-def test_malformed_cost_is_missing_without_breaking_the_decision(usage):
-    cost = call_cost(usage)
-    assert cost["cost_status"] == "missing" and cost["total_cost"] is None
-    assert _normalize_usage(usage, {})["cost"] is None
+def test_report_counts_unusable_charges_as_missing_and_retains_the_known_subtotal(tmp_path):
+    from monopoly_telemetry.usage import cost_totals
+    broken = [{"cost": value} for value in ("unavailable", True, float("nan"), -1, 10**500)]
+    broken.append({"cost": 0, "is_byok": True, "cost_details": []})
+    usages = [*broken, {"cost": 0}, {"cost": 0.75}]
+    rows = [_normalize_usage(usage, {}) for usage in usages]
+    assert [row["cost"] for row in rows] == [None] * len(broken) + [0, 0.75]
+    report = execution_cost_report(tmp_path, [
+        {"call_id": str(i), **call_cost(usage)} for i, usage in enumerate(usages)
+    ])
+    costs = cost_totals(rows)
+    assert report["known_total"] == costs["known_cost_subtotal"] == 0.75
+    assert report["missing_calls"] == costs["missing_cost_attempt_count"] == len(broken)
+    assert costs["cost"] is None
 
 
 def test_package_round_trip_and_tamper_detection(tmp_path):

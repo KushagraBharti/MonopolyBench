@@ -8,7 +8,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from .catalog import get_suite, list_scenario_summaries, validate_all
+from .catalog import list_scenario_summaries, validate_all
 from .research import (
     build_human_review_queue,
     list_research_suites,
@@ -143,16 +143,15 @@ def _print_scenarios(console: Console, suite_id: str | None, category: str | Non
     table = Table(title="Micro Scenarios")
     for column in ("ID", "Category", "Difficulty", "Title"):
         table.add_column(column)
-    for item in list_scenario_summaries(suite_id=suite_id):
+    scenarios = list_scenario_summaries(suite_id=suite_id)
+    for item in scenarios:
         if category and item["category"] != category:
             continue
         table.add_row(item["scenario_id"], item["category"], item["difficulty"], item["title"])
     console.print(table)
     if suite_id:
-        suite = get_suite(suite_id)
-        console.print(f"Suite {suite_id}: {len(suite['scenario_ids'])} scenarios")
-    research_suites = list_research_suites()
-    if research_suites and not suite_id:
+        console.print(f"Suite {suite_id}: {len(scenarios)} scenarios")
+    elif research_suites := list_research_suites():
         console.print(f"Research overlays: {', '.join(suite['suite_id'] for suite in research_suites)}")
 
 

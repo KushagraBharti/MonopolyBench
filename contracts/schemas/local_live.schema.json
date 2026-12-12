@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "local_live.schema.json",
+  "title": "Local live updates with optional status",
+  "type": "object",
+  "required": ["type", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"enum": ["HELLO", "SNAPSHOT", "EVENT", "STATUS", "ERROR"]},
+    "payload": {"type": "object"}
+  },
+  "oneOf": [
+    {"properties": {"type": {"const": "HELLO"}, "payload": {
+      "type": "object", "required": ["schema_version", "run_id", "server_time_ms"],
+      "properties": {
+        "schema_version": {"const": "v1"}, "run_id": {"type": ["string", "null"]},
+        "server_time_ms": {"type": "integer"}
+      }
+    }}},
+    {"properties": {"type": {"const": "SNAPSHOT"}, "payload": {"$ref": "state.schema.json"}}},
+    {"properties": {"type": {"const": "EVENT"}, "payload": {"$ref": "event.schema.json"}}},
+    {"properties": {"type": {"const": "ERROR"}, "payload": {
+      "type": "object", "required": ["schema_version", "message"],
+      "properties": {"schema_version": {"const": "v1"}, "message": {"type": "string"}}
+    }}},
+    {"properties": {"type": {"const": "STATUS"}, "payload": {"$ref": "#/$defs/status"}}}
+  ],
+  "$defs": {
+    "status": {
+      "type": "object",
+      "required": ["schema_version", "running", "paused", "run_id", "turn_index", "connected_clients", "players"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": "v1"},
+        "running": {"type": "boolean"}, "paused": {"type": "boolean"},
+        "run_id": {"type": ["string", "null"]}, "turn_index": {"type": ["integer", "null"], "minimum": 0},
+        "connected_clients": {"type": "integer", "minimum": 0},
+        "stopped": {"type": "boolean"}, "error": {"type": "string", "minLength": 1},
+        "players": {
+          "type": "array", "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["player_id", "name", "model_display_name", "openrouter_model_id"],
+            "properties": {
+              "player_id": {"type": "string"}, "name": {"type": "string"},
+              "model_display_name": {"type": "string"}, "openrouter_model_id": {"type": "string"},
+              "reasoning": {"type": "object"}, "provider": {"type": "object"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

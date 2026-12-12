@@ -40,1057 +40,135 @@
       "type": "array",
       "minItems": 1,
       "items": {
-        "oneOf": [
-          {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "args_schema"],
+        "properties": {
+          "action": { "type": "string" },
+          "args_schema": { "type": "object" },
+          "ui_hints": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "ROLL_DICE" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "buy_property" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "start_auction" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "bid_auction" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 1,
-                    "items": { "const": "bid_amount" }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["bid_amount"],
-                    "properties": {
-                      "bid_amount": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type", "minimum"],
-                        "properties": {
-                          "type": { "const": "integer" },
-                          "minimum": { "const": 0 }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "drop_out" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "propose_trade" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 3,
-                    "maxItems": 3,
-                    "items": { "enum": ["to_player_id", "offer", "request"] }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["to_player_id", "offer", "request"],
-                    "properties": {
-                      "to_player_id": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type"],
-                        "properties": {
-                          "type": { "const": "string" }
-                        }
-                      },
-                      "offer": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type", "additionalProperties", "required", "properties"],
-                        "properties": {
-                          "type": { "const": "object" },
-                          "additionalProperties": { "const": false },
-                          "required": {
-                            "type": "array",
-                            "items": { "enum": ["cash", "properties", "get_out_of_jail_cards"] }
-                          },
-                          "properties": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["cash", "properties", "get_out_of_jail_cards"],
-                            "properties": {
-                              "cash": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              },
-                              "properties": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "items"],
-                                "properties": {
-                                  "type": { "const": "array" },
-                                  "items": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type"],
-                                    "properties": {
-                                      "type": { "const": "string" }
-                                    }
-                                  }
-                                }
-                              },
-                              "get_out_of_jail_cards": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      },
-                      "request": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type", "additionalProperties", "required", "properties"],
-                        "properties": {
-                          "type": { "const": "object" },
-                          "additionalProperties": { "const": false },
-                          "required": {
-                            "type": "array",
-                            "items": { "enum": ["cash", "properties", "get_out_of_jail_cards"] }
-                          },
-                          "properties": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["cash", "properties", "get_out_of_jail_cards"],
-                            "properties": {
-                              "cash": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              },
-                              "properties": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "items"],
-                                "properties": {
-                                  "type": { "const": "array" },
-                                  "items": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type"],
-                                    "properties": {
-                                      "type": { "const": "string" }
-                                    }
-                                  }
-                                }
-                              },
-                              "get_out_of_jail_cards": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "accept_trade" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "reject_trade" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "counter_trade" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 2,
-                    "maxItems": 2,
-                    "items": { "enum": ["offer", "request"] }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["offer", "request"],
-                    "properties": {
-                      "offer": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type", "additionalProperties", "required", "properties"],
-                        "properties": {
-                          "type": { "const": "object" },
-                          "additionalProperties": { "const": false },
-                          "required": {
-                            "type": "array",
-                            "items": { "enum": ["cash", "properties", "get_out_of_jail_cards"] }
-                          },
-                          "properties": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["cash", "properties", "get_out_of_jail_cards"],
-                            "properties": {
-                              "cash": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              },
-                              "properties": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "items"],
-                                "properties": {
-                                  "type": { "const": "array" },
-                                  "items": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type"],
-                                    "properties": {
-                                      "type": { "const": "string" }
-                                    }
-                                  }
-                                }
-                              },
-                              "get_out_of_jail_cards": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      },
-                      "request": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type", "additionalProperties", "required", "properties"],
-                        "properties": {
-                          "type": { "const": "object" },
-                          "additionalProperties": { "const": false },
-                          "required": {
-                            "type": "array",
-                            "items": { "enum": ["cash", "properties", "get_out_of_jail_cards"] }
-                          },
-                          "properties": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["cash", "properties", "get_out_of_jail_cards"],
-                            "properties": {
-                              "cash": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              },
-                              "properties": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "items"],
-                                "properties": {
-                                  "type": { "const": "array" },
-                                  "items": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type"],
-                                    "properties": {
-                                      "type": { "const": "string" }
-                                    }
-                                  }
-                                }
-                              },
-                              "get_out_of_jail_cards": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["type", "minimum"],
-                                "properties": {
-                                  "type": { "const": "integer" },
-                                  "minimum": { "const": 0 }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "pay_jail_fine" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "use_get_out_of_jail_card" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "roll_for_doubles" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "end_turn" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "mortgage_property" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 1,
-                    "items": { "const": "space_key" }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["space_key"],
-                    "properties": {
-                      "space_key": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type"],
-                        "properties": {
-                          "type": { "const": "string" }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "unmortgage_property" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 1,
-                    "items": { "const": "space_key" }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["space_key"],
-                    "properties": {
-                      "space_key": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type"],
-                        "properties": {
-                          "type": { "const": "string" }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "build_houses_or_hotel" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 1,
-                    "items": { "const": "build_plan" }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["build_plan"],
-                    "properties": {
-                      "build_plan": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type", "minItems", "items"],
-                        "properties": {
-                          "type": { "const": "array" },
-                          "minItems": { "const": 1 },
-                          "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["type", "required", "properties"],
-                            "properties": {
-                              "type": { "const": "object" },
-                              "required": {
-                                "type": "array",
-                                "minItems": 3,
-                                "maxItems": 3,
-                                "items": {
-                                  "enum": ["space_key", "kind", "count"]
-                                }
-                              },
-                              "properties": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["space_key", "kind", "count"],
-                                "properties": {
-                                  "space_key": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type"],
-                                    "properties": {
-                                      "type": { "const": "string" }
-                                    }
-                                  },
-                                  "kind": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type", "enum"],
-                                    "properties": {
-                                      "type": { "const": "string" },
-                                      "enum": {
-                                        "type": "array",
-                                        "minItems": 2,
-                                        "maxItems": 2,
-                                        "items": { "enum": ["HOUSE", "HOTEL"] }
-                                      }
-                                    }
-                                  },
-                                  "count": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type", "minimum"],
-                                    "properties": {
-                                      "type": { "const": "integer" },
-                                      "minimum": { "const": 1 }
-                                    }
-                                  }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "sell_houses_or_hotel" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 1,
-                    "items": { "const": "sell_plan" }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["sell_plan"],
-                    "properties": {
-                      "sell_plan": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type", "minItems", "items"],
-                        "properties": {
-                          "type": { "const": "array" },
-                          "minItems": { "const": 1 },
-                          "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["type", "required", "properties"],
-                            "properties": {
-                              "type": { "const": "object" },
-                              "required": {
-                                "type": "array",
-                                "minItems": 3,
-                                "maxItems": 3,
-                                "items": {
-                                  "enum": ["space_key", "kind", "count"]
-                                }
-                              },
-                              "properties": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["space_key", "kind", "count"],
-                                "properties": {
-                                  "space_key": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type"],
-                                    "properties": {
-                                      "type": { "const": "string" }
-                                    }
-                                  },
-                                  "kind": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type", "enum"],
-                                    "properties": {
-                                      "type": { "const": "string" },
-                                      "enum": {
-                                        "type": "array",
-                                        "minItems": 2,
-                                        "maxItems": 2,
-                                        "items": { "enum": ["HOUSE", "HOTEL"] }
-                                      }
-                                    }
-                                  },
-                                  "count": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["type", "minimum"],
-                                    "properties": {
-                                      "type": { "const": "integer" },
-                                      "minimum": { "const": 1 }
-                                    }
-                                  }
-                                }
-                              }
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "declare_bankruptcy" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
-          },
-          {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["action", "args_schema"],
-            "properties": {
-              "action": { "const": "NOOP" },
-              "args_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["type", "additionalProperties", "required", "properties"],
-                "properties": {
-                  "type": { "const": "object" },
-                  "additionalProperties": { "const": false },
-                  "required": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 1,
-                    "items": { "const": "reason" }
-                  },
-                  "properties": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["reason"],
-                    "properties": {
-                      "reason": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["type"],
-                        "properties": {
-                          "type": { "const": "string" }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              "ui_hints": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "highlight_space_indices": {
-                    "type": "array",
-                    "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-                  }
-                }
-              }
-            }
+            "properties": { "highlight_space_indices": { "$ref": "#/$defs/spaceIndices" } }
           }
+        },
+        "oneOf": [
+          { "properties": {
+            "action": { "enum": [
+              "ROLL_DICE", "buy_property", "start_auction", "drop_out", "accept_trade", "reject_trade",
+              "pay_jail_fine", "use_get_out_of_jail_card", "roll_for_doubles", "end_turn", "declare_bankruptcy"
+            ] },
+            "args_schema": { "const": { "type": "object", "additionalProperties": false } }
+          } },
+          { "properties": {
+            "action": { "const": "bid_auction" },
+            "args_schema": { "const": {
+              "type": "object", "additionalProperties": false, "required": ["bid_amount"],
+              "properties": { "bid_amount": { "type": "integer", "minimum": 0 } }
+            } }
+          } },
+          { "properties": {
+            "action": { "enum": ["mortgage_property", "unmortgage_property"] },
+            "args_schema": { "const": {
+              "type": "object", "additionalProperties": false, "required": ["space_key"],
+              "properties": { "space_key": { "type": "string" } }
+            } }
+          } },
+          { "properties": {
+            "action": { "const": "NOOP" },
+            "args_schema": { "const": {
+              "type": "object", "additionalProperties": false, "required": ["reason"],
+              "properties": { "reason": { "type": "string" } }
+            } }
+          } },
+          { "properties": {
+            "action": { "const": "propose_trade" },
+            "args_schema": {
+              "$ref": "#/$defs/objectMenu", "type": "object",
+              "properties": {
+                "required": {
+                  "type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true,
+                  "items": { "enum": ["to_player_id", "offer", "request"] }
+                },
+                "properties": {
+                  "type": "object", "additionalProperties": false, "required": ["to_player_id", "offer", "request"],
+                  "properties": {
+                    "to_player_id": { "const": { "type": "string" } },
+                    "offer": { "$ref": "#/$defs/tradeBundle" },
+                    "request": { "$ref": "#/$defs/tradeBundle" }
+                  }
+                }
+              }
+            }
+          } },
+          { "properties": {
+            "action": { "const": "counter_trade" },
+            "args_schema": {
+              "$ref": "#/$defs/objectMenu", "type": "object",
+              "properties": {
+                "required": {
+                  "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true,
+                  "items": { "enum": ["offer", "request"] }
+                },
+                "properties": {
+                  "type": "object", "additionalProperties": false, "required": ["offer", "request"],
+                  "properties": {
+                    "offer": { "$ref": "#/$defs/tradeBundle" },
+                    "request": { "$ref": "#/$defs/tradeBundle" }
+                  }
+                }
+              }
+            }
+          } },
+          { "properties": {
+            "action": { "const": "build_houses_or_hotel" },
+            "args_schema": {
+              "$ref": "#/$defs/objectMenu", "type": "object",
+              "properties": {
+                "required": { "const": ["build_plan"] },
+                "properties": {
+                  "type": "object", "additionalProperties": false, "required": ["build_plan"],
+                  "properties": { "build_plan": { "$ref": "#/$defs/buildingPlan" } }
+                }
+              }
+            }
+          } },
+          { "properties": {
+            "action": { "const": "sell_houses_or_hotel" },
+            "args_schema": {
+              "$ref": "#/$defs/objectMenu", "type": "object",
+              "properties": {
+                "required": { "const": ["sell_plan"] },
+                "properties": {
+                  "type": "object", "additionalProperties": false, "required": ["sell_plan"],
+                  "properties": { "sell_plan": { "$ref": "#/$defs/buildingPlan" } }
+                }
+              }
+            }
+          } }
         ]
       }
     },
     "post_turn": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["options"],
+      "type": "object", "additionalProperties": false, "required": ["options"],
       "properties": {
         "options": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "can_trade_with",
-            "mortgageable_space_indices",
-            "unmortgageable_space_indices",
-            "buildable_space_indices",
-            "sellable_building_space_indices"
-          ],
+          "type": "object", "additionalProperties": false,
+          "required": ["can_trade_with", "mortgageable_space_indices", "unmortgageable_space_indices",
+                       "buildable_space_indices", "sellable_building_space_indices"],
           "properties": {
-            "can_trade_with": {
-              "type": "array",
-              "items": { "type": "string" }
-            },
-            "max_trade_exchanges": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "mortgageable_space_indices": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-            },
-            "unmortgageable_space_indices": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-            },
-            "buildable_space_indices": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-            },
-            "sellable_building_space_indices": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 0, "maximum": 39 }
-            }
+            "can_trade_with": { "type": "array", "items": { "type": "string" } },
+            "max_trade_exchanges": { "type": "integer", "minimum": 1 },
+            "mortgageable_space_indices": { "$ref": "#/$defs/spaceIndices" },
+            "unmortgageable_space_indices": { "$ref": "#/$defs/spaceIndices" },
+            "buildable_space_indices": { "$ref": "#/$defs/spaceIndices" },
+            "sellable_building_space_indices": { "$ref": "#/$defs/spaceIndices" }
           }
         }
       }
     },
     "liquidation": {
-      "type": "object",
-      "additionalProperties": false,
+      "type": "object", "additionalProperties": false,
       "required": ["owed_amount", "reason", "shortfall", "options"],
       "properties": {
         "owed_amount": { "type": "integer", "minimum": 0 },
@@ -1098,17 +176,74 @@
         "reason": { "type": "string" },
         "shortfall": { "type": "integer", "minimum": 0 },
         "options": {
-          "type": "object",
-          "additionalProperties": false,
+          "type": "object", "additionalProperties": false,
           "required": ["mortgageable_space_indices", "sellable_building_space_indices"],
           "properties": {
-            "mortgageable_space_indices": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 0, "maximum": 39 }
+            "mortgageable_space_indices": { "$ref": "#/$defs/spaceIndices" },
+            "sellable_building_space_indices": { "$ref": "#/$defs/spaceIndices" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "spaceIndices": {
+      "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 39 }
+    },
+    "objectMenu": {
+      "description": "The schema embedded in a legal action that takes arguments.",
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "additionalProperties", "required", "properties"],
+      "properties": {
+        "type": { "const": "object" }, "additionalProperties": { "const": false },
+        "required": { "type": "array" }, "properties": { "type": "object" }
+      }
+    },
+    "tradeBundle": {
+      "$ref": "#/$defs/objectMenu", "type": "object",
+      "properties": {
+        "required": {
+          "type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true,
+          "items": { "enum": ["cash", "properties", "get_out_of_jail_cards"] }
+        },
+        "properties": { "const": {
+          "cash": { "type": "integer", "minimum": 0 },
+          "properties": { "type": "array", "items": { "type": "string" } },
+          "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
+        } }
+      }
+    },
+    "buildingPlan": {
+      "type": "object", "additionalProperties": false, "required": ["type", "minItems", "items"],
+      "properties": {
+        "type": { "const": "array" },
+        "minItems": { "const": 1 },
+        "items": {
+          "description": "The engine emits additionalProperties=false. Earlier v1 fixtures omitted it.",
+          "type": "object", "additionalProperties": false, "required": ["type", "required", "properties"],
+          "properties": {
+            "type": { "const": "object" },
+            "additionalProperties": { "const": false },
+            "required": {
+              "type": "array", "minItems": 3, "maxItems": 3, "uniqueItems": true,
+              "items": { "enum": ["space_key", "kind", "count"] }
             },
-            "sellable_building_space_indices": {
-              "type": "array",
-              "items": { "type": "integer", "minimum": 0, "maximum": 39 }
+            "properties": {
+              "type": "object", "additionalProperties": false, "required": ["space_key", "kind", "count"],
+              "properties": {
+                "space_key": { "const": { "type": "string" } },
+                "kind": {
+                  "type": "object", "additionalProperties": false, "required": ["type", "enum"],
+                  "properties": {
+                    "type": { "const": "string" },
+                    "enum": {
+                      "type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": true,
+                      "items": { "enum": ["HOUSE", "HOTEL"] }
+                    }
+                  }
+                },
+                "count": { "const": { "type": "integer", "minimum": 1 } }
+              }
             }
           }
         }

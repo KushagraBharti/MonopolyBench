@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { getApiBaseUrl, getWsUrl, WsClient } from '@/net/ws';
-import { useGameStore, type RunStatusPlayer } from '@/state/store';
+import { useEffect, useRef, useState } from 'react';
+import { getApiBaseUrl, subscribeLive } from '@/net/ws';
+import { useGameStore } from '@/state/store';
+import type { LocalRunStatus } from '@contracts/local';
 import { Board } from '@/components/board/Board';
 import { BoardEffectsLayer } from '@/components/board/BoardEffectsLayer';
 import { PlayerStackPanel } from '@/components/panels/PlayerStackPanel';
@@ -27,72 +28,66 @@ export const LiveBenchPage = () => {
   const runStatus = useGameStore((state) => state.runStatus);
   const logResetId = useGameStore((state) => state.logResetId);
   const latestEvent = useGameStore((state) => state.events[0]);
-  const apiBase = useMemo(() => getApiBaseUrl(), []);
   const highlightTimerRef = useRef<number | null>(null);
   const [rightTab, setRightTab] = useState<'Events' | 'Feed'>('Events');
   const inspectorOpen = useGameStore(state => state.inspectorOpen);
   const setInspectorOpen = useGameStore(state => state.setInspectorOpen);
 
-  const runState = useMemo(() => {
-    if (runStatus.running && runStatus.paused) return 'PAUSED';
-    if (runStatus.running) return 'RUNNING';
-    if (snapshot?.phase === 'GAME_OVER' && runStatus.runId) return 'ENDED';
-    if (runStatus.runId) return 'STOPPED';
-    return 'IDLE';
-  }, [runStatus.running, runStatus.paused, runStatus.runId, snapshot?.phase]);
+  const runState = runStatus.error ? 'FAILED'
+    : runStatus.running ? runStatus.paused ? 'PAUSED' : 'RUNNING'
+    : !runStatus.runId ? 'IDLE'
+    : runStatus.stopped || snapshot?.run_id !== runStatus.runId || snapshot.phase !== 'GAME_OVER' ? 'STOPPED'
+    : 'ENDED';
 
   useEffect(() => {
-    const client = new WsClient(getWsUrl(), {
-      onHello: (payload) => setRunStatus({ runId: payload.run_id }),
+    let fallback: AbortController | null = null;
+    let timer: number;
+    function update(data: LocalRunStatus) {
+      setRunStatus({
+        running: data.running, paused: data.paused ?? false, runId: data.run_id,
+        turnIndex: data.turn_index, connectedClients: data.connected_clients,
+        players: data.players ?? [], stopped: data.stopped, error: data.error,
+      });
+    }
+    function stopPolling() {
+      window.clearTimeout(timer);
+      fallback?.abort();
+      fallback = null;
+    }
+    // Older servers ignore the query. Poll only until a live status arrives,
+    // and again if the socket disconnects while a game is running.
+    function startPolling() {
+      if (fallback) return;
+      fallback = new AbortController();
+      const { signal } = fallback;
+      async function poll() {
+        const previous = useGameStore.getState().runStatus;
+        try {
+          if (document.hidden) return;
+          const res = await fetch(`${getApiBaseUrl()}/run/status`, { signal });
+          if (!res.ok) return;
+          const data = await res.json();
+          if (!signal.aborted && previous === useGameStore.getState().runStatus) update(data);
+        } catch {
+          // Keep the last confirmed status while reconnecting.
+        } finally {
+          if (!signal.aborted) timer = window.setTimeout(poll, 2500);
+        }
+      }
+      timer = window.setTimeout(poll, 800);
+    }
+    startPolling();
+    const unsubscribe = subscribeLive({
       onSnapshot: setSnapshot,
       onEvent: pushEvent,
-      onError: (payload) => setStatus('disconnected', payload.message),
-      onStatusChange: setStatus,
+      onRunStatus: status => { stopPolling(); update(status); },
+      onStatusChange(status, error) {
+        setStatus(status, error);
+        if (status === 'disconnected') startPolling();
+      },
     });
-    client.connect();
-    return () => client.close();
+    return () => { unsubscribe(); stopPolling(); };
   }, [pushEvent, setRunStatus, setSnapshot, setStatus]);
-
-  useEffect(() => {
-    let active = true;
-    let timer: number;
-    const fetchStatus = async () => {
-      const previous = useGameStore.getState().runStatus;
-      try {
-        const res = await fetch(`${apiBase}/run/status`);
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          running: boolean;
-          paused?: boolean;
-          run_id: string | null;
-          turn_index: number | null;
-          connected_clients: number;
-          players?: RunStatusPlayer[];
-        };
-        // A control action or new connection can supersede an in-flight poll.
-        const current = useGameStore.getState().runStatus;
-        if (!active || current.running !== previous.running || current.paused !== previous.paused ||
-            (current.runId !== previous.runId && current.runId !== data.run_id)) return;
-        setRunStatus({
-          running: data.running,
-          paused: data.paused ?? false,
-          runId: data.run_id,
-          turnIndex: data.turn_index ?? null,
-          connectedClients: data.connected_clients,
-          players: data.players ?? [],
-        });
-      } catch {
-        // Keep the last known status through transient connection loss.
-      } finally {
-        if (active) timer = window.setTimeout(fetchStatus, 2500);
-      }
-    };
-    fetchStatus();
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [apiBase, setRunStatus]);
 
   useEffect(() => {
     if (!latestEvent) return;
@@ -111,8 +106,7 @@ export const LiveBenchPage = () => {
     if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
   }, []);
 
-  const button = 'inline-flex min-h-8 items-center justify-center rounded-[2px] border-[1.5px] border-black bg-white px-2 text-[10px] font-bold uppercase shadow-neo-sm hover:-translate-y-px hover:shadow-neo transition-all duration-100';
-  const badge = runState === 'RUNNING' ? 'info' : runState === 'PAUSED' ? 'warning' : runState === 'ENDED' ? 'success' : 'neutral';
+  const badge = runState === 'FAILED' ? 'error' : runState === 'RUNNING' ? 'info' : runState === 'PAUSED' ? 'warning' : runState === 'ENDED' ? 'success' : 'neutral';
 
   return <>
     <div inert={inspectorOpen || undefined} className="grid grid-cols-1 min-h-screen bg-neo-bg font-sans text-black lg:h-screen lg:grid-cols-[22rem_minmax(0,1fr)_21rem] lg:grid-rows-[auto_minmax(0,1fr)] lg:overflow-hidden 2xl:grid-cols-[24rem_minmax(0,1fr)_23rem]">
@@ -128,13 +122,16 @@ export const LiveBenchPage = () => {
             </div>
           </div>
           <nav aria-label="Benchmark tools" className="flex flex-wrap gap-2">
-            <a href="/micro/detail" className={button}>Micro Suite</a>
-            <a href="/batches" className={button}>Batches</a>
-            <a href="/runs" className={button}>Runs</a>
-            {runStatus.runId && <a href={`/runs/${encodeURIComponent(runStatus.runId)}/replay`} className={button}>Replay</a>}
+            <a href="/micro/detail" className="bench-link">Micro Suite</a>
+            <a href="/batches" className="bench-link">Batches</a>
+            <a href="/runs" className="bench-link">Runs</a>
+            {runStatus.runId && <a href={`/runs/${encodeURIComponent(runStatus.runId)}/replay`} className="bench-link">Replay</a>}
           </nav>
         </div>
-        <div className="p-2"><GameControls /></div>
+        <div className="p-2">
+          <GameControls />
+          {runStatus.error && <p role="alert" className="mt-2 text-xs font-bold text-red-800">{runStatus.error}</p>}
+        </div>
       </header>
 
       <main className="relative flex min-w-0 items-center justify-center overflow-hidden p-2 sm:p-4 lg:col-start-2 lg:row-start-1 lg:row-span-2">
@@ -160,12 +157,11 @@ export const LiveBenchPage = () => {
       <aside aria-label="Activity" className="flex flex-col h-[75vh] min-h-[22rem] border-t-2 border-black bg-white lg:col-start-3 lg:row-start-1 lg:row-span-2 lg:h-full lg:min-h-0 lg:border-l-2 lg:border-t-0">
         <div className="px-3 py-2.5 border-b-2 border-black flex items-center gap-2 bg-neo-bg/60">
           {(['Events', 'Feed'] as const).map(tab => (
-            <button key={tab} type="button" aria-pressed={rightTab === tab} onClick={() => setRightTab(tab)}
-              className={cn(button, rightTab === tab && 'bg-black text-white shadow-none hover:shadow-none hover:translate-y-0')}>
+            <button key={tab} type="button" className="bench-link" aria-pressed={rightTab === tab} onClick={() => setRightTab(tab)}>
               {tab}
             </button>
           ))}
-          <button className={button} type="button" aria-haspopup="dialog" title="Open Inspector" onClick={() => setInspectorOpen(true)}>Inspector</button>
+          <button className="bench-link" type="button" aria-haspopup="dialog" title="Open Inspector" onClick={() => setInspectorOpen(true)}>Inspector</button>
           <span className="ml-auto text-[10px] font-bold uppercase text-gray-600">Turn</span>
           <span className="text-lg font-mono font-black tabular-nums">{snapshot?.turn_index ?? 0}</span>
         </div>

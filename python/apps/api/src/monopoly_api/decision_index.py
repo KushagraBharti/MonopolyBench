@@ -97,7 +97,6 @@ class DecisionIndex:
         with self._lock:
             row = self._rows.get(decision_id, {})
         attempts = []
-        parsed: dict[str, Any] = {}
         for attempt in self._load_attempts(decision_id, published):
             parsed = attempt.pop("parsed", None) or {}
             if not isinstance(parsed, dict):
@@ -112,7 +111,9 @@ class DecisionIndex:
             "decision_id": decision_id,
             "summary": self._summary(row) if row else None,
             "attempts": attempts,
-            **{key: row[key] if row.get(key) is not None else parsed.get(key) for key in _RESULT},
+            # Parsed proposals can be present before an action has been applied.
+            # Only the resolved decision may supply the committed outcome.
+            **{key: row.get(key) for key in _RESULT},
             "timing": {key: row.get(key) for key in _TIMING},
         }
 
@@ -120,6 +121,8 @@ class DecisionIndex:
         self, decision_id: str, published: dict[str, dict[str, Any]] | None,
     ) -> Iterator[dict[str, Any]]:
         if self._directory.is_symlink():
+            if published is not None:
+                raise ValueError("Committed prompt directory changed")
             return
         prefixes = (prompt_file_prefix(decision_id), prompt_file_prefix(decision_id, compact=True))
         if published is None:
@@ -138,6 +141,8 @@ class DecisionIndex:
                 continue
             path = self._directory / name
             if path.is_symlink() or not path.is_file():
+                if published is not None:
+                    raise ValueError("Committed prompt artifact missing")
                 continue
             index, kind = int(match[2] or 0), match[3].split(".")[0]
             attempt = attempts.setdefault(index, {
@@ -149,7 +154,7 @@ class DecisionIndex:
             else:
                 size = published[f"prompts/{name}"]["bytes"]
                 with path.open("rb") as stream:
-                    data = stream.read(size)
+                    data = stream.read(size + 1)
                 if len(data) != size or hashlib.sha256(data).hexdigest() != published[f"prompts/{name}"]["sha256"]:
                     raise ValueError("Committed prompt artifact changed")
             if kind == "system":

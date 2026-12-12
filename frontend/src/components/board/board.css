@@ -184,9 +184,13 @@
 .mb-jail-visiting { left: 65%; bottom: 15%; transform: translate(-50%, 50%); }
 
 /* Tokens: a white disc with the lab logo, ringed in the seat color. */
-.mb-tokens { container-type: size; }
+.mb-tokens { container-type: size; contain: layout; }
 @media (prefers-reduced-motion: no-preference) {
-  .mb-tokens > [role=listitem] { transition: transform .42s cubic-bezier(.25,.86,.34,1.02); }
+  .mb-tokens > [role=listitem] {
+    transition-property: top, left, transform;
+    transition-duration: .42s;
+    transition-timing-function: cubic-bezier(.25,.86,.34,1.02);
+  }
 }
 .mb-token {
   position: relative;

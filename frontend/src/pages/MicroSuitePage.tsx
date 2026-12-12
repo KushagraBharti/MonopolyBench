@@ -1,15 +1,12 @@
-import {
-  startTransition,
-  useDeferredValue,
-  useEffect,
-  useMemo,
-  useState,
-} from 'react'
+import { useDeferredValue, useMemo, useState } from 'react'
+import { LoadState } from '@/components/ui/LoadState'
+import { getApiBaseUrl, readOnlyCloud } from '@/net/ws'
+import { useResource } from '@/net/useResource'
 import { Board } from '@/components/board/Board'
 import { PlayerCard } from '@/components/panels/PlayerCard'
 import { NeoBadge, NeoButton, NeoCard } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
-import type { MicroLeaderboard, MicroScenario, MicroScenarioCard } from '@/net/contracts'
+import type { MicroLeaderboard, MicroScenario } from '@/net/contracts'
 import { BatchFailures } from '@/components/panels/BatchFailures'
 import {
   fetchMicroRun,
@@ -96,16 +93,14 @@ const extractAttemptErrors = (run: MicroRunDetail | null): string[] => {
 }
 
 export const MicroSuitePage = () => {
-  const [scenarios, setScenarios] = useState<MicroScenarioCard[]>([])
+  const catalog = useResource(getApiBaseUrl(), fetchMicroScenarios)
   const [selectedCategory, setSelectedCategory] = useState<ScenarioCategory>('ALL')
   const [search, setSearch] = useState('')
   const deferredSearch = useDeferredValue(search)
-  const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null)
-  const [loadedScenario, setScenario] = useState<MicroScenario | null>(null)
-  const [scenarioLoading, setScenarioLoading] = useState(false)
+  const [chosenScenario, setChosenScenario] = useState(() => new URLSearchParams(window.location.search).get('scenario'))
   const [error, setError] = useState<string | null>(null)
-  const [selectedActionName, setSelectedActionName] = useState<string | null>(null)
-  const [deedHighlight, setDeedHighlight] = useState<number | null>(null)
+  const [hovered, setHovered] = useState<{ id: string; action: string } | null>(null)
+  const [highlight, setHighlight] = useState<{ id: string; index: number | null } | null>(null)
   const [lastRun, setRun] = useState<MicroRunDetail | null>(null)
   const [running, setRunning] = useState(false)
   const [batchRunning, setBatchRunning] = useState(false)
@@ -115,53 +110,9 @@ export const MicroSuitePage = () => {
   const [modelName, setModelName] = useState('Micro Agent')
   const [reasoningEffort, setReasoningEffort] = useState<(typeof reasoningOptions)[number]>('low')
 
-  useEffect(() => {
-    let cancelled = false
-    const load = async () => {
-      try {
-        const { scenarios: items } = await fetchMicroScenarios()
-        if (cancelled) return
-        setScenarios(items)
-      } catch (err) {
-        if (cancelled) return
-        setError(err instanceof Error ? err.message : 'Failed to load micro scenarios.')
-      }
-    }
-    void load()
-    return () => {
-      cancelled = true
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!selectedScenarioId) return
-    let cancelled = false
-    const loadScenario = async () => {
-      try {
-        setScenarioLoading(true)
-        const payload = await fetchMicroScenario(selectedScenarioId)
-        if (cancelled) return
-        if (payload.scenario_id !== selectedScenarioId) throw new Error('The server returned a different scenario.')
-        setScenario(payload)
-        setSelectedActionName(payload.decision_point.legal_actions[0]?.action ?? null)
-        setDeedHighlight(null)
-      } catch (err) {
-        if (cancelled) return
-        setError(err instanceof Error ? err.message : 'Failed to load selected scenario.')
-      } finally {
-        if (!cancelled) {
-          setScenarioLoading(false)
-        }
-      }
-    }
-    void loadScenario()
-    return () => {
-      cancelled = true
-    }
-  }, [selectedScenarioId])
-
   const filteredScenarios = useMemo(() => {
     const query = deferredSearch.trim().toLowerCase()
+    const scenarios = catalog.data?.scenarios ?? []
     return scenarios.filter((item) => {
       if (selectedCategory !== 'ALL' && item.category !== selectedCategory) return false
       if (!query) return true
@@ -173,20 +124,18 @@ export const MicroSuitePage = () => {
         item.research_metadata?.expected_failure_modes.some((mode) => mode.toLowerCase().includes(query))
       )
     })
-  }, [deferredSearch, scenarios, selectedCategory])
+  }, [deferredSearch, catalog.data, selectedCategory])
 
-  useEffect(() => {
-    if (selectedScenarioId && filteredScenarios.some((item) => item.scenario_id === selectedScenarioId)) return
-    startTransition(() => {
-      setSelectedScenarioId(filteredScenarios[0]?.scenario_id ?? null)
-      setRun(null)
-    })
-  }, [filteredScenarios, selectedScenarioId])
-
-  // A slow response must never leave the previous fixture runnable, even for one frame.
   const filtering = search !== deferredSearch
-  const scenario = loadedScenario?.scenario_id === selectedScenarioId &&
-    filteredScenarios.some(item => item.scenario_id === selectedScenarioId) ? loadedScenario : null
+  const selectedScenarioId = chosenScenario && filteredScenarios.some(item => item.scenario_id === chosenScenario)
+    ? chosenScenario : filteredScenarios[0]?.scenario_id ?? null
+  const detail = useResource(selectedScenarioId, fetchMicroScenario)
+  const scenario = detail.data ?? null
+  const scenarioLoading = detail.loading
+  const selectedActionName = hovered?.id === selectedScenarioId ? hovered.action : scenario?.decision_point.legal_actions[0]?.action ?? null
+  const deedHighlight = highlight?.id === selectedScenarioId ? highlight.index : null
+  const setSelectedActionName = (action: string) => scenario && setHovered({ id: scenario.scenario_id, action })
+  const setDeedHighlight = (index: number | null) => scenario && setHighlight({ id: scenario.scenario_id, index })
   const run = lastRun && lastRun.summary.scenario_id === scenario?.scenario_id ? lastRun : null
 
   const highlightIndices = useMemo(
@@ -275,7 +224,7 @@ export const MicroSuitePage = () => {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                <PageLink href="/" label="Live" active={false} />
+                <PageLink href="/" label={readOnlyCloud ? 'Workspace' : 'Live'} active={false} />
                 <PageLink href="/micro" label="Dashboard" active={false} />
                 <PageLink href="/micro/detail" label="Detail" active />
               </div>
@@ -283,7 +232,9 @@ export const MicroSuitePage = () => {
           </header>
 
           <div className="flex-1 overflow-y-auto brutal-scroll p-3 space-y-3">
-            <NeoCard className="p-3 bg-white">
+            {catalog.error && <LoadState {...catalog} label="catalog" />}
+            {detail.error && <LoadState {...detail} label="scenario" />}
+            {readOnlyCloud ? <NeoCard className="p-3 text-sm">Read-only cloud catalog. Select a scenario to inspect its board and legal actions.</NeoCard> : <NeoCard className="p-3">
               <div className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-500">Model Config</div>
               <div className="mt-2 space-y-2">
                 <label className="block">
@@ -349,9 +300,9 @@ export const MicroSuitePage = () => {
                   <p role="alert" className="max-h-40 overflow-auto rounded-[4px] border-2 border-neo-red bg-neo-pink/10 p-3 text-sm break-words">{error}</p>
                 ) : null}
               </div>
-            </NeoCard>
+            </NeoCard>}
 
-            <NeoCard className="p-3 bg-white">
+            <NeoCard className="p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-500">Catalog</div>
                 <NeoBadge variant="info">{filteredScenarios.length}</NeoBadge>
@@ -384,12 +335,8 @@ export const MicroSuitePage = () => {
                   <button
                     key={item.scenario_id}
                     type="button"
-                    onClick={() => {
-                      startTransition(() => {
-                        setSelectedScenarioId(item.scenario_id)
-                        setRun(null)
-                      })
-                    }}
+                    aria-pressed={item.scenario_id === selectedScenarioId}
+                    onClick={() => { setChosenScenario(item.scenario_id); setRun(null) }}
                     className={cn(
                       'w-full text-left border-2 border-black rounded-[3px] px-3 py-2 transition-all duration-100',
                       item.scenario_id === selectedScenarioId
@@ -413,7 +360,7 @@ export const MicroSuitePage = () => {
                 ))}
                 {!filteredScenarios.length && (
                   <div className="rounded-[3px] border border-black/15 bg-neo-bg px-3 py-3 text-[11px] text-gray-500">
-                    No scenarios match the current filter.
+                    {catalog.loading ? 'Loading catalog…' : 'No scenarios match the current filter.'}
                   </div>
                 )}
               </div>
@@ -456,7 +403,7 @@ export const MicroSuitePage = () => {
               {snapshot?.players.map(player => {
                 const focal = player.player_id === focalPlayerId
                 return <PlayerCard key={player.player_id} player={player} snapshot={snapshot}
-                  modelId={focal ? run?.summary.player.openrouter_model_id ?? modelId : 'fixture player'}
+                  modelId={focal && !readOnlyCloud ? run?.summary.player.openrouter_model_id ?? modelId : 'fixture player'}
                   latestThought={focal ? run?.decision_bundle?.final_action?.private_thought : null}
                   deedHighlight={deedHighlight} setDeedHighlight={setDeedHighlight} />
               })}
@@ -559,7 +506,7 @@ export const MicroSuitePage = () => {
             </div>
           </NeoCard>
 
-          <NeoCard className="p-3 bg-white">
+          {!readOnlyCloud && <><NeoCard className="p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="text-[10px] font-black uppercase tracking-[0.2em] text-gray-500">Latest Result</div>
               {run?.summary.player.reasoning?.effort ? (
@@ -700,8 +647,7 @@ export const MicroSuitePage = () => {
                 Run a category or suite batch to compare model scores by category.
               </div>
             )}
-          </NeoCard>
-
+          </NeoCard></>}
         </aside>
       </div>
     </div>

@@ -5,6 +5,22 @@
   "type": "object",
   "additionalProperties": true,
   "$defs": {
+    "seedExclusions": {
+      "type": "object",
+      "required": ["schema_version", "groups"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": "v1"},
+        "groups": {
+          "type": "object",
+          "required": ["relay_history", "railway_publication", "archived_fixtures"],
+          "additionalProperties": {
+            "type": "array", "uniqueItems": true, "minItems": 1,
+            "items": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+          }
+        }
+      }
+    },
     "promptPipelineMarker": {
       "type": "object",
       "additionalProperties": true,
@@ -222,7 +238,7 @@
         },
         "repetitions_per_seed": {
           "type": "integer",
-          "minimum": 1
+          "const": 1
         },
         "seat_permutation": {
           "const": "cyclic_4"
@@ -230,13 +246,15 @@
         "max_turns": {
           "type": "null"
         },
-        "max_trade_exchanges": {
-          "type": "integer",
-          "minimum": 1
+        "max_trade_exchanges": { "const": 20 },
+        "max_auction_actions": { "const": 200 },
+        "rerun_policy": {
+          "const": { "max_reruns_per_cell": 1, "same_seed_and_seats": true }
         },
-        "max_auction_actions": {
-          "type": "integer",
-          "minimum": 1
+        "billing": {
+          "type": "object", "required": ["enforcement"],
+          "properties": { "enforcement": { "const": "observe" } },
+          "additionalProperties": { "type": "string" }
         },
         "preflight": {
           "type": "object",
@@ -324,6 +342,7 @@
           }
         },
         "cost_budget": {
+          "description": "Shared campaign spend limit in USD, across all games and reruns.",
           "type": "number",
           "minimum": 0
         },
