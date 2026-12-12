@@ -267,24 +267,9 @@
 
   Pin the Python version to the one the local `uv` environment uses and record it. 3.12 above is a placeholder.
 
-  `railway.json` at the repo root:
+  [Railway infrastructure](../.railway/railway.ts) selects `deploy/Dockerfile.railway` and declares the service and persistent volume. Follow the [deployment guide](../deploy/README.md) to review and apply changes.
 
-  ```json
-  {
-    "$schema": "https://railway.com/railway.schema.json",
-    "build": { "builder": "DOCKERFILE", "dockerfilePath": "deploy/Dockerfile" },
-    "deploy": {
-      "startCommand": "python -m monopoly_api.serve",
-      "healthcheckPath": "/api/health",
-      "healthcheckTimeout": 120,
-      "restartPolicyType": "ON_FAILURE",
-      "restartPolicyMaxRetries": 10,
-      "numReplicas": 1
-    }
-  }
-  ```
-
-  Check the keys against Railway's config-as-code reference when implementing.
+  To roll back a configuration change, restore the last known good `.railway/` revision, reinstall its locked SDK and review a fresh plan before applying. To undo only the initial ownership claim, preview `railway config partials release monopolybench --dry-run`. Confirm that only the existing service and volume appear before releasing ownership. This leaves the resources running. Never remove the volume from the declaration to release ownership.
 
   `monopoly_api.serve` starts the supervisor as a child process and runs uvicorn in its own process. On SIGTERM it sets the drain flag in the ledger, forwards SIGTERM to the supervisor, waits for the supervisor to report that all workers stopped or the drain window is nearly over, stops uvicorn, and exits with code 0. A zero exit keeps Railway from reporting a crashed deploy.
 
@@ -806,7 +791,7 @@
   | `scripts/research/capture_openrouter_preflight_v3.py` (new) | Production-shaped preflight. |
   | `scripts/mock_openrouter_server.py` (new) | Zero-cost test server (section 21). |
   | `scripts/deploy_railway.sh` (new) | Deploy script from section 7. |
-  | `deploy/Dockerfile`, `railway.json` (new) | Build and service config. |
+  | `deploy/Dockerfile.railway`, `.railway/railway.ts` | Hosted build, service and volume config. |
   | `deploy/README.md` (new) | The runbook in section 23. |
   | `.env.example` | Variable names with explanations, no values. |
   | `campaigns/monopoly-long-v2-frontier-2026q4.json` (new) | The campaign file, frozen before the first full game. |
