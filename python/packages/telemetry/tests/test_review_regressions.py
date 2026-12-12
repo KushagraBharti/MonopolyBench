@@ -133,13 +133,26 @@ def test_batch_billing_uses_only_the_matching_run_directory(tmp_path, monkeypatc
     entries = [{"run_id": "missing", "status": "failed"}]
     for run_id, cost in (("first", 1.0), ("second", 2.0)):
         files = init_run_files(tmp_path, run_id)
+        retried = run_id == "first"
+        attempts = [{"raw_response": {"usage": {"cost": cost}}, "requested_model": "other" if retried else "seat"}]
+        if retried:
+            attempts.insert(0, {"raw_response": {"usage": {"cost": 0, "total_tokens": 30}}})
         files.write_decision({"phase": "decision_resolved", "run_id": run_id, "decision_id": "fixture",
-                              "attempts": [{"raw_response": {"usage": {"cost": cost}}}]})
+                              "openrouter_model_id": "seat", "retry_used": retried,
+                              "fallback_used": retried, "attempts": attempts})
         write_usage_artifacts(files)
         entries.append({"run_id": run_id, "run_dir": str(files.run_dir), "status": "completed"})
     batch = build_review_cost_aggregate(batch_id="test", batch_type="micro_suite", entries=entries)
-    assert batch["call_count"] == 2
+    assert batch["call_count"] == 3 and batch["decision_count"] == 2
+    totals = batch["totals"]
+    assert totals["retry_call_count"] == totals["retry_decision_count"] == totals["fallback_call_count"] == 1
+    assert totals["calls_on_retried_decisions"] == totals["calls_on_fallback_decisions"] == 2
+    assert totals["fallback_decision_count"] == 1
+    assert totals["total_tokens"] is None and totals["known_subtotals"]["total_tokens"] == 30
+    assert totals["missing_by_field"]["total_tokens"] == 2
+    assert batch["by_participant"]["seat"]["cost"] == 3 and batch["by_model"]["other"]["cost"] == 1
     queue = batch["manual_review_queue"]
+    assert len(queue) == batch["eligible_review_items"] == 4 and not batch["omitted_review_items"]
     assert [item["run_id"] for item in queue if item["queue_item_type"] == "failed_run"] == ["missing"]
     for item in queue:
         if item["queue_item_type"] == "high_cost_call":
@@ -147,6 +160,10 @@ def test_batch_billing_uses_only_the_matching_run_directory(tmp_path, monkeypatc
             assert item["decision_usage"]["cost"] == item["cost"]
     assert batch["totals"]["cost"] is None and batch["totals"]["known_cost_subtotal"] == 3
     assert batch["missing_usage_ledger_count"] == 1
+    ledger = files.usage_attempts_path
+    ledger.write_bytes(ledger.read_bytes() * 2)
+    with pytest.raises(ValueError, match="repeated resolved attempt"):
+        build_review_cost_aggregate(batch_id="test", batch_type="micro_suite", entries=entries)
 
 
 def test_reported_zero_has_priority_over_generation_and_aliases(tmp_path):

@@ -175,8 +175,13 @@
         "required": ["missing_usage_ledger_count", "by_model", "by_run", "by_player", "by_decision_type", "by_turn"],
         "properties": {
           "missing_usage_ledger_count": { "$ref": "#/$defs/count" },
+          "missing_decision_ledger_count": { "$ref": "#/$defs/count" },
+          "review_metrics_version": { "const": "review_metrics_v2" },
+          "eligible_review_items": { "$ref": "#/$defs/count" },
+          "omitted_review_items": { "$ref": "#/$defs/count" },
           "totals": { "$ref": "#/$defs/costTotals" },
           "by_model": { "$ref": "#/$defs/costGroups" },
+          "by_participant": { "$ref": "#/$defs/costGroups" },
           "by_run": { "$ref": "#/$defs/costGroups" },
           "by_player": { "$ref": "#/$defs/costGroups" },
           "by_decision_type": { "$ref": "#/$defs/costGroups" },

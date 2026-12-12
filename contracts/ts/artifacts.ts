@@ -283,9 +283,14 @@ export type ReviewCostAggregate = ReviewCostBase & (
   | { review_cost_aggregate_version: "review_cost_aggregate_v1"; totals: Record<string, unknown> }
   | {
       review_cost_aggregate_version: "review_cost_aggregate_v2";
+      review_metrics_version?: "review_metrics_v2";
       missing_usage_ledger_count: number;
+      missing_decision_ledger_count?: number;
+      eligible_review_items?: number;
+      omitted_review_items?: number;
       totals: CostTotals;
       by_model: Record<string, CostTotals>;
+      by_participant?: Record<string, CostTotals>;
       by_run: Record<string, CostTotals>;
       by_player: Record<string, CostTotals>;
       by_decision_type: Record<string, CostTotals>;

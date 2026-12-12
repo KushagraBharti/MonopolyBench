@@ -8,7 +8,7 @@ import statistics
 
 from .execution_cost import reported_amount, token_count
 from .research_logs import ResearchLogs, Row, read_rows
-from .usage import cost_totals
+from .usage import checked_attempts, cost_totals
 
 Tables = dict[str, list[Row]]
 TOKENS = ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "cached_tokens")
@@ -18,24 +18,17 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
     """Require each resolved attempt once. Extra physical calls stay in spend, never in move counts."""
     expected = {(key, n): a for key, d in logs.decisions.items() for n, a in enumerate(d["attempts"])}
     calls: list[Row] = []
-    seen: set[str] = set()
     if not (run / "usage_attempts.jsonl").is_file():
         if expected:
             raise ValueError("Missing attempt ledger")
         return []
-    for i, u in enumerate(read_rows(run, "usage_attempts.jsonl", hashes)):
+    records = read_rows(run, "usage_attempts.jsonl", hashes)
+    for i, u in enumerate(checked_attempts(records, logs.run_id)):
         call_id = u.get("call_id")
         key, n = u["decision_id"], u["attempt_index"]
         d = logs.decisions.get(key)
-        if (u["run_id"] != logs.run_id or type(n) is not int or n < 0
-                or (call_id is not None and (not isinstance(call_id, str) or not call_id or call_id in seen))):
-            raise ValueError(f"Invalid or repeated usage call on line {i + 1}")
-        if call_id is not None:
-            seen.add(call_id)
         # An interrupted call may share an attempt index with its eventual replacement.
         linked = u.get("applied", True)
-        if type(linked) is not bool:
-            raise ValueError(f"{key}: ambiguous usage linkage")
         if d and any(u.get(k) != d.get(k) for k in ("player_id", "turn_index", "decision_type")
                      if linked or u.get(k) is not None):
             raise ValueError(f"{key}: attempt {n} does not match the decision")
@@ -46,8 +39,6 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
             for source, field in (("requested_model", "requested_model_id"), ("response_condition", "response_condition")):
                 if matched.get(source) and u.get(field) and matched[source] != u[field]:
                     raise ValueError(f"{key}: attempt {n} has conflicting {field}")
-        elif not call_id:
-            raise ValueError("Unlinked physical call needs a unique call_id")
         participant = (d or {}).get("openrouter_model_id") or u.get("participant_model_id") or u.get("openrouter_model_id")
         if u.get("participant_model_id") and participant != u["participant_model_id"]:
             raise ValueError(f"{key}: participant and decision differ")
