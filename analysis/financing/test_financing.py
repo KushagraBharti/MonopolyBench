@@ -2,9 +2,10 @@
 from itertools import combinations, combinations_with_replacement
 import json
 from pathlib import Path
+import re
 import unittest
 
-from analysis.financing.policies import certificate
+from analysis.financing.policies import POLICIES, certificate
 from analysis.financing.run import passed
 
 
@@ -40,13 +41,27 @@ class FinancingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "coverage"):
             passed(row, "exact")
 
-    def test_figure_matches_recorded_counts(self):
+    def test_published_rates_and_intervals_match_the_frozen_counts(self):
         root = Path(__file__).resolve().parents[2]
         summary = json.loads((root / "docs/review/summary.json").read_bytes())
-        html = (root / "paper/financing.html").read_text()
+        html = (root / "paper/financing.html").read_text(encoding="utf-8")
+        tex = (root / "paper/financing.tex").read_text(encoding="utf-8")
+        tex = re.sub(r"\\textbf\{([^{}]+)\}", r"\1", tex)
+        labels = dict(re.findall(r'<option value="(\w+)">([^<]+)</option>', html))
         chart = json.loads(html.split("const results = ")[1].splitlines()[0])
-        self.assertEqual(set(chart), set(summary["small"]["passes"]))
-        for policy, row in chart.items():
-            for index, arm in enumerate(("small", "expanded")):
-                self.assertEqual(row[index], [summary[arm]["passes"][policy],
-                                              *summary["bootstrap_counts"][arm][policy]])
+        self.assertEqual(set(chart), set(POLICIES))
+        self.assertEqual(set(labels), set(POLICIES))
+        intervals = summary["bootstrap_counts"]
+        for policy in POLICIES:
+            cells = [labels[policy]]
+            for i, arm in enumerate(("small", "expanded")):
+                n = summary[arm]["passes"][policy]
+                lo, hi = intervals[arm][policy]
+                self.assertEqual(chart[policy][i], [n, lo, hi])
+                cells.append(f"{n:,} [{lo:,}, {hi:,}]")
+            self.assertIn(" & ".join(cells) + r"\\", tex)
+        self.assertEqual(summary["small"]["n"], summary["expanded"]["n"])
+        difference = summary["small"]["passes"]["either"] - summary["expanded"]["passes"]["either"]
+        gap, lo, hi = [100 * v / summary["small"]["n"]
+                       for v in (difference, *intervals["contrast"]["small_minus_expanded"])]
+        self.assertIn(f"{gap:.1f} percentage points [{lo:.1f}, {hi:.1f}]", tex)
