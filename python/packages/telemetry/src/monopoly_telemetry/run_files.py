@@ -92,11 +92,41 @@ class RunFiles:
         return variant_path
 
     def snapshot_exists(self, snapshot: dict[str, Any]) -> bool:
-        """Whether these exact snapshot bytes are already saved for their turn."""
+        """Match live checkpoints by bytes and terminal states by canonical content."""
+        if snapshot.get("phase") == "GAME_OVER":
+            return self.check_terminal_snapshot(snapshot)
         payload = encode_json(snapshot)
         turn_index = int(snapshot.get("turn_index", 0))
         return any(path.read_text(encoding="utf-8") == payload
                    for path in self.snapshots_dir.glob(f"turn_{turn_index:04d}*.json"))
+
+    def check_terminal_snapshot(self, snapshot: dict[str, Any]) -> bool:
+        """A lost checkpoint is recoverable. A conflicting one must never be superseded."""
+        expected = encode_json(snapshot).encode()
+        prefix = f"turn_{snapshot['turn_index']:04d}"
+        found = False
+        for path in self.snapshots_dir.glob(f"{prefix}*.json"):
+            if path.stem != prefix and not path.stem.startswith(prefix + "_"):
+                continue
+            raw = path.read_bytes()
+            if raw == expected:
+                found = True
+                continue  # Still check later variants for contradictions.
+            try:
+                stored = decode_json(raw)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(f"Invalid snapshot: {path.name}") from exc
+            if not isinstance(stored, dict):
+                raise ValueError(f"Invalid snapshot: {path.name}")
+            if stored.get("phase") != "GAME_OVER":
+                continue  # A turn can also contain its initial state and multiple menus.
+            # Both fields are optional in the v1 snapshot schema.
+            stored.setdefault("auction", None)
+            stored.setdefault("trade", None)
+            if encode_json(stored, sort_keys=True) != encode_json(snapshot, sort_keys=True):
+                raise ValueError(f"Conflicting terminal snapshot: {path.name}")
+            found = True
+        return found
 
     def write_summary(self, summary: dict[str, Any]) -> None:
         self.write_json_artifact(self.summary_path, summary)

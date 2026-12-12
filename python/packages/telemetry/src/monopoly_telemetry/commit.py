@@ -1,7 +1,7 @@
 """Durable action commits and conservative repair of interrupted append tails."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
@@ -33,9 +33,58 @@ class Recovery:
             append_jsonl(path, row)
 
 
+def validate_decisions(
+    requests: list[dict[str, Any]],
+    actions: list[dict[str, Any]],
+    rows: Iterable[dict[str, Any]],
+) -> None:
+    """Reconcile menus, starts and resolutions in order, including an optional last pending menu."""
+    if len(requests) - len(actions) not in (0, 1):
+        raise ValueError("Decision request/action count mismatch")
+    records = iter(rows)
+    for index, event in enumerate(requests):
+        payload = event["payload"]
+        identity = {
+            "run_id": event["run_id"], "turn_index": event["turn_index"],
+            "decision_id": payload["decision_id"], "decision_type": payload["decision_type"],
+            "player_id": payload["player_id"],
+        }
+        pending = index == len(actions)
+        start = next(records, None)
+        if pending and start is None:
+            return  # Interrupted or stopped before the model request started.
+        if (start is None or start.get("phase") != "decision_started"
+                or type(start.get("turn_index")) is not int or not identity.items() <= start.items()):
+            raise ValueError(f"decisions.jsonl: decision_started mismatch for {identity['decision_id']}")
+        if pending:
+            break
+        action = actions[index]
+        if (action.get("decision_id") != identity["decision_id"]
+                or action.get("actor_player_id") != identity["player_id"]
+                or action.get("decision_type") != identity["decision_type"]
+                or type(action.get("turn_index")) is not int or action["turn_index"] != identity["turn_index"]):
+            raise ValueError(f"actions.jsonl: decision identity mismatch for {identity['decision_id']}")
+        resolved = next(records, None)
+        if (resolved is None or resolved.get("phase") != "decision_resolved"
+                or type(resolved.get("turn_index")) is not int or not identity.items() <= resolved.items()):
+            raise ValueError(f"decisions.jsonl: decision_resolved mismatch for {identity['decision_id']}")
+        if resolved.get("final_action") != action.get("action"):
+            raise ValueError("Resolved decision/action payload mismatch")
+    if next(records, None) is not None:
+        raise ValueError("decisions.jsonl: unexpected trailing decision")
+
+
 def prepare_recovery(files: RunFiles, on_decision: Callable[[dict[str, Any]], None] | None = None) -> Recovery:
     """Validate all three journals. Project prompt-heavy rows once, keeping only replay inputs."""
     result = Recovery()
+    decisions = []
+
+    def record_decision(row: dict[str, Any]) -> None:
+        decisions.append({key: row.get(key) for key in (
+            "run_id", "turn_index", "decision_id", "decision_type", "player_id", "phase", "final_action")})
+        if on_decision:
+            on_decision(row)
+
     try:
         commits = [decode_json(path.read_bytes()) for path in evidence_paths(files.run_dir / "commits")]
         commits.sort(key=lambda commit: commit["events"][0]["seq"])
@@ -55,8 +104,7 @@ def prepare_recovery(files: RunFiles, on_decision: Callable[[dict[str, Any]], No
             matched = 0
             for row in iter_jsonl_strict(path):
                 if replay is None:
-                    if on_decision:
-                        on_decision(row)
+                    record_decision(row)
                     if row.get("phase") != "decision_resolved":
                         continue
                 else:
@@ -83,8 +131,15 @@ def prepare_recovery(files: RunFiles, on_decision: Callable[[dict[str, Any]], No
                 result.repairs.append((path, row))
                 if replay is not None:
                     replay.append(row)
-                elif on_decision:
-                    on_decision(row)
+                else:
+                    record_decision(row)
+        requests = [event for event in result.events if event.get("type") == "LLM_DECISION_REQUESTED"]
+        if len(requests) > len(result.actions) and requests[-1] is not result.events[-1]:
+            # A stop closes the stream without inventing a reply to the pending menu.
+            if not (result.events[-1].get("type") == "GAME_ENDED" and requests[-1] is result.events[-2]
+                    and (files.run_dir / "operator_stop.json").exists()):
+                raise ValueError("Pending decision is not the last recorded event")
+        validate_decisions(requests, result.actions, decisions)
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ValueError(f"Malformed committed journal: {exc}") from exc
     return result

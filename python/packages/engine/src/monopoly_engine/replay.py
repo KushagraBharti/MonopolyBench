@@ -65,9 +65,21 @@ def replay_actions(
         max_trade_exchanges=max_trade_exchanges,
         max_auction_actions=max_auction_actions,
     )
-    events: list[dict[str, Any]] = []
+    return replay_into(engine, actions, assert_decision_ids=assert_decision_ids, operator_stop=operator_stop)
 
-    max_auto_steps = UNCAPPED_MAX_AUTO_STEPS if max_turns is None else max(1, max_turns + len(players) + 1)
+
+def replay_into(
+    engine: Engine,
+    actions: Iterable[dict[str, Any]],
+    *,
+    assert_decision_ids: bool = True,
+    operator_stop: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Replay on a fresh engine so callers can inspect its final state without a second pass."""
+    events: list[dict[str, Any]] = []
+    max_turns = engine._max_turns
+    max_auto_steps = UNCAPPED_MAX_AUTO_STEPS if max_turns is None else max(1, max_turns + len(engine.state.players) + 1)
+
     action_count = 0
     for action_count, entry in enumerate(actions, start=1):
         decision = engine._advance(events, max_auto_steps)
@@ -91,7 +103,7 @@ def replay_actions(
             raise ValueError("Invalid operator stop fields.")
         event_count = operator_stop["event_count"]
         reason = operator_stop["reason"]
-        if (operator_stop["schema_version"] != "v1" or operator_stop["run_id"] != run_id
+        if (operator_stop["schema_version"] != "v1" or operator_stop["run_id"] != engine.run_id
                 or type(operator_stop["action_count"]) is not int or operator_stop["action_count"] != action_count
                 or type(event_count) is not int or event_count < 0
                 or not isinstance(reason, str) or not reason.strip() or reason in {"TURN_LIMIT", "BANKRUPTCY"}):
