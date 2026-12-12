@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from .execution_cost import call_cost, first_number, token_count
+from .execution_cost import call_cost, generation_id_from_response, reported_amount, token_count
 from .run_files import RunFiles, evidence_paths
-from .writer_jsonl import read_jsonl_strict, write_jsonl
+from .writer_jsonl import decode_json, read_jsonl_strict, write_jsonl
 
 
 USAGE_ACCOUNTING_VERSION = "usage_accounting_v3"
@@ -63,7 +62,7 @@ def _all_attempt_usage_rows(run_files: RunFiles, decisions: list[dict[str, Any]]
     accounted_calls = {row["call_id"] for row in rows if row.get("call_id")}
     legacy_accounted = {(row["decision_id"], row["attempt_index"]) for row in rows if not row.get("call_id")}
     for path in evidence_paths(run_files.run_dir / "calls"):
-        call = json.loads(path.read_text(encoding="utf-8"))
+        call = decode_json(path.read_bytes())
         if call["call_id"] in accounted_calls or (call["decision_id"], call["attempt_index"]) in legacy_accounted:
             continue
         result = _dict(call.get("result"))
@@ -125,7 +124,7 @@ def _attempt_usage_rows(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]
                     "openrouter_request_id": attempt.get("openrouter_request_id"),
                     "call_id": attempt.get("call_id"),
                     "openrouter_status_code": attempt.get("openrouter_status_code"),
-                    "generation_id": raw.get("id"),
+                    "generation_id": generation_id_from_response(raw),
                     "finish_reason": _finish_reason(raw),
                     "accounting_status": "actual_openrouter_usage" if normalized["usage_seen"] else "missing_openrouter_usage",
                     **{key: value for key, value in normalized.items() if key != "usage_seen"},
@@ -181,6 +180,8 @@ def _aggregate_usage(
     decision_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
     costs = cost_totals(attempt_rows)
+    # A decision's token subtotal can hide a missing attempt on either side of a retry.
+    missing_tokens = sum(row["total_tokens"] is None for row in attempt_rows)
     totals = _totals(decision_rows)
     totals["cost"] = costs["cost"]
     return {
@@ -193,6 +194,8 @@ def _aggregate_usage(
         "decision_count": len(decision_rows),
         "missing_usage_attempt_count": sum(1 for row in attempt_rows if row["accounting_status"] == "missing_openrouter_usage"),
         "missing_cost_attempt_count": costs["missing_cost_attempt_count"],
+        "missing_token_attempt_count": missing_tokens,
+        "token_coverage": "partial_or_missing" if missing_tokens else "complete",
         "cost_coverage": "complete" if costs["cost"] is not None else "partial_or_missing",
         "known_cost_subtotal": costs["known_cost_subtotal"],
         "fallback_attempt_count": sum(1 for row in attempt_rows if row.get("fallback_model_used")),
@@ -211,7 +214,7 @@ def cost_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
     subtotal = 0.0
     missing = 0
     for row in rows:
-        value = first_number(row.get("cost"))
+        value = reported_amount(row.get("cost"))
         if value is None:
             missing += 1
         else:

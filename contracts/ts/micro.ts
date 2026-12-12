@@ -24,6 +24,9 @@ export interface MicroScoreBreakdown {
 export interface MicroEvaluation {
   schema_version: "v1";
   scoring_mode: "rubric_v1";
+  preferred_actions?: Action[];
+  acceptable_actions?: Action[];
+  bad_actions?: Action[];
   rubric: Array<{
     criterion_id: string;
     description: string;
@@ -68,7 +71,7 @@ export interface MicroScenario {
   evaluation: MicroEvaluation;
   reference_policy: {
     name: string;
-    action: Record<string, unknown>;
+    action: Action;
     rationale: string;
   };
   research_metadata?: MicroResearchMetadata;
@@ -217,7 +220,7 @@ export interface MicroExpertLabel {
   scenario_id?: string;
   counterfactual_pair_id?: string;
   campaign_id?: string;
-  selected_action: Action | null;
+  selected_action?: Record<string, unknown> | null;
   judgment: string;
   rationale: string;
   confidence: number;
@@ -236,6 +239,7 @@ export interface MicroResult {
   model: {
     openrouter_model_id: string;
     model_display_name: string;
+    provider?: Record<string, unknown> | null;
     reasoning?: Record<string, unknown> | null;
   };
   prompt_condition: MicroPromptCondition;

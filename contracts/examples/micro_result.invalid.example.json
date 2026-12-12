@@ -1,0 +1,20 @@
+{
+  "schema_version": "v1",
+  "run_id": "micro-fallback-example",
+  "suite_id": "micro-v1",
+  "scenario_id": "buy-or-auction-vermont-light-blue-tempo-01",
+  "category": "BUY_OR_AUCTION",
+  "model": { "openrouter_model_id": "test/model", "model_display_name": "Example" },
+  "prompt_condition": "live_game",
+  "outcome": {
+    "action": { "schema_version": "v1", "decision_id": "buy-or-auction-vermont-light-blue-tempo-01-d1", "action": "buy_property", "args": {} },
+    "retry_used": true, "fallback_used": true, "fallback_reason": "invalid_action", "latency_ms": null
+  },
+  "score": {
+    "total": 0, "label": "invalid", "legality_errors": [],
+    "breakdown": [{
+      "criterion_id": "fallback", "points": 0, "max_points": 1, "passed": false,
+      "message": "Fallback outcomes score invalid for benchmark ranking."
+    }]
+  }
+}

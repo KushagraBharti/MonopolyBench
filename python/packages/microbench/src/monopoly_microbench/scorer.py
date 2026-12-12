@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 from monopoly_arena.fixture_validation import validate_fixture_action
-from monopoly_engine.board import HOUSE_COST_BY_GROUP, SPACE_INDEX_BY_KEY
+from monopoly_arena.trade_offer import current_offer_author
+from monopoly_engine.board import HOUSE_COST_BY_GROUP, SPACE_INDEX_BY_KEY, normalize_space_key
 
 
 def score_action(
@@ -66,6 +67,8 @@ def _criterion_passes(scenario: dict[str, Any], action: dict[str, Any], criterio
     if kind == "action_name_in":
         return action.get("action") in set(params.get("actions", []))
     if kind == "arg_equals":
+        if params.get("key") == "space_key":
+            return normalize_space_key(args.get("space_key", "")) == normalize_space_key(params["value"])
         return args.get(params.get("key")) == params.get("value")
     if kind == "arg_in_range":
         value = args.get(params.get("key"))
@@ -81,10 +84,10 @@ def _criterion_passes(scenario: dict[str, Any], action: dict[str, Any], criterio
         return int(params["min"]) <= bid <= int(params["max"])
     if kind == "trade_target_is":
         return args.get("to_player_id") == params.get("player_id")
-    if kind == "trade_offer_contains_property":
-        return params.get("space_key") in _trade_bundle(args, "offer").get("properties", [])
-    if kind == "trade_request_contains_property":
-        return params.get("space_key") in _trade_bundle(args, "request").get("properties", [])
+    if kind in {"trade_offer_contains_property", "trade_request_contains_property"}:
+        side = "offer" if kind == "trade_offer_contains_property" else "request"
+        properties = _trade_bundle(args, side).get("properties", [])
+        return normalize_space_key(params["space_key"]) in map(normalize_space_key, properties)
     if kind == "trade_offer_cash_between":
         cash = _trade_bundle(args, "offer").get("cash")
         return isinstance(cash, int) and int(params["min"]) <= cash <= int(params["max"])
@@ -96,13 +99,13 @@ def _criterion_passes(scenario: dict[str, Any], action: dict[str, Any], criterio
         # establish realized monopoly completion from a requested property.
         return False
     if kind == "builds_on_group":
-        keys = set(params.get("space_keys", []))
-        return any(entry.get("space_key") in keys for entry in args.get("build_plan", []))
+        keys = {normalize_space_key(key) for key in params.get("space_keys", [])}
+        return any(normalize_space_key(entry["space_key"]) in keys for entry in args.get("build_plan", []))
     if kind == "build_count_between":
         count = sum(int(entry.get("count", 0)) for entry in args.get("build_plan", []))
         return int(params["min"]) <= count <= int(params["max"])
     if kind == "mortgages_space":
-        return args.get("space_key") == params.get("space_key")
+        return normalize_space_key(args.get("space_key", "")) == normalize_space_key(params["space_key"])
     if kind == "uses_jail_card":
         return action.get("action") == "use_get_out_of_jail_card"
     if kind == "keeps_cash_above":
@@ -123,36 +126,37 @@ def _trade_bundle(args: dict[str, Any], key: str) -> dict[str, Any]:
 def _cash_after_action(scenario: dict[str, Any], action: dict[str, Any]) -> int:
     state = scenario["decision_point"]["state"]
     player_id = scenario["focal_player_id"]
-    cash = next(int(player["cash"]) for player in state["players"] if player["player_id"] == player_id)
-    if action["action"] == "buy_property":
-        actor = next(player for player in state["players"] if player["player_id"] == player_id)
-        index = int(actor.get("position", 0))
-        if index is not None:
-            cash -= int(state["board"][index].get("price") or 0)
-    if action["action"] == "bid_auction":
-        cash -= int(action.get("args", {}).get("bid_amount", 0))
-    if action["action"] == "pay_jail_fine":
-        cash -= 50
+    actor = next(player for player in state["players"] if player["player_id"] == player_id)
+    cash = int(actor["cash"])
     args = action.get("args", {})
     name = action["action"]
+    if name == "buy_property":
+        return cash - int(state["board"][actor["position"]]["price"])
+    if name == "bid_auction":
+        return cash - int(args["bid_amount"])
+    if name == "pay_jail_fine":
+        return cash - 50
+
+    def space_for(key: str) -> dict[str, Any]:
+        return state["board"][SPACE_INDEX_BY_KEY[normalize_space_key(key)]]
+
     if name in {"mortgage_property", "unmortgage_property"}:
-        space = state["board"][SPACE_INDEX_BY_KEY[args["space_key"]]]
+        space = space_for(args["space_key"])
         mortgage = int(space["price"]) // 2
         cash += mortgage if name == "mortgage_property" else -(mortgage + (mortgage + 9) // 10)
     if name in {"build_houses_or_hotel", "sell_houses_or_hotel"}:
         selling = name == "sell_houses_or_hotel"
         for entry in args["sell_plan" if selling else "build_plan"]:
-            space = state["board"][SPACE_INDEX_BY_KEY[entry["space_key"]]]
+            space = space_for(entry["space_key"])
             cost = HOUSE_COST_BY_GROUP[space["group"]] * entry["count"]
             cash += cost // 2 if selling else -cost
     if name == "accept_trade":
         offer = state["trade"]["current_offer"]
-        history = state["trade"].get("history") or state["trade"].get("history_last_2") or []
-        author = offer.get("from_player_id") or (history[-1]["from_player_id"] if history else state["trade"]["initiator_player_id"])
+        author = current_offer_author(state["trade"])
         give, receive = (offer["offer"], offer["request"]) if author == player_id else (offer["request"], offer["offer"])
         cash += receive["cash"] - give["cash"]
         for key in receive["properties"]:
-            space = state["board"][SPACE_INDEX_BY_KEY[key]]
+            space = space_for(key)
             if space["mortgaged"]:
                 cash -= ((int(space["price"]) // 2) + 9) // 10
     return cash

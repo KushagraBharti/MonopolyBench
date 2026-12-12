@@ -13,12 +13,15 @@ def safe_path(name: str) -> str:
     return name
 
 
-def file_fingerprint(path: Path) -> dict[str, Any]:
-    """Measure and hash the same bytes, including journals larger than memory."""
+def file_fingerprint(path: Path, *, limit: int | None = None) -> dict[str, Any]:
+    """Measure and hash the same bytes, optionally just a committed prefix."""
     digest = hashlib.sha256()
     size = 0
     with path.open("rb", buffering=0) as stream:
-        while chunk := stream.read(256 * 1024):
+        while limit is None or size < limit:
+            chunk = stream.read(256 * 1024 if limit is None else min(256 * 1024, limit - size))
+            if not chunk:
+                break
             size += len(chunk)
             digest.update(chunk)
     return {"bytes": size, "sha256": digest.hexdigest()}

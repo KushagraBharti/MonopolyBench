@@ -176,7 +176,7 @@
 .cb-steps li[aria-current=step] span { background: var(--yellow); box-shadow: 2px 2px 0 var(--ink); }
 .cb-steps li[data-done] span { background: var(--ink); color: #fff; }
 .cb-wizard-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 48px; align-items: start; }
-.cb-form, .cb-review { max-width: 640px; }
+.cb-form, .cb-review { min-width: 0; max-width: 640px; }
 .cb-field { display: block; border: 0; padding: 0; margin: 0 0 28px; min-width: 0; }
 .cb-field > label, .cb-field > legend { font-weight: 700; font-size: 16px; }
 .cb-field > legend { padding: 0; }
@@ -234,8 +234,6 @@
 .cb-seat-pick { display: grid; gap: 4px; font-size: 14px; font-weight: 600; }
 .cb-seat-select { display: flex; align-items: center; gap: 8px; }
 .cb-seat-select .cb-input { margin-top: 0; min-width: 0; }
-.cb-step-title { font-size: 20px; font-weight: 800; margin-bottom: 6px; }
-.cb-review h3 { font-size: 16px; font-weight: 800; margin-bottom: 6px; }
 .cb-section-wide { max-width: none; }
 .cb-campaign-head { align-items: start; }
 .cb-campaign-head h1 { overflow-wrap: anywhere; }
@@ -275,6 +273,8 @@
   .cb-control { grid-template-columns: 1fr; padding: 18px; }
   .cb-control-actions { padding-left: 0; border-left: 0; padding-top: 18px; border-top: 2px solid var(--rule); }
   .cb-roster, .cb-seat-picks { grid-template-columns: 1fr; }
+  .cb-rotation th, .cb-rotation td { padding-inline: 4px; text-align: center; white-space: nowrap; }
+  .cb-rotation td .cb-token { margin-right: 0; }
   .cb-rotation td > span:not(.cb-token) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .cb-search { width: 100%; }
   .cb-segmented { width: 100%; }

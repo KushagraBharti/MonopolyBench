@@ -1,156 +1,105 @@
-# MonopolyBench Artifact Reference
+# MonopolyBench artifact reference
 
-This document is the stable reference for benchmark artifacts written under `runs/`.
-Artifacts are post-run research outputs. They must not change prompt construction, prompt text, tool schemas, retry content, or anything else visible to the model.
+Use the version on each file when comparing runs. Keep original reports with their raw inputs and write regenerated reports to a fresh directory. Labels, scores, research metadata and analysis stay downstream of the model decision. They must never affect prompts, tools, retry wording or order.
 
-## Full Game Runs
+## Full games
 
-Each full game writes to `runs/<run_id>/`.
+Each game lives in `runs/<run_id>/`. Investigate an unexpected move in this order.
 
-Core replay artifacts:
-- `events.jsonl`: canonical event stream emitted by the authoritative engine.
-- `actions.jsonl`: applied actions plus decision metadata, sufficient for deterministic replay when available.
-- `state_replay_report.json`: engine-state replay status over state-relevant events. This intentionally excludes LLM observation events and normalizes global event sequencing fields so it answers whether the game-state trajectory replayed.
-- `artifact_replay_report.json`: strict full event-stream replay status. This includes LLM request/response/message/thought events and catches artifact metadata drift, fallback metadata drift, missing observation events, and other research-log mismatches.
-- `replay_report.json`: aggregate replay status with `state_status` and `artifact_status`. A run may be `state_passed_artifact_failed` when game state replayed but strict artifact metadata did not.
-- `replay_diff.json`: compact mismatch/error summary for failed replays.
-- `event_hashes.json`: stream hashes and per-event canonical hashes.
-- `replay_steps.jsonl`: ordered replay steps for UI playback.
-- `replay_flags.jsonl`: important replay markers.
-- `replay_navigation.json`: skip targets for important decisions/events.
+1. `events.jsonl` records the authoritative sequence, including arena observations.
+2. `actions.jsonl` records each applied action and the metadata needed to replay it.
+3. `decisions.jsonl` records the decision lifecycle, model attempts, validation errors, retries, fallbacks and event ranges.
+4. `prompts/` holds request and response evidence by decision and attempt. Treat private thoughts as sensitive.
+5. `state/turn_*.json` holds engine checkpoints. Preserve the original checkpoint when several decisions occur in the same turn.
 
-Score and accounting artifacts:
-- `scorecard.json`: run-level and player-level metrics. Under `scorecard_v3`,
-  `invalid_attempt_rate` is invalid model calls divided by model calls (run and
-  player level), and `invalid_decision_rate` is decisions with any invalid call
-  divided by decisions. Earlier scorecards divided invalid calls by decisions.
-- `scorecard_players.json`: player score rows.
-- `scorecard_decisions.jsonl`: per-decision score rows.
-- `scorecard_events.jsonl`: per-event score rows.
-- `usage.json`: OpenRouter-reported usage only. Under `usage_accounting_v3`,
-  `by_model` and `by_player` are keyed by participant, and their totals cover every
-  call the seat made. Each group splits that into `own_model` and `fallback_models`.
-  A configured fallback (for example Opus 4.8 after Opus 5.5 refusals) appears only
-  under its participant, with its calls, tokens, cost, decision IDs and trigger.
-- `usage_decisions.jsonl`: per-decision usage, owned by the participant model, with
-  `fallback_attempt_count` and `fallback_models_used`.
-- `usage_attempts.jsonl`: per-attempt usage. `openrouter_model_id` is the model that
-  served the call; `participant_model_id`, `requested_model_id`, `response_condition`
-  and `fallback_model_used` record why a fallback model was involved.
-- `cost_report.json`: actual OpenRouter cost rollup.
-- `pricing_snapshot.json`: OpenRouter model metadata snapshot when available.
+Every committed JSONL record must be a complete object ending in LF. Even valid JSON without that terminator can corrupt the next append. A live reader can defer an unfinished tail. Final accounting and recovery require complete records.
 
-Trace, failure, and review artifacts:
+| Files | What to check |
+| --- | --- |
+| `run_config.json`, `players.json`, `seat_assignment.json` | Seed, settings, treatment, participants and seat order |
+| `summary.json`, `experiment_manifest.json` | Result and experiment identity |
+| `operator_stop.json` | Local operator stop, v1. Run ID, reason, applied action count and emitted event count before the stop |
+| `artifact_manifest.json` | Paths, file presence, byte counts and SHA-256 digests |
+| `state_replay_report.json` | State-relevant events with global sequencing normalized and LLM observations excluded |
+| `artifact_replay_report.json` | Full stream including requests, responses, messages, thoughts and fallback metadata |
+| `replay_report.json` | Both outcomes and canonical hashes. `state_passed_artifact_failed` means the game replayed but its recorded observations diverged |
+| `replay_diff.json`, `event_hashes.json` | First mismatch and stream or event digests |
+| `replay_steps.jsonl`, `replay_flags.jsonl`, `replay_navigation.json` | Playback, flagged events and jump targets. Readers accept legacy and current event fields |
+
+A deliberate stop can pass replay verification while `completion.json` has `complete: false`. The CLI accepts a nonnegative `--stop-after-decisions` limit. At zero both counts are zero. The engine then emits the start and end markers. At a pending menu a stop may leave a final unanswered request. A valid in-flight reply can still be committed. An invalid reply cannot trigger a fresh call after stop. Recovery and experiment reuse exclude stopped runs. Keep the marker with the logs and use a reader that understands it.
+
+`GET /runs/{run_id}/replay-view` projects the saved run into one read-only playback response. It includes steps, checkpoints, flags, findings, review queue, labeled item IDs, summary and replay status. Linked checkpoints follow decision order within each turn. Other events use a turn checkpoint, which can precede or follow the event. Inspect individual snapshots and raw artifacts for details.
+
+### Scores
+
+`scorecard.json` contains the run, player, decision and event metrics. The row files are `scorecard_players.json`, `scorecard_decisions.jsonl` and `scorecard_events.jsonl`.
+
+- Since `scorecard_v3`, `invalid_attempt_rate` divides invalid calls by all calls. `invalid_decision_rate` divides decisions with any invalid call by all decisions. Earlier versions divided invalid calls by decisions.
+- In `scorecard_v4`, `valid_first_response` is null for a decision without an attempt. Its rate includes only decisions with an attempt. Rank uses terminal net worth with ties. Two tied leaders both rank first and the next player ranks third.
+- Paid acquisitions include direct purchases and auction wins. A zero-price creditor transfer can also emit `PROPERTY_PURCHASED`. Count it as a transfer. Terminal reconciliation compares deed identities and owners. Development event counts measure records, while building totals measure units.
+- On the model detail endpoint, `game_count` counts distinct games and `seat_count` counts occupied seats. `win_rate` divides wins by occupied seats.
+
+### Costs and tokens
+
+`usage_accounting_v3` uses reported OpenRouter values. A reported zero is evidence. Generation metadata can fill missing values. For BYOK, upstream inference charges are added when BYOK is explicit or the gateway charge is zero. Check raw usage before comparing reasoning and completion counts across providers.
+
+| Files | Unit |
+| --- | --- |
+| `usage_attempts.jsonl` | One observed attempt. `openrouter_model_id` records the serving model. `participant_model_id`, `requested_model_id`, `response_condition` and `fallback_model_used` preserve attribution |
+| `usage_decisions.jsonl` | Decision totals, fallback attempt count and fallback models used |
+| `usage.json` | Run totals. `by_model` and `by_player` attribute every call to its participant and split `own_model` from `fallback_models` |
+| `cost_report.json`, `pricing_snapshot.json` | Actual charges and available pricing metadata |
+| `review_cost_calls.jsonl`, `review_cost_aggregate.json` | Calls and totals for review, grouped by run, player, turn, decision type and model |
+
+An unknown charge makes the actual cost null. Read `known_cost_subtotal`, `cost_coverage` and `missing_cost_attempt_count` together. In `review_cost_aggregate_v2` this applies to each affected group. Missing attempt ledgers increase `missing_usage_ledger_count` and leave overall cost null. A present empty ledger records zero spend.
+
+For newly written `usage.json`, check `token_coverage` and `missing_token_attempt_count` before using `totals.total_tokens`. That field can contain the known subtotal for compatibility. Older files may omit coverage fields. Batch reports distinguish a nullable actual count from `known_token_subtotal`.
+
+### Review and trace
 
 See [research export versions and join rules](research_exports.md) before comparing derived tables across runs.
 
-- `trace_findings.jsonl`: deterministic trace findings and human-review candidates.
-- `failure_findings.jsonl`: failure taxonomy findings.
-- `trace_summary.json`: trace finding counts.
-- `failure_summary.json`: failure finding counts.
-- `timeline.json`: ordered event/decision timeline with finding links.
-- `decision_index.json`: decision lookup surface.
-- `turn_index.json`: per-turn event/decision/finding counts.
-- `player_timelines.json`: per-player timeline grouping.
-- `negotiation_threads.jsonl`: trade thread groupings.
-- `auction_threads.jsonl`: auction thread groupings.
-- `asset_flow.jsonl`: property, mortgage, and building flow rows.
-- `cash_flow.jsonl`: cash and rent flow rows.
-- `behavioral_flags.jsonl`: subjective human-review candidates.
-- `review_queue.jsonl`: human review queue.
-- `review_labels.jsonl`: human-provided labels only.
-- `review_summary.json`: rollup of human review labels.
+| Files | Purpose |
+| --- | --- |
+| `trace_findings.jsonl`, `trace_summary.json`, `failure_findings.jsonl`, `failure_summary.json` | Evidence, severity, candidate status and findings by type |
+| `timeline.json`, `decision_index.json`, `turn_index.json`, `player_timelines.json` | Navigate by event, decision, turn or player |
+| `negotiation_threads.jsonl`, `auction_threads.jsonl` | Linked exchanges and auctions |
+| `asset_flow.jsonl`, `cash_flow.jsonl` | Deed, mortgage, building, cash and rent movements |
+| `behavioral_flags.jsonl`, `review_queue.jsonl` | Candidates for human review |
+| `reviews/review_labels.jsonl`, `reviews/review_summary.json` | Human labels and their rollup. Join by run as well as decision |
 
-Static metadata:
-- `run_config.json`: seed, engine settings, replay policy, and prompt immutability note.
-- `players.json`: player/model configuration metadata.
-- `seat_assignment.json`: seat order and permutation metadata.
-- `artifact_manifest.json`: file existence, byte counts, and hashes.
-- `state/turn_*.json`: authoritative snapshots.
-- `prompts/`: prompt/response logs for audit only.
+For local review writes, retry with the original `queue_item_id` or `label_id` and identical data. A retry reuses the receipt and can rebuild a missing summary. Reusing an ID with different contents returns HTTP 409. Clients that omit IDs keep server-assigned IDs. New API queue entries carry `origin: manual`. Leave the origin unknown for historical entries without one. Cloud archive review stays read-only.
 
-## Batch Runs
+## Batches and micro decisions
 
-Each batch writes to `runs/batches/<batch_id>/`.
+Arena writes `runs/batches/<batch_id>/`. Inspect `batch_config.json` first.
 
-Batch control and manifests:
-- `batch_config.json`: normalized batch config.
-- `batch_manifest.json`: run list and model-card links.
-- `artifact_manifest.json`: batch artifact list.
-- `model_config.json`: tested model metadata without system prompt text.
-- `model_pricing_snapshot.json`: OpenRouter metadata snapshot.
-- `seed_manifest.json`: seed assignments.
-- `seat_manifest.json`: seat permutation assignments and seed material.
-- `run_index.json` and `run_index.jsonl`: run/component index.
+- A `full_game` batch has seeds and seat assignments. A `micro_suite` batch has an empty seed list, selected scenarios, models and a prompt condition.
+- A `mixed` batch lists components in its config and `run_index.jsonl`. Follow each path for its reports. The micro component checks earlier full-game spending against shared limits.
+- With `stop_immediately`, an exhausted cap or incomplete coverage for an active limit stops further scheduling. Full-game preflight can also stop when historical usage exceeds the remaining allowance. `report_only` records usage without enforcing these stops. A token cap is a nonnegative integer or null. Zero is an active limit.
 
-Batch scoring and statistics:
-- `results.jsonl`: compact result rows.
-- `leaderboard.json`: model rankings, rank distributions, and score modes.
-- `scorecard_summary.json`: scorecard rollup.
-- `category_breakdown.json`: event or micro-category rollup.
-- `statistical_summary.json`: descriptive statistics and confidence intervals.
+| Files when applicable | Contents |
+| --- | --- |
+| `run_index.json`, `run_index.jsonl`, `batch_manifest.json`, `artifact_manifest.json` | Run locations, links and file inventory. Historical micro inventories can omit hashes and relative paths |
+| `model_config.json`, `model_pricing_snapshot.json`, `seed_manifest.json`, `seat_manifest.json` | Models, prices, seeds and seating |
+| `results.jsonl`, `leaderboard.json`, `scorecard_summary.json`, `category_breakdown.json`, `statistical_summary.json` | Results and descriptive statistics |
+| `replay_report.json`, `trace_summary.json`, `failure_summary.json`, `review_queue.jsonl` | Replay pass rates and status counts, findings and review work |
+| `model_failure_breakdown.json`, `failure_leaderboard.json`, `top_findings.jsonl`, `model_trace_breakdown.json`, `failure_trace_breakdown.json` | Model and finding comparisons |
+| `model_cards/<safe_model_id>.json` and `.md` | Model metrics and linked examples. Markdown excludes private-thought excerpts |
+| `cost_report.json`, `token_report.json`, `usage_summary.json`, `budget_report.json` | Coverage, known subtotals and stopping reason. Full-game budgets use `total_actual_cost` and `total_actual_tokens`. Micro budgets use `actual_cost` and `actual_tokens` |
 
-Batch replay, failure, review, and accounting:
-- `replay_report.json`: batch replay pass-rate summary, including aggregate, state, and artifact status counts.
-- `trace_summary.json`: trace finding rollup.
-- `failure_summary.json`: failure finding rollup.
-- `model_failure_breakdown.json`: failures by model.
-- `failure_leaderboard.json`: model ranking by fewest failures.
-- `top_findings.jsonl`: highest-priority trace/failure findings.
-- `model_trace_breakdown.json`: traces by model.
-- `failure_trace_breakdown.json`: combined failure/trace rollup.
-- `review_queue.jsonl`: aggregate human review queue.
-- `cost_report.json`: batch actual cost rollup.
-- `token_report.json`: batch actual token rollup.
-- `usage_summary.json`: combined actual cost/token summary.
-- `budget_report.json`: cost and token budget status/preflight.
-
-Model cards:
-- `model_cards/<safe_model_id>.json`: structured card.
-- `model_cards/<safe_model_id>.md`: markdown card without private-thought excerpts.
-
-## Batch Types
-
-`full_game` runs deterministic Monopoly games through the normal LLM arena.
-
-`micro_suite` runs research-facing micro-decision scenarios through the existing microbench runner. Scenario research metadata remains research-only and must never be inserted into prompts.
-
-`mixed` is a parent batch that can launch full-game and micro-suite components and writes a parent `run_index.jsonl` that points to each component batch.
+The standalone micro runner writes `runs/micro/<run_id>/result.json` and `runs/micro_batches/<batch_id>/`. An `action_only_v2` score measures a single fixture on a 0–1 scale. Communication checks are reported separately. An illegal or fallback action receives an invalid zero. An execution failure has no score and appears in `failed_by_model` on the standalone leaderboard.
 
 ## Cloud execution and export
 
-`MB_DATA_DIR` contains `ledger.sqlite`, `runs/`, `quality_check/`, `jobs/`,
-`campaigns/`, and `exports/`. Run and wire artifacts retain their local layout.
-Job IDs identify operations; engine run IDs remain stable across recovery.
+`MB_DATA_DIR` contains `ledger.sqlite`, `runs/`, `quality_check/`, `jobs/`, `campaigns/` and `exports/`. A job identifies an operation. The engine run ID survives recovery.
 
-Each `jobs/<job_id>/` contains frozen `job.json`, an execution manifest,
-`pricing_start.json`, physical-call intents and responses in `calls/`, and a
-write-ahead `journal.jsonl`. Journal records contain exact target bytes, starting
-offsets and SHA-256 hashes. SQLite commits publish an entire engine transition
-with its matching snapshot. Recovery completes only matching byte prefixes,
-quarantines incomplete journal tails, and records repairs under `recovery/`.
-Successful finalization replaces duplicated journal bytes with `journal_index.jsonl`.
-Failed or cancelled jobs retain diagnostic evidence.
+- Each `jobs/<job_id>/` contains frozen `job.json`, the execution manifest, pricing and physical-call evidence in `calls/`. Preserve intents, responses and their digests. A missing recorded response requires investigation before repeating a request.
+- `journal.jsonl` records target bytes, offsets and SHA-256 hashes. SQLite publishes a transition with its snapshot. Recovery completes matching prefixes, quarantines incomplete tails and records repairs under `recovery/`. Successful finalization replaces duplicate journal bytes with `journal_index.jsonl`. Failed and cancelled jobs retain diagnostic evidence.
+- `execution_cost.json` separates known charges, missing and unknown values, and estimates. `usage_byok.json` labels the cloud usage report. Campaign `cost_budget` is shared across games and reruns. Calls already underway can exceed a recorded-spend pause threshold.
+- Opt into `view=cards` on dashboard, job and campaign lists or campaign details. Campaign cards and preparation summaries omit frozen record bodies. The full preparation and saved config preserve those bodies. A job preview has `snapshot_kind=initial_preview`. Only an engine commit publishes a checkpoint.
+- WebSocket v2 `HELLO` identifies a subscription. `SNAPSHOT` and `EVENT` carry the commit sequence, recovery generation, reset flag, events and snapshot. Apply the reset before accepting updates from a new generation.
 
-`execution_cost.json` accounts for every physical call, including unknown
-interrupted calls. Known charges, missing values, unknown charges and labeled
-token-price estimates are separate. Ledger totals use the usage v2 rule: upstream
-inference cost is added only with explicit BYOK or a zero gateway charge, and
-generation metadata fills fields a completion omitted without replacing reported
-values. Run usage follows usage accounting v2, which
-adds BYOK upstream inference cost and keeps unknown costs null; `usage_byok.json`
-is that report labeled for cloud packages.
+ZIP64 packages contain `run/`, `quality_check/`, `analysis/`, `cloud/`, `saved_game_manifest.json` and `storage_manifest.json`. The storage manifest lists every regular file except itself. The tree hash sorts relative POSIX paths by Unicode code point and hashes `path + NUL + lowercase_sha256 + newline`. Verification rejects symlinks, traversal and duplicate paths. Campaign revisions preserve failed jobs, reruns, unstarted cells, amendments and launch order.
 
-ZIP64 packages contain `run/`, `quality_check/`, `analysis/`, `cloud/`,
-`saved_game_manifest.json`, and `storage_manifest.json`. The storage manifest
-lists every regular file except itself. Its tree hash sorts relative POSIX paths
-by Unicode code point and hashes `path + NUL + lowercase_sha256 + newline`.
-Symlinks, traversal and duplicate ZIP paths are rejected. Campaign revisions
-include failed jobs, rerun links, unstarted cells, amendments and launch order.
-Treat verified packages as immutable; run further analysis on a copy.
-
-See `deploy/README.md` for setup, recovery, export and rollout verification.
-
-## Non-Negotiable Prompt Boundary
-
-Artifact generation is downstream of decisions. Agents must not change prompt construction, prompt content, message order, tool schema construction, retry wording, or model-facing prompt conditions while working on artifacts, metrics, replay, UI, contracts, or batch orchestration.
+Keep verified packages immutable and analyze a copy. See [deployment guidance](../deploy/README.md) for setup, recovery and rollout verification.

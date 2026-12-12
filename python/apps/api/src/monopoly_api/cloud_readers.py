@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
 import json
 from threading import Lock
 from typing import Any
@@ -26,29 +27,28 @@ class JobReadIndex:
         self.files: dict[str, dict[str, Any]] = {}
         self.journal_offset = self.file_revision = self.decision_offset = self.revision = 0
         self.inventory_key: Stamp = None
+        self.decision_key: Stamp = None
+        self.decision_digest = hashlib.sha256()
         self.decisions = DecisionIndex(self.run_files, entries=())
 
     def refresh(self, *, decisions: bool = False, files: bool = False) -> None:
         rows = self.store.rows(
-            "SELECT commit_seq,offsets_json FROM commits WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1",
+            """SELECT commit_seq,offsets_json,status FROM commits JOIN jobs USING(job_id)
+               WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1""",
             (self.job_id,),
         )
         revision = rows[0]["commit_seq"] if rows else 0
         offsets = json.loads(rows[0]["offsets_json"]) if rows else {}
-        end = offsets.get(self.prefix + "decisions.jsonl", {}).get("bytes", 0)
+        limit = offsets.get(self.prefix + "decisions.jsonl", {})
+        end = limit.get("bytes", 0)
         if revision < self.revision or end < self.decision_offset:
             self._reset()
-        if decisions and end > self.decision_offset:
-            with self.run_files.decisions_path.open("rb") as handle:
-                handle.seek(self.decision_offset)
-                while handle.tell() < end:
-                    line = handle.readline(end - handle.tell())
-                    if not line.endswith(b"\n"):
-                        raise ValueError("Incomplete committed decision record")
-                    self.decisions.record_entry(json.loads(line))
-                    self.decision_offset = handle.tell()
+        if decisions and end:
+            self._read_decisions(end, limit["sha256"])
         if files:
-            self._read_files(revision)
+            # A diagnostic package includes forensic evidence of incomplete writes.
+            # Only a completed game can substitute its inventory for the journal.
+            self._read_files(revision, completed=bool(rows and rows[0]["status"] == "completed"))
             # Append ledgers can already have a later physical tail. Only the
             # offset from this same database read authorizes a download.
             for name, limit in offsets.items():
@@ -58,9 +58,38 @@ class JobReadIndex:
                         self.files[relative].update(limit, append=True)
         self.revision = revision
 
-    def _read_files(self, revision: int) -> None:
+    def _read_decisions(self, end: int, digest: str) -> None:
+        path = self.run_files.decisions_path
+        key = file_stamp(path)
+        if not key or key[1] < end or path.is_symlink():
+            raise ValueError("Committed decisions missing or truncated")
+        if end == self.decision_offset and key == self.decision_key and digest == self.decision_digest.hexdigest():
+            return
+        if self.decision_key and (key[0] != self.decision_key[0] or end == self.decision_offset):
+            self._reset()
+        try:
+            with path.open("rb") as handle:
+                handle.seek(self.decision_offset)
+                while self.decision_offset < end:
+                    line = handle.readline(end - self.decision_offset)
+                    if not line.endswith(b"\n"):
+                        raise ValueError("Incomplete committed decision record")
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict):
+                        raise ValueError("Invalid committed decision")
+                    self.decisions.record_entry(entry)
+                    self.decision_digest.update(line)
+                    self.decision_offset += len(line)
+            if self.decision_digest.hexdigest() != digest:
+                raise ValueError("Committed decisions changed")
+            self.decision_key = key
+        except (OSError, ValueError):
+            self._reset()
+            raise
+
+    def _read_files(self, revision: int, *, completed: bool) -> None:
         frozen = self.directory / "artifact_inventory.json"
-        key = file_stamp(frozen)
+        key = file_stamp(frozen) if completed else None
         if key is not None:
             if key != self.inventory_key:
                 self.files = {safe_path(row["path"]): row for row in json.loads(frozen.read_bytes())["files"]
@@ -73,7 +102,10 @@ class JobReadIndex:
             self.journal_offset = self.file_revision = 0
         if revision == self.file_revision:
             return
-        with (self.directory / "journal.jsonl").open("rb") as handle:
+        journal = self.directory / "journal.jsonl"
+        if not journal.is_file():
+            raise ValueError("Committed journal unavailable. Refresh after finalization.")
+        with journal.open("rb") as handle:
             handle.seek(self.journal_offset)
             while self.file_revision < revision:
                 line = handle.readline()

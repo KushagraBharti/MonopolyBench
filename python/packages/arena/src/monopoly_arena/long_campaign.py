@@ -24,8 +24,8 @@ from .batch_artifacts import (
     should_stop_for_budget,
 )
 from .llm_runner import LlmRunner
-from .openrouter_client import OpenRouterClient
-from .paths import resolve_repo_path, resolve_repo_root
+from .openrouter_client import OpenRouterClient, read_openrouter_metadata
+from .paths import artifact_id, resolve_repo_path, resolve_repo_root
 from .player_config import (
     DEFAULT_SYSTEM_PROMPT,
     PlayerConfig,
@@ -163,16 +163,7 @@ async def run_campaign(
         _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
         return result
 
-    factory = openrouter_factory
-    metadata_client = factory() if callable(factory) else factory
-    endpoint_snapshot_before = await _openrouter_metadata_snapshot(
-        metadata_client, method_name="get_models"
-    )
-    credits_before = await _openrouter_metadata_snapshot(
-        metadata_client, method_name="get_credits"
-    )
-    if callable(factory):
-        await _maybe_close(metadata_client)
+    endpoint_snapshot_before, credits_before = await read_openrouter_metadata(openrouter_factory, timestamps=True)
     execution_preflight = _execution_preflight_snapshot(config)
 
     run_entries: list[dict[str, Any]] = []
@@ -221,15 +212,7 @@ async def run_campaign(
         ):
             stop_reason = f"campaign_halted_after_failed_run_{row['run_id']}"
 
-    metadata_client = factory() if callable(factory) else factory
-    endpoint_snapshot_after = await _openrouter_metadata_snapshot(
-        metadata_client, method_name="get_models"
-    )
-    credits_after = await _openrouter_metadata_snapshot(
-        metadata_client, method_name="get_credits"
-    )
-    if callable(factory):
-        await _maybe_close(metadata_client)
+    endpoint_snapshot_after, credits_after = await read_openrouter_metadata(openrouter_factory, timestamps=True)
 
     _write_campaign_dynamic_artifacts(
         paths,
@@ -267,7 +250,7 @@ async def run_campaign(
 
 
 def campaign_paths(runs_root: Path, campaign_id: str) -> dict[str, Path]:
-    campaign_dir = runs_root / "campaigns" / campaign_id
+    campaign_dir = runs_root / "campaigns" / artifact_id(campaign_id)
     return {
         "campaign_dir": campaign_dir,
         "campaign_config": campaign_dir / "campaign_config.json",
@@ -2254,38 +2237,6 @@ def _compact_replay_report(report: dict[str, Any]) -> dict[str, Any]:
         "diff_path": report.get("diff_path"),
         "event_hashes_path": report.get("event_hashes_path"),
     }
-
-
-async def _openrouter_metadata_snapshot(
-    client: Any, *, method_name: str
-) -> dict[str, Any]:
-    method = getattr(client, method_name, None)
-    if method is None:
-        return {
-            "schema_version": "v1",
-            "source": f"openrouter_{method_name}",
-            "status": "unavailable",
-            "reason": f"client_has_no_{method_name}",
-            "observed_at_utc": _utc_now(),
-        }
-    result = await method()
-    return {
-        "schema_version": "v1",
-        "source": f"openrouter_{method_name}",
-        "status": "ok" if getattr(result, "ok", False) else "error",
-        "status_code": getattr(result, "status_code", None),
-        "request_id": getattr(result, "request_id", None),
-        "error": getattr(result, "error", None),
-        "error_type": getattr(result, "error_type", None),
-        "data": getattr(result, "response_json", None),
-        "observed_at_utc": _utc_now(),
-    }
-
-
-async def _maybe_close(client: Any) -> None:
-    close = getattr(client, "aclose", None)
-    if close is not None:
-        await close()
 
 
 def _execution_preflight_snapshot(config: dict[str, Any]) -> dict[str, Any]:

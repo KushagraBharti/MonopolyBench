@@ -7,12 +7,71 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
 from typing import Any, Iterator
 
+from monopoly_telemetry.inventory import file_fingerprint
 from monopoly_telemetry.run_files import RunFiles, build_run_files
-from monopoly_telemetry.writer_jsonl import append_jsonl, atomic_write, fsync_directory, read_jsonl_strict
+from monopoly_telemetry.writer_jsonl import append_jsonl, atomic_write, fsync_directory, iter_jsonl_strict
 from .job_store import JobStore, encode
+
+
+def _check_append(path: Path, offset: int, data: bytes, committed: dict[str, Any]) -> tuple[os.stat_result | None, str]:
+    """Rehash the committed prefix from disk, then extend that exact hash once."""
+    if offset != committed["bytes"]:
+        raise ValueError(f"Committed prefix contradiction: {path}")
+    digest = hashlib.sha256()
+    before = None
+    if path.exists():
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not offset <= before.st_size <= offset + len(data):
+                raise ValueError(f"Journal contradiction: {path}")
+            remaining = offset
+            while remaining:
+                chunk = stream.read(min(remaining, 256 * 1024))
+                if not chunk:
+                    raise ValueError(f"Committed prefix contradiction: {path}")
+                digest.update(chunk)
+                remaining -= len(chunk)
+            # A crash may already have persisted part or all of this target.
+            if not data.startswith(stream.read(len(data) + 1)):
+                raise ValueError(f"Journal contradiction: {path}")
+    if digest.hexdigest() != committed["sha256"]:
+        raise ValueError(f"Committed prefix contradiction: {path}")
+    digest.update(data)
+    return before, digest.hexdigest()
+
+
+def _check_version(path: Path, expected: os.stat_result, actual: os.stat_result) -> None:
+    if (not os.path.samestat(expected, actual) or expected.st_size != actual.st_size
+            or expected.st_mtime_ns != actual.st_mtime_ns or expected.st_ctime_ns != actual.st_ctime_ns):
+        raise ValueError(f"Journal target changed during append: {path}")
+
+
+def _finish_append(path: Path, offset: int, data: bytes, before: os.stat_result | None) -> None:
+    length = before.st_size if before else 0
+    if length < offset + len(data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("ab") as handle:
+            if before:
+                _check_version(path, before, os.fstat(handle.fileno()))
+            if handle.tell() != length:
+                raise ValueError(f"Journal target changed during append: {path}")
+            handle.write(data[length - offset:])
+            handle.flush()
+            before = os.fstat(handle.fileno())
+            os.fsync(handle.fileno())
+        fsync_directory(path.parent)
+    # Verify the new bytes before publishing their hash. Never bless an unrelated
+    # late write by recording a fresh digest of whatever happens to be on disk.
+    with path.open("rb") as stream:
+        if before:
+            _check_version(path, before, os.fstat(stream.fileno()))
+        stream.seek(offset)
+        if stream.read(len(data) + 1) != data:
+            raise ValueError(f"Journal target changed during append: {path}")
 
 
 class Journal:
@@ -34,13 +93,20 @@ class Journal:
             raise ValueError("Unsafe journal path")
         return path
 
-    def last(self) -> dict[str, Any]:
-        rows = self.store.rows("SELECT * FROM commits WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1", (self.job_id,))
-        return rows[0] if rows else {"commit_seq": 0, "offsets_json": "{}", "last_event_seq": -1, "action_count": 0, "snapshot_path": None, "snapshot_sha256": None}
+    def last(self, *, require_owner: bool = False) -> dict[str, Any]:
+        with self.store.connect() as db:
+            if require_owner:
+                self._check_owner(db)
+            row = db.execute("SELECT * FROM commits WHERE job_id=? ORDER BY commit_seq DESC LIMIT 1", (self.job_id,)).fetchone()
+        return dict(row) if row else {"commit_seq": 0, "offsets_json": "{}", "last_event_seq": -1, "action_count": 0, "snapshot_path": None, "snapshot_sha256": None}
 
     def fenced(self) -> None:
-        rows = self.store.rows("SELECT execution_id FROM executions WHERE job_id=? ORDER BY fencing_token DESC LIMIT 1", (self.job_id,))
-        if not rows or rows[0]["execution_id"] != self.execution_id:
+        with self.store.connect() as db:
+            self._check_owner(db)
+
+    def _check_owner(self, db: sqlite3.Connection) -> None:
+        current = db.execute("SELECT execution_id FROM executions WHERE job_id=? ORDER BY fencing_token DESC LIMIT 1", (self.job_id,)).fetchone()
+        if not current or current[0] != self.execution_id:
             raise RuntimeError("Stale writer fencing token")
 
     @contextmanager
@@ -50,8 +116,7 @@ class Journal:
         self.pending = {}
         try:
             yield
-            self.fenced()
-            last = self.last()
+            last = self.last(require_owner=True)
             seq = last["commit_seq"] + 1
             if snapshot is not None:
                 self.write(self.directory / "snapshots" / f"{seq}.json", encode(snapshot).encode())
@@ -89,8 +154,7 @@ class Journal:
                               "data": base64.b64encode(data).decode(), "append": append}
 
     def _apply(self, record: dict[str, Any], *, repairing: bool = False) -> None:
-        self.fenced()
-        last = self.last()
+        last = self.last(require_owner=True)
         if record["journal_seq"] != last["commit_seq"] + 1:
             raise ValueError("Journal sequence gap")
         offsets = json.loads(last["offsets_json"])
@@ -102,48 +166,37 @@ class Journal:
             data = base64.b64decode(target["data"], validate=True)
             if hashlib.sha256(data).hexdigest() != target["sha256"] or len(data) != target["length"]:
                 raise ValueError("Corrupt journal payload")
-            old = path.read_bytes() if path.exists() else b""
             offset = target["offset"]
+            old = b""
+            before = None
             if target["append"]:
                 committed = offsets.get(target["path"], {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()})
-                if offset != committed["bytes"] or hashlib.sha256(old[:offset]).hexdigest() != committed["sha256"]:
-                    raise ValueError(f"Committed prefix contradiction: {path}")
-                if len(old) < offset or len(old) > offset+len(data) or old[offset:] != data[:len(old)-offset]:
-                    raise ValueError(f"Journal contradiction: {path}")
-            elif old not in (data, base64.b64decode(target["previous"])):
-                raise ValueError(f"Journal overwrite contradiction: {path}")
-            if repairing and ((target["append"] and len(old) < offset+len(data)) or (not target["append"] and old != data)):
-                repairs.append({"path": target["path"], "start": len(old) if target["append"] else 0, "end": offset+len(data), "sha256": target["sha256"]})
-            # A pending append may already have a matching partial tail after a crash.
-            # Keep its length, never an entire log per target, until all checks pass.
-            validated.append((target, path, data, len(old), b"" if target["append"] else old))
-            del old
+                before, digest = _check_append(path, offset, data, committed)
+                offsets[target["path"]] = {"bytes": offset + len(data), "sha256": digest}
+                start = before.st_size if before else 0
+                needs_write = start < offset + len(data)
+            else:
+                old = path.read_bytes() if path.exists() else b""
+                if old not in (data, base64.b64decode(target["previous"])):
+                    raise ValueError(f"Journal overwrite contradiction: {path}")
+                start = 0
+                needs_write = old != data
+            if repairing and needs_write:
+                repairs.append({"path": target["path"], "start": start, "end": offset + len(data), "sha256": target["sha256"]})
+            validated.append((target, path, data, before, old))
         # Persist the repair intent before touching bytes. A restart after the writes
         # but before the ledger commit must retain evidence that repair was needed.
         receipt = self.directory / "recovery" / "repairs" / f"{record['journal_seq']}.json"
         if repairs and not receipt.exists():
             atomic_write(receipt, encode({"commit_seq": record["journal_seq"], "files": repairs}).encode())
-        for target, path, data, length, old in validated:
+        for target, path, data, before, old in validated:
             if target["append"]:
-                offset = target["offset"]
-                if length < offset+len(data):
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with path.open("ab") as handle:
-                        if handle.tell() != length:
-                            raise ValueError(f"Journal target changed during append: {path}")
-                        handle.write(data[length-offset:])
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    fsync_directory(path.parent)
+                _finish_append(path, target["offset"], data, before)
             elif old != data:
                 if old and ("/prompts/" in str(path) or "/quality_check/" in str(path)):
                     archive = path.parent / "interrupted" / f"r{self.generation}" / f"{record['journal_seq']}-{path.name}"
                     atomic_write(archive, old)
                 atomic_write(path, data)
-            # Only append streams need offsets in every commit. Immutable file hashes
-            # live in the journal, avoiding quadratic ledger growth as prompts accumulate.
-            if target["append"]:
-                offsets[target["path"]] = {"bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
             if path.name == "events.jsonl":
                 events = [json.loads(line) for line in data.splitlines()]
                 if events:
@@ -154,31 +207,36 @@ class Journal:
                 last["snapshot_path"], last["snapshot_sha256"] = target["path"], target["sha256"]
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            current = db.execute("SELECT execution_id FROM executions WHERE job_id=? ORDER BY fencing_token DESC LIMIT 1", (self.job_id,)).fetchone()
-            if not current or current[0] != self.execution_id:
-                raise RuntimeError("Stale writer fencing token")
+            self._check_owner(db)
             db.execute("INSERT INTO commits VALUES(?,?,?,?,?,?,?,?,?,?,?)", (self.job_id, record["journal_seq"], record["journal_seq"], encode(offsets), last["last_event_seq"], last["action_count"], record["decision_id"], last["snapshot_path"], last["snapshot_sha256"], self.generation, time.time()))
             db.execute("UPDATE jobs SET last_progress_at=? WHERE job_id=?", (time.time(), self.job_id))
             if repairing and receipt.exists():
                 db.execute("UPDATE jobs SET repaired=1 WHERE job_id=?", (self.job_id,))
 
+    def _quarantine_partial_record(self) -> None:
+        if not self.path.exists() or not self.path.stat().st_size:
+            return
+        with self.path.open("rb") as stream:
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) == b"\n":
+                return
+        # Replacing the journal is only needed after a torn write to the journal itself.
+        data = self.path.read_bytes()
+        end = data.rfind(b"\n") + 1
+        tail = data[end:]
+        atomic_write(self.directory / "recovery" / "quarantine" / hashlib.sha256(tail).hexdigest(), tail)
+        atomic_write(self.path, data[:end])
+
     def recover(self) -> None:
-        self.fenced()
+        committed = self.last(require_owner=True)
+        self._quarantine_partial_record()
         immutable: dict[str, dict[str, Any]] = {}
-        records = []
-        committed = self.last()
-        if self.path.exists():
-            data = self.path.read_bytes()
-            if data and not data.endswith(b"\n"):
-                end = data.rfind(b"\n") + 1
-                tail = data[end:]
-                atomic_write(self.directory / "recovery" / "quarantine" / hashlib.sha256(tail).hexdigest(), tail)
-                atomic_write(self.path, data[:end])
-            records = read_jsonl_strict(self.path)
-        if len(records) not in {committed["commit_seq"], committed["commit_seq"] + 1}:
-            raise ValueError("Journal coverage contradicts committed ledger")
-        for expected, record in enumerate(records, 1):
-            if record["journal_seq"] != expected:
+        pending = None
+        seq = 0
+        for seq, record in enumerate(iter_jsonl_strict(self.path), 1):
+            if seq > committed["commit_seq"] + 1:
+                raise ValueError("Journal coverage contradicts committed ledger")
+            if record["journal_seq"] != seq:
                 raise ValueError("Journal sequence gap")
             if len({t["path"] for t in record["targets"]}) != len(record["targets"]):
                 raise ValueError("Duplicate journal target")
@@ -191,27 +249,33 @@ class Journal:
                     previous = base64.b64decode(target["previous"], validate=True)
                     if hashlib.sha256(previous).hexdigest() != target["previous_sha256"]:
                         raise ValueError("Corrupt journal previous payload")
-                    if expected <= committed["commit_seq"]:
+                    if seq <= committed["commit_seq"]:
                         immutable[target["path"]] = {"bytes": target["length"], "sha256": target["sha256"]}
-        pending = records[committed["commit_seq"]:]
-        pending_targets = {t["path"]: t for r in pending for t in r["targets"]}
+            if seq > committed["commit_seq"]:
+                pending = record
+        if seq < committed["commit_seq"]:
+            raise ValueError("Journal coverage contradicts committed ledger")
+        pending_targets = {t["path"]: t for t in pending["targets"]} if pending else {}
         streams = json.loads(committed["offsets_json"])
         expected_files = {**immutable, **streams}
         # Verify the old committed boundary before a pending write can replace its
         # hashes. An interrupted overwrite may already contain its new bytes.
         for name, expected in expected_files.items():
             path = self.target_path(name)
-            old = path.read_bytes() if path.exists() else b""
+            if not path.is_file():
+                raise ValueError(f"Committed file contradiction: {name}")
             target = pending_targets.get(name)
             if target and name in streams:
-                old = old[:expected["bytes"]]
-            elif target:
+                _check_append(path, target["offset"], base64.b64decode(target["data"]), expected)
+                continue
+            actual = file_fingerprint(path)
+            if target:
                 previous = base64.b64decode(target["previous"] or "")
                 if len(previous) != expected["bytes"] or hashlib.sha256(previous).hexdigest() != expected["sha256"]:
                     raise ValueError(f"Committed overwrite contradiction: {name}")
-                if old == base64.b64decode(target["data"]):
-                    old = previous
-            if not path.exists() or len(old) != expected["bytes"] or hashlib.sha256(old).hexdigest() != expected["sha256"]:
+                if actual["bytes"] == target["length"] and actual["sha256"] == target["sha256"]:
+                    continue
+            if actual["bytes"] != expected["bytes"] or actual["sha256"] != expected["sha256"]:
                 raise ValueError(f"Committed file contradiction: {name}")
         tracked = set(expected_files) | set(pending_targets)
         for directory in self.allowed_roots:
@@ -233,8 +297,8 @@ class Journal:
                     continue
                 if path.is_file() and path.name != ".writer.lock" and "interrupted" not in path.parts and path.relative_to(self.root).as_posix() not in tracked:
                     raise ValueError(f"Unjournaled canonical file: {path}")
-        for record in pending:
-            self._apply(record, repairing=True)
+        if pending:
+            self._apply(pending, repairing=True)
 
 
 class JournalRunFiles(RunFiles):

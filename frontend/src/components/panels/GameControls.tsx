@@ -17,6 +17,7 @@ export const GameControls = () => {
 
   const control = async (action: Control) => {
     if (isLoading || (action === 'start' && !validTurns)) return;
+    const before = useGameStore.getState().runStatus;
     setPending(action);
     setError('');
     try {
@@ -33,14 +34,17 @@ export const GameControls = () => {
       const state = useGameStore.getState();
       if (action === 'start') {
         if (!result.run_id) throw new Error('The server did not confirm the new run.');
-        state.setRunStatus({ runId: result.run_id, running: true, paused: false });
+        // A fast game can already have finished by the time its HTTP reply arrives.
+        if (state.runStatus === before) {
+          state.setRunStatus({ runId: result.run_id, running: true, paused: false, stopped: false, error: undefined });
+        }
       } else if (!result.ok) {
         throw new Error(`The server did not confirm ${action}.`);
       } else if (state.runStatus.runId === runId) {
-        if (action === 'stop') {
+        if (action === 'stop' && !state.runStatus.error && (state.runStatus.running || state.runStatus.stopped)) {
           state.resetLogs();
-          state.setRunStatus({ running: false, paused: false });
-        } else {
+          state.setRunStatus({ running: false, paused: false, stopped: true });
+        } else if (state.runStatus === before && action !== 'stop') {
           state.setRunStatus({ paused: action === 'pause' });
         }
       }

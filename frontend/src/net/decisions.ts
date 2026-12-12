@@ -48,18 +48,17 @@ export type DecisionBundle = {
   };
 };
 
-export const fetchDecisionList = async (
-  runId: string,
-  limit?: number,
-  jobId?: string,
-  cursor = 0
-): Promise<DecisionSummary[]> => {
-  if (jobId) return cloudRequest(`/jobs/${encodeURIComponent(jobId)}/decisions?cursor=${cursor}`);
-  const base = getApiBaseUrl();
-  const params = typeof limit === 'number' ? `?limit=${limit}` : '';
-  const res = await fetch(`${base}/runs/${encodeURIComponent(runId)}/decisions${params}`);
-  const data = await readJson<{ decisions: DecisionSummary[] }>(res);
-  return data.decisions ?? [];
+export type DecisionPage = { decisions: DecisionSummary[]; next_cursor?: number | null };
+
+export const fetchDecisionList = async (runId: string, cursor: number, jobId?: string, signal?: AbortSignal): Promise<DecisionPage> => {
+  if (jobId) {
+    const decisions = await cloudRequest<DecisionSummary[]>(`/jobs/${encodeURIComponent(jobId)}/decisions?cursor=${cursor}`, undefined, signal);
+    return { decisions, next_cursor: decisions.length === 50 ? cursor + 50 : null };
+  }
+  const res = await fetch(`${getApiBaseUrl()}/runs/${encodeURIComponent(runId)}/decisions?limit=300&cursor=${cursor}`, { signal });
+  const data = await readJson<DecisionPage & { run_id?: string }>(res);
+  if (data.run_id && data.run_id !== runId) throw new Error('The server returned a different run.');
+  return data;
 };
 
 // Only resolved cloud decisions are immutable. The inspector and timeline
@@ -69,11 +68,12 @@ const resolvedBundles = new Map<string, DecisionBundle>();
 export const fetchDecisionBundle = async (
   runId: string,
   decisionId: string,
-  jobId?: string
+  jobId?: string,
+  signal?: AbortSignal
 ): Promise<DecisionBundle> => {
   if (jobId) {
     const path = `/jobs/${encodeURIComponent(jobId)}/decisions/${encodeURIComponent(decisionId)}`;
-    const bundle = resolvedBundles.get(path) ?? await cloudRequest<DecisionBundle>(path);
+    const bundle = resolvedBundles.get(path) ?? await cloudRequest<DecisionBundle>(path, undefined, signal);
     if (bundle.decision_id !== decisionId) throw new Error('The server returned a different decision.');
     if (hasFinalAction(bundle)) {
       resolvedBundles.delete(path);
@@ -84,7 +84,7 @@ export const fetchDecisionBundle = async (
   }
   const base = getApiBaseUrl();
   const res = await fetch(
-    `${base}/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(decisionId)}`
+    `${base}/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(decisionId)}`, { signal }
   );
   const bundle = await readJson<DecisionBundle>(res);
   if (bundle.decision_id !== decisionId) throw new Error('The server returned a different decision.');

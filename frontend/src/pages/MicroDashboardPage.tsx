@@ -4,6 +4,9 @@ import { NeoBadge, NeoButton } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
 import type { MicroLeaderboard, MicroResult, MicroScenario, MicroScenarioCard } from '@/net/contracts'
 import { BatchFailures } from '@/components/panels/BatchFailures'
+import { LoadState } from '@/components/ui/LoadState'
+import { getApiBaseUrl, readOnlyCloud } from '@/net/ws'
+import { useResource } from '@/net/useResource'
 import {
   fetchMicroRun,
   fetchMicroCatalog,
@@ -79,6 +82,17 @@ const categoryTone = (category: ScenarioCategory): string => {
   return tones[category]
 }
 
+function ScenarioText({ scenario, checked = false }: { scenario: MicroScenarioCard; checked?: boolean }) {
+  return <span className="min-w-0 flex-1">
+    <span className="block text-[11px] font-black uppercase leading-tight">{scenario.title}</span>
+    <span className={cn('mt-1 block text-[10px] leading-snug', checked ? 'text-white/70' : 'text-gray-600')}>{scenario.description}</span>
+    <span className={cn('mt-1 block font-mono text-[9px]', checked ? 'text-white/55' : 'text-gray-600')}>
+      {scenario.difficulty} / {scenario.scoring_mode}
+      {scenario.research_metadata && <span className="mt-1 block">{scenario.research_metadata.target_capability.replace(/_/g, ' ')}</span>}
+    </span>
+  </span>
+}
+
 const ScenarioCheckbox = ({
   checked,
   disabled,
@@ -97,8 +111,8 @@ const ScenarioCheckbox = ({
     aria-pressed={checked}
     aria-label={label}
     className={cn(
-      'grid size-8 shrink-0 place-items-center rounded-[3px] border-2 border-black bg-white text-[14px] font-black leading-none transition-all duration-100',
-      checked && 'bg-black text-white',
+      'grid size-8 shrink-0 place-items-center rounded-[3px] border-2 border-black text-[14px] font-black leading-none transition-all duration-100',
+      checked ? 'bg-black text-white' : 'bg-white',
       disabled ? 'cursor-not-allowed opacity-45' : 'hover:-translate-y-px hover:shadow-neo-sm'
     )}
   >
@@ -110,8 +124,8 @@ const FieldLabel = ({ children }: { children: ReactNode }) => (
   <span className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">{children}</span>
 )
 
-const FieldShell = ({ children, className }: { children: ReactNode; className?: string }) => (
-  <label className={cn('block min-w-0', className)}>{children}</label>
+const FieldShell = ({ children }: { children: ReactNode }) => (
+  <label className="block min-w-0">{children}</label>
 )
 
 const inputClass =
@@ -146,15 +160,16 @@ const CollapsibleOutput = ({
 )
 
 export const MicroDashboardPage = () => {
-  const [scenarios, setScenarios] = useState<MicroScenarioCard[]>([])
-  const [suiteId, setSuiteId] = useState('micro-v1')
-  const [suiteIds, setSuiteIds] = useState<string[]>(['micro-v1'])
-  const [expandedCategories, setExpandedCategories] = useState<Set<ScenarioCategory>>(new Set(CATEGORY_ORDER.slice(0, 3)))
+  const catalog = useResource(getApiBaseUrl(), fetchMicroCatalog)
+  const { loading, data } = catalog
+  const { scenarios, suiteIds } = data ?? { scenarios: [], suiteIds: [] }
+  const [chosenSuite, setSuiteId] = useState('micro-v1')
+  const suiteId = suiteIds.includes(chosenSuite) ? chosenSuite : suiteIds[0] ?? 'micro-v1'
+  const [expandedCategories, setExpandedCategories] = useState<Set<ScenarioCategory>>(new Set(readOnlyCloud ? CATEGORY_ORDER : CATEGORY_ORDER.slice(0, 3)))
   const [selectedScenarioIds, setSelectedScenarioIds] = useState<Set<string>>(new Set())
   const [modelId, setModelId] = useState('openai/gpt-5.4-mini')
   const [displayName, setDisplayName] = useState('Micro Agent')
   const [reasoningEffort, setReasoningEffort] = useState<(typeof reasoningOptions)[number]>('low')
-  const [loading, setLoading] = useState(true)
   const [configExpanded, setConfigExpanded] = useState(true)
   const [reasoningExpanded, setReasoningExpanded] = useState(true)
   const [outputExpanded, setOutputExpanded] = useState(true)
@@ -169,32 +184,7 @@ export const MicroDashboardPage = () => {
   const [latestRun, setLatestRun] = useState<MicroResult | null>(null)
   const streamAbortRef = useRef<AbortController | null>(null)
 
-  useEffect(() => {
-    let cancelled = false
-    const load = async () => {
-      try {
-        setLoading(true)
-        const { scenarios, suiteIds } = await fetchMicroCatalog()
-        if (cancelled) return
-        setScenarios(scenarios)
-        setSuiteIds(suiteIds)
-        setSuiteId(current => suiteIds.includes(current) ? current : suiteIds[0] ?? 'micro-v1')
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load micro dashboard data.')
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      }
-    }
-    void load()
-    return () => {
-      cancelled = true
-      streamAbortRef.current?.abort()
-    }
-  }, [])
+  useEffect(() => () => streamAbortRef.current?.abort(), [])
 
   const scenariosByCategory = useMemo(() => {
     const grouped = new Map<ScenarioCategory, MicroScenarioCard[]>()
@@ -409,14 +399,18 @@ export const MicroDashboardPage = () => {
             </div>
           </div>
           <nav className="flex flex-wrap items-center gap-2">
-            <PageLink href="/" label="Live" active={false} />
+            <PageLink href="/" label={readOnlyCloud ? 'Workspace' : 'Live'} active={false} />
             <PageLink href="/micro" label="Micro" active />
             <PageLink href="/micro/detail" label="Detail" active={false} />
           </nav>
         </header>
 
         <main className="flex flex-1 flex-col gap-5 py-5">
-          <section className="mx-auto w-full max-w-[70rem] rounded-[8px] border-2 border-black bg-white/96 p-4 shadow-neo-lg sm:p-5 lg:p-6">
+          {catalog.error && <LoadState {...catalog} label="catalog" />}
+          {readOnlyCloud ? <section className="neo-card p-4">
+            <h1 className="text-xl font-black uppercase">{loading ? 'Loading catalog…' : `${scenarios.length} scenarios`}</h1>
+            <p className="mt-1 text-sm">This catalog is read-only in the cloud. Choose a scenario to inspect its board and legal actions.</p>
+          </section> : <section className="mx-auto w-full max-w-[70rem] rounded-[8px] border-2 border-black bg-white/96 p-4 shadow-neo-lg sm:p-5 lg:p-6">
             <div className="flex flex-col gap-5 xl:flex-row xl:items-start">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -544,7 +538,7 @@ export const MicroDashboardPage = () => {
               <summary>{failed.length} failed scenarios</summary>
               {failed.map(([id, response]) => <p key={id}><strong>{id}</strong> {response.output}</p>)}
             </details> : null}
-          </section>
+          </section>}
 
           <section className="grid gap-4 xl:grid-cols-3">
             {CATEGORY_ORDER.map((category) => {
@@ -556,14 +550,15 @@ export const MicroDashboardPage = () => {
                 <article key={category} className="min-h-[18rem] rounded-[8px] border-2 border-black bg-white/96 p-3 shadow-neo">
                   <div className={cn('rounded-[8px] border-2 border-black p-3', categoryTone(category))}>
                     <div className="flex min-w-0 items-center gap-3">
-                      <ScenarioCheckbox
+                      {!readOnlyCloud && <ScenarioCheckbox
                         checked={allSelected}
                         disabled={isRunning || !categoryScenarios.length}
                         label={`Toggle ${formatLabel(category)}`}
                         onChange={() => setCategorySelected(category, !allSelected)}
-                      />
+                      />}
                       <button
                         type="button"
+                        aria-expanded={isExpanded}
                         onClick={() => toggleCategoryOpen(category)}
                         className="flex min-h-8 min-w-0 flex-1 items-center justify-between gap-2 text-left"
                       >
@@ -573,7 +568,7 @@ export const MicroDashboardPage = () => {
                     </div>
                     <div className="mt-2 flex items-center justify-between gap-3 text-[10px] font-black uppercase tracking-[0.16em] text-gray-500">
                       <span>{loading ? 'Loading' : `${categoryScenarios.length} scenarios`}</span>
-                      <span>{selectedCount} selected</span>
+                      {!readOnlyCloud && <span>{selectedCount} selected</span>}
                     </div>
                   </div>
 
@@ -592,40 +587,18 @@ export const MicroDashboardPage = () => {
                               checked ? 'bg-black text-white shadow-neo-sm' : 'bg-white hover:-translate-y-px hover:shadow-neo-sm'
                             )}
                           >
-                            <div className="flex items-start gap-2">
-                              <button
-                                type="button"
-                                disabled={isRunning}
-                                aria-pressed={checked}
-                                onClick={() => toggleScenario(scenario.scenario_id)}
-                                className={cn(
-                                  'mt-0.5 grid size-8 shrink-0 place-items-center rounded-[2px] border-[1.5px] text-[12px] font-black',
-                                  checked ? 'border-white bg-white text-black' : 'border-black bg-white text-black'
-                                )}
-                                aria-label={`Toggle ${scenario.title}`}
-                              >
-                                {checked ? '✓' : ''}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isRunning}
-                                onClick={() => toggleScenario(scenario.scenario_id)}
-                                className="min-w-0 flex-1 text-left"
-                              >
-                                <span className="block text-[11px] font-black uppercase leading-tight">{scenario.title}</span>
-                                <span className={cn('mt-1 block text-[10px] leading-snug', checked ? 'text-white/70' : 'text-gray-600')}>
-                                  {scenario.description}
-                                </span>
-                                <span className={cn('mt-1 block font-mono text-[9px]', checked ? 'text-white/55' : 'text-gray-400')}>
-                                  {scenario.difficulty} / {scenario.scoring_mode}
-                                </span>
-                                {scenario.research_metadata ? (
-                                  <span className={cn('mt-1 block font-mono text-[9px]', checked ? 'text-white/55' : 'text-gray-400')}>
-                                    {scenario.research_metadata.target_capability.replace(/_/g, ' ')}
-                                  </span>
-                                ) : null}
-                              </button>
-                            </div>
+                            {readOnlyCloud
+                              ? <a className="block" href={`/micro/detail?scenario=${encodeURIComponent(scenario.scenario_id)}`}>
+                                  <ScenarioText scenario={scenario} />
+                                </a>
+                              : <button type="button" disabled={isRunning} aria-pressed={checked} aria-label={`Toggle ${scenario.title}`}
+                                  onClick={() => toggleScenario(scenario.scenario_id)} className="flex w-full items-start gap-2 text-left">
+                                  <span aria-hidden="true" className={cn(
+                                    'mt-0.5 grid size-8 shrink-0 place-items-center rounded-[2px] border-[1.5px] bg-white text-[12px] font-black text-black',
+                                    checked ? 'border-white' : 'border-black'
+                                  )}>{checked ? '✓' : ''}</span>
+                                  <ScenarioText scenario={scenario} checked={checked} />
+                                </button>}
                             {checked || response ? (
                               <div className={cn("mt-3 border-t pt-2", checked ? "border-white/15" : "border-black/15")}>
                                 <div className="flex flex-wrap items-center gap-2">
@@ -699,7 +672,7 @@ export const MicroDashboardPage = () => {
             })}
           </section>
 
-          <section className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
+          {!readOnlyCloud && <section className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
             <div className="rounded-[8px] border-2 border-black bg-white/96 p-4 shadow-neo">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -796,7 +769,7 @@ export const MicroDashboardPage = () => {
                 )}
               </div>
             </aside>
-          </section>
+          </section>}
         </main>
       </div>
     </div>

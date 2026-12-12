@@ -22,6 +22,18 @@ def data_root() -> Path:
     return Path(os.environ.get("MB_DATA_DIR", "/data/monopolybench"))
 
 
+def provider_mode() -> str:
+    """Only test mode enforces loopback routing, including for the Docker demo."""
+    if os.getenv("MB_TEST_MODE") == "1":
+        return "demo" if os.getenv("MB_DEMO") == "1" else "test"
+    return "live"
+
+
+def matches_provider_mode(mode: str | None) -> bool:
+    # A raw API or worker start can bypass Docker's volume and mode checks.
+    return mode == provider_mode() and not (mode == "live" and os.getenv("MB_DEMO") == "1")
+
+
 class OperationalPause(Exception):
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(detail or reason)
