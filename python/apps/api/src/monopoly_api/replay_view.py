@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +19,20 @@ def _first(*values: Any) -> Any:
     return None
 
 
-def _steps(path: Path) -> list[dict[str, Any]]:
+def _rows(path: Path, run_id: str) -> Iterator[dict[str, Any]]:
+    for row in iter_jsonl_strict(path, allow_partial_tail=True):
+        if row.get("run_id") not in (None, run_id):
+            raise ValueError("Playback evidence belongs to a different run")
+        yield row
+
+
+def _steps(files: RunFiles) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for step in iter_jsonl_strict(path, allow_partial_tail=True):
+    for step in _rows(files.replay_steps_path, files.run_id):
         # A saved step can contain both a flat view and the full event envelope.
         # Keep the recorded payload and identity exactly once, including zeroes.
         event = _first(step.get("event"), {})
-        if not isinstance(event, dict):
+        if not isinstance(event, dict) or event.get("run_id") not in (None, files.run_id):
             raise ValueError("Malformed replay event")
         payload = _first(step.get("payload"), event.get("payload"), {})
         if not isinstance(payload, dict):
@@ -115,11 +123,11 @@ def _link_resolutions(files: RunFiles, steps: list[dict[str, Any]]) -> None:
         step["request_step"] = request["step_index"]
 
 
-def _findings(path: Path) -> list[dict[str, Any]]:
+def _findings(path: Path, run_id: str) -> list[dict[str, Any]]:
     fields = ("finding_id", "finding_type", "severity", "decision_id", "turn_index", "player_id", "model_id",
               "event_seq", "event_seq_start", "event_seq_end", "summary")
     return [{key: row[key] for key in fields if key in row}
-            for row in iter_jsonl_strict(path, allow_partial_tail=True)]
+            for row in _rows(path, run_id)]
 
 
 def replay_view(files: RunFiles) -> dict[str, Any]:
@@ -128,18 +136,28 @@ def replay_view(files: RunFiles) -> dict[str, Any]:
         files.failure_findings_path, files.review_queue_path, files.reviews_dir, files.review_labels_path, files.decision_index_path,
     )):
         raise ValueError("Expected a self-contained replay")
-    steps = _steps(files.replay_steps_path)
+    steps = _steps(files)
+    report = read_json_object(files.replay_report_path)
+    if report.get("run_id") not in (None, files.run_id):
+        raise ValueError("Replay report belongs to a different run")
+    # Current successful reports describe one playback step per source event.
+    # Preserve diagnostic partial rows when verification failed or never ran.
+    if report.get("replay_report_version") == "replay_report_v2" and report.get("status") == "passed":
+        if (type(report.get("original_event_count")) is not int or report["original_event_count"] != len(steps)
+                or not steps or steps[0]["step_index"] != 0 or steps[-1]["step_index"] != len(steps) - 1):
+            raise ValueError("Replay step count differs from the recorded event count")
     names = snapshot_names(files)
     _link_checkpoints(files, names, steps)
     _link_resolutions(files, steps)
     labels = read_review_labels(files)
-    flags = iter_jsonl_strict(files.replay_flags_path, allow_partial_tail=True)
+    flags = _rows(files.replay_flags_path, files.run_id)
     return {
-        "schema_version": "v1", "replay_view_version": "replay_view_v1", "run_id": files.run_id,
+        "schema_version": "v1", "replay_view_version": "replay_view_v1", "run_id": files.run_dir.name,
         "steps": steps, "snapshots": names,
         "flagged_steps": [row["step_index"] for row in flags if type(row.get("step_index")) is int],
-        "trace": _findings(files.trace_findings_path), "failures": _findings(files.failure_findings_path),
-        "queue": list(iter_jsonl_strict(files.review_queue_path, allow_partial_tail=True)),
+        "trace": _findings(files.trace_findings_path, files.run_id),
+        "failures": _findings(files.failure_findings_path, files.run_id),
+        "queue": list(_rows(files.review_queue_path, files.run_id)),
         "labeled_items": sorted({label["queue_item_id"] for label in labels if label.get("queue_item_id")}),
-        "summary": build_review_summary(files, labels), "report": read_json_object(files.replay_report_path),
+        "summary": build_review_summary(files, labels), "report": report,
     }

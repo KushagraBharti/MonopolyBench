@@ -254,7 +254,11 @@ def runs_snapshots(request: Request, run_id: str) -> Response:
 
 @reads.get("/runs/{run_id}/snapshots/{snapshot_name}")
 def runs_snapshot(request: Request, run_id: str, snapshot_name: str) -> Response:
-    return view_response(request, _found(run_manager.saved.snapshots(run_id, snapshot_name), "Snapshot"))
+    try:
+        snapshot = run_manager.saved.snapshots(run_id, snapshot_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return view_response(request, _found(snapshot, "Snapshot"))
 
 
 @reads.get("/runs/{run_id}/review/queue")

@@ -75,7 +75,9 @@ function Replay({ view }: { view: ReplayView }) {
   const actor = request?.payload?.player_id ?? step?.payload?.player_id ?? step?.actor?.player_id
   const player = typeof actor === 'string' ? actor : item?.player_id ?? finding?.player_id
   const name = selection.snapshot ?? step?.checkpoint ?? request?.checkpoint ?? checkpoint(snapshots, step)
-  const read = useCallback((key: string, signal: AbortSignal) => fetchRunSnapshot(id, key, signal), [id])
+  const recordedId = id === 'run' && typeof report.run_id === 'string' ? report.run_id : id
+  const read = useCallback((key: string, signal: AbortSignal) =>
+    fetchRunSnapshot(id, key, signal, recordedId), [id, recordedId])
   const snapshot = useResource(name ?? null, read)
   const board = snapshot.data ?? snapshot.previous?.data
   const boardName = snapshot.previous?.key ?? name
@@ -169,7 +171,7 @@ function Replay({ view }: { view: ReplayView }) {
           </a>
           <NeoBadge variant={status === 'passed' ? 'success' : status === 'failed' ? 'error' : 'neutral'}>{status}</NeoBadge>
         </div>
-        <a href={'/runs/' + encodeURIComponent(id)} className="mt-1 block truncate font-mono text-[11px] text-gray-600 underline" title={id}>{id}</a>
+        <a href={'/runs/' + encodeURIComponent(id)} className="mt-1 block truncate font-mono text-[11px] text-gray-600 underline" title={recordedId}>{recordedId}</a>
         <div className="mt-3 grid grid-cols-3 gap-1 text-center">
           <Metric label="Steps" value={steps.length} /><Metric label="Flags" value={view.flagged_steps.length} /><Metric label="Labels" value={summary.label_count} />
         </div>
@@ -257,7 +259,7 @@ function Replay({ view }: { view: ReplayView }) {
         </header>
         <div ref={panel} id="replay-panel" tabIndex={-1} className="min-h-0 flex-1 p-3 [overflow-wrap:anywhere] lg:overflow-y-auto brutal-scroll">
           {tab === 'Timeline' && (
-            <Page key={mode} rows={rows} anchor={Math.min(at, rows.length - 1)} empty="No events match this filter.">
+            <Page key={mode} rows={rows} selection={selection} anchor={Math.min(at, rows.length - 1)} empty="No events match this filter.">
               {s => <button className={row} aria-pressed={s === step} onClick={() => select({ step: s })}>
                 <span><b>{s.event_type.replaceAll('_', ' ')}</b><span className="block font-mono text-[11px] text-gray-600">Turn {s.turn_index ?? '–'} · {s.actor?.player_id ?? 'engine'}</span></span>
                 <span className="font-mono">#{s.step_index}</span>
@@ -299,7 +301,7 @@ function Replay({ view }: { view: ReplayView }) {
             )}
             {tab === 'Review' && <>
               <h2 id="review-queue" tabIndex={-1} className={cn(heading, 'my-2')}>Queue ({queue.length}) · {summary.gold_label_count ?? 0} gold labels</h2>
-              <Page rows={queue} empty="No queued reviews." anchor={item ? queue.indexOf(item) : 0}>
+              <Page rows={queue} selection={selection} empty="No queued reviews." anchor={item ? queue.indexOf(item) : 0}>
                 {q => <button className={row} aria-pressed={q === item} onClick={() => select(locate(view, q))}>
                   <span><b className="uppercase">{q.origin === 'manual' && q.decision_id ? 'Decision ' + q.decision_id.split('-dec-').at(-1)
                     : q.reason_for_review?.replaceAll('_', ' ') ?? q.queue_item_id}</b>
@@ -350,20 +352,20 @@ function Seats({ snapshot }: { snapshot?: StateSnapshot }) {
   )
 }
 
-function Page<T>({ rows, anchor = 0, empty, children }: {
-  rows: T[]; anchor?: number; empty: string; children: (value: T) => ReactNode
+function Page<T>({ rows, selection, anchor = 0, empty, children }: {
+  rows: T[]; selection?: Selection; anchor?: number; empty: string; children: (value: T) => ReactNode
 }) {
   const size = 30
-  const [jump, setJump] = useState<{ anchor: number; start: number }>()
+  const [jump, setJump] = useState<{ selection?: Selection; start: number }>()
   const list = useRef<HTMLDivElement>(null)
-  const start = jump?.anchor === anchor ? jump.start : Math.floor(Math.max(0, anchor) / size) * size
-  useEffect(() => {
+  const start = jump && jump.selection === selection ? jump.start : Math.floor(Math.max(0, anchor) / size) * size
+  useLayoutEffect(() => {
     const parent = list.current?.parentElement
     if (parent && parent.scrollHeight > parent.clientHeight) {
       parent.scrollTop = 0
     }
   }, [start])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const parent = list.current?.parentElement
     const active = list.current?.querySelector('[aria-pressed="true"]')
     if (!parent || !active || parent.scrollHeight <= parent.clientHeight) return
@@ -371,15 +373,15 @@ function Page<T>({ rows, anchor = 0, empty, children }: {
     const box = parent.getBoundingClientRect()
     if (top < box.top + 48) parent.scrollBy(0, top - box.top - 48)
     if (bottom > box.bottom) parent.scrollBy(0, bottom - box.bottom + 6)
-  }, [anchor])
+  }, [anchor, selection, start])
   if (!rows.length) return <p className="text-gray-600">{empty}</p>
   return (
     <div ref={list} className="space-y-1.5">
       {rows.length > size && (
         <div className="sticky -top-3 z-10 flex items-center justify-between bg-white py-1">
-          <button className={toggle + ' px-2 disabled:opacity-50'} disabled={!start} onClick={() => setJump({ anchor, start: start - size })}>Earlier</button>
+          <button className={toggle + ' px-2 disabled:opacity-50'} disabled={!start} onClick={() => setJump({ selection, start: start - size })}>Earlier</button>
           <span className="font-mono text-[11px]">{start + 1}–{Math.min(start + size, rows.length)} of {rows.length}</span>
-          <button className={toggle + ' px-2 disabled:opacity-50'} disabled={start + size >= rows.length} onClick={() => setJump({ anchor, start: start + size })}>Later</button>
+          <button className={toggle + ' px-2 disabled:opacity-50'} disabled={start + size >= rows.length} onClick={() => setJump({ selection, start: start + size })}>Later</button>
         </div>
       )}
       {rows.slice(start, start + size).map((entry, i) => <div key={start + i}>{children(entry)}</div>)}

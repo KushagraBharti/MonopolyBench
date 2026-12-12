@@ -114,11 +114,11 @@ export async function fetchDiff(id: string, signal: AbortSignal) {
   return { state, artifacts, diff, hashes };
 }
 
-export async function fetchRunSnapshot(id: string, name: string, signal: AbortSignal) {
+export async function fetchRunSnapshot(id: string, name: string, signal: AbortSignal, recordedId = id) {
   const { content } = await apiGet<{ content: StateSnapshot }>(
     `${runPath(id)}/snapshots/${encodeURIComponent(name)}`, signal
   );
-  if (content.run_id !== id || !Array.isArray(content.board) || !Array.isArray(content.players)) {
+  if (content.run_id !== recordedId || !Array.isArray(content.board) || !Array.isArray(content.players)) {
     throw new Error('Invalid snapshot for this run.');
   }
   return content;

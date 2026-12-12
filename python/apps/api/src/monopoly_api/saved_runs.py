@@ -104,10 +104,20 @@ class SavedRuns:
     def files(self, run_id: str) -> RunFiles | None:
         if self.directory("run", run_id) is None:
             return None
-        return build_run_files(self.root, run_id)
+        files = build_run_files(self.root, run_id)
+        if run_id == "run" and _file(self.root / "saved_game_manifest.json"):
+            # Export packages keep the original ID in the evidence but use
+            # a literal run/ folder. The URL still addresses that folder.
+            recorded = _object(files.run_config_path).get("run_id")
+            if isinstance(recorded, str) and _safe_id(recorded):
+                files.run_id = recorded
+        return files
 
     def _runs(self) -> list[Path]:
-        return [p for p in _directories(self.root) if p.name not in _RESERVED]
+        reserved = _RESERVED
+        if _file(self.root / "saved_game_manifest.json"):
+            reserved = reserved | {"analysis", "archive", "cloud", "quality_check"}
+        return [p for p in _directories(self.root) if p.name not in reserved]
 
     def list_runs(self) -> dict[str, Any]:
         runs = []
@@ -297,7 +307,10 @@ class SavedRuns:
         path = files.snapshots_dir / name
         if not _SNAPSHOT.fullmatch(name) or not _file(path):
             return None
-        return {"run_id": run_id, "snapshot": name, "content": _object(path)}
+        content = _object(path)
+        if content.get("run_id") not in (None, files.run_id):
+            raise ValueError("Checkpoint belongs to a different game.")
+        return {"run_id": run_id, "snapshot": name, "content": content}
 
     def reviews(
         self, run_id: str, kind: Literal["queue", "labels", "summary"], payload: dict[str, Any] | None = None,

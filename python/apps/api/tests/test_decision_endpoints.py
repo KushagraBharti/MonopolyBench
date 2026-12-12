@@ -3,7 +3,7 @@ import os
 
 from fastapi.testclient import TestClient
 
-from monopoly_api.decision_index import DecisionIndex
+from monopoly_api.decision_index import DecisionIndex, file_stamp
 from monopoly_api.main import app, run_manager
 from monopoly_telemetry import init_run_files
 
@@ -49,6 +49,8 @@ def test_live_and_saved_decisions_preserve_order_attempts_and_resolution(tmp_pat
     last = client.get(base + "?limit=1&cursor=1").json()
     assert last["next_cursor"] is None and last["decisions"] == legacy["decisions"][1:]
     monkeypatch.setattr(run_manager, "_decision_index", DecisionIndex(files))
+    monkeypatch.setattr(run_manager, "_run_id", files.run_id)
+    monkeypatch.setattr(run_manager, "_finished_stamp", file_stamp(files.decisions_path))
     recent = client.get("/run/decisions/recent?limit=2").json()["decisions"]
     assert recent == legacy["decisions"][::-1]
     assert recent[1]["retry_used"] is True and recent[1]["fallback_used"] is False
@@ -56,6 +58,14 @@ def test_live_and_saved_decisions_preserve_order_attempts_and_resolution(tmp_pat
     pending = client.get(base + "/b").json()
     assert pending["attempts"][0]["tool_action"] == {"action": "end_turn"}
     assert pending["final_action"] is None
+    # Restoring the last game on disk must not pair its prompts with the previous action.
+    restored = files.decisions_path.read_bytes().replace(b'"p1"', b'"p3"')
+    files.decisions_path.write_bytes(restored)
+    (files.prompts_dir / "decision_a_user.json").write_text('{"player_id":"p3"}')
+    bundle = client.get(base + "/a").json()
+    assert bundle["summary"]["player_id"] == bundle["attempts"][0]["user_payload"]["player_id"] == "p3"
+    assert client.get("/run/decision/a").json() == bundle
+    assert client.get("/run/decisions/recent").json()["decisions"][1]["player_id"] == "p3"
 
 
 def test_saved_history_follows_replacement_partial_tails_and_compact_prompt_files(tmp_path, monkeypatch):
