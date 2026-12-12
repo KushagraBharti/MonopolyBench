@@ -103,9 +103,13 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         response.delete_cookie(COOKIE, secure=auth.cookie_secure(request), httponly=True, samesite="lax")
         return response
 
+    def mock_demo() -> bool:
+        # Only test mode enforces the loopback-only provider boundary.
+        return os.getenv("MB_DEMO") == "1" and os.getenv("MB_TEST_MODE") == "1"
+
     @app.get("/api/status")
     def status():
-        return {"demo": os.getenv("MB_DEMO") == "1", "account_stop": store.state("account_stop"), "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free, "active_workers": len(store.rows("SELECT job_id FROM jobs WHERE status='running'")), "cost": execution_cost(store.rows("SELECT * FROM calls")), "preflight": store.state("preflight"), "models": MODELS}
+        return {"demo": mock_demo(), "account_stop": store.state("account_stop"), "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free, "active_workers": len(store.rows("SELECT job_id FROM jobs WHERE status='running'")), "cost": execution_cost(store.rows("SELECT * FROM calls")), "preflight": store.state("preflight"), "models": MODELS}
 
     @app.get("/api/jobs")
     def jobs(status: str | None = None, kind: str | None = None, campaign: str | None = None, search: str = "", cursor: int = 0, archived: bool = False):
@@ -214,7 +218,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         store.set_state("prepare:"+preparation, result)
         if summary:
             return {"preparation_id": preparation, "configs": configs, "created_at": result["created_at"],
-                    "demo": os.getenv("MB_DEMO") == "1"}
+                    "demo": mock_demo()}
         return result
 
     @app.post("/api/smoke/prepare")
@@ -437,7 +441,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
                 "recent_jobs": jobs_view, "recent_campaigns": campaigns_view,
                 "recent_exports": export_entries(limit=6),
                 "status": {"active_workers": activity["running"], "account_stop": store.state("account_stop"),
-                           **({"demo": os.getenv("MB_DEMO") == "1"} if view == "cards" else {}),
+                           **({"demo": mock_demo()} if view == "cards" else {}),
                            "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free,
                            "preflight": connection_summary()}}
 

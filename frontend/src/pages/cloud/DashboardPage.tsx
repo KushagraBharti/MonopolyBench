@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { CLOUD_API } from '@/net/jobs'
 import type { CampaignCard, DashboardCards } from '@contracts/cloud'
-import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill } from './CloudShell'
+import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
 import { campaignName, campaignStatus, cellCounts, errorText, exportDownload, exportKindLabel, exportName, exportSource, fileSize, jobStatus, jobTitle, retryEligibleGames, usePoll, when } from './cloudUi'
 
 /** Workspace overview. Counts come from the server over every saved row; the lists are the latest few. */
@@ -14,6 +14,7 @@ export function DashboardPage() {
     return () => window.clearInterval(timer)
   }, [])
   const status = data?.status
+  if (status && typeof status.demo !== 'boolean') return <WorkspaceChanged />
   const activity = data?.activity
   const checkExpired = Boolean(status?.preflight?.passed && (!status.preflight.created_at || now - status.preflight.created_at > 21600))
   return <Shell section="dashboard">
@@ -56,33 +57,33 @@ export function DashboardPage() {
           </section>
 
           <div className="cb-dash-side">
-          <section className="cb-panel" aria-labelledby="recent-campaigns">
-            <header><h2 id="recent-campaigns">Campaigns</h2><a href="/campaigns">All campaigns</a></header>
-            {data.recent_campaigns.length ? <ul className="cb-rows">{data.recent_campaigns.map(c => <RecentCampaign key={c.campaign_id} campaign={c} />)}</ul>
-              : <p className="cb-hint">No saved campaigns yet. <a href="/campaigns/new">Create one</a> to plan a balanced set of research games.</p>}
-          </section>
+            <section className="cb-panel" aria-labelledby="recent-campaigns">
+              <header><h2 id="recent-campaigns">Campaigns</h2><a href="/campaigns">All campaigns</a></header>
+              {data.recent_campaigns.length ? <ul className="cb-rows">{data.recent_campaigns.map(c => <RecentCampaign key={c.campaign_id} campaign={c} />)}</ul>
+                : <p className="cb-hint">No saved campaigns yet. <a href="/campaigns/new">Create one</a> to plan a balanced set of research games.</p>}
+            </section>
 
-          <section className="cb-panel" aria-labelledby="recent-exports">
-            <header><h2 id="recent-exports">Latest exports</h2><a href="/exports">All exports</a></header>
-            {data.recent_exports.length ? <ul className="cb-rows">{data.recent_exports.map(item => {
-              const source = exportSource(item)
-              return <li key={item.export_id}>
-                <span className="cb-row-main"><strong>{exportName(item)}</strong><span className="cb-meta">{exportKindLabel(item)} · {fileSize(item.bytes)} · {when(item.created_at)}</span></span>
-                {source ? <a className="cb-btn cb-btn-ghost" href={source.href}>{source.label}</a> : null}
-                <a className="cb-btn cb-btn-secondary" href={exportDownload(item)} download aria-label={`Download ${exportName(item)}`}>Download</a>
-              </li>
-            })}</ul> : <p className="cb-hint">Nothing to download yet. A game’s package appears here once it finishes.</p>}
-          </section>
+            <section className="cb-panel" aria-labelledby="recent-exports">
+              <header><h2 id="recent-exports">Latest exports</h2><a href="/exports">All exports</a></header>
+              {data.recent_exports.length ? <ul className="cb-rows">{data.recent_exports.map(item => {
+                const source = exportSource(item)
+                return <li key={item.export_id}>
+                  <span className="cb-row-main"><strong>{exportName(item)}</strong><span className="cb-meta">{exportKindLabel(item)} · {fileSize(item.bytes)} · {when(item.created_at)}</span></span>
+                  {source ? <a className="cb-btn cb-btn-ghost" href={source.href}>{source.label}</a> : null}
+                  <a className="cb-btn cb-btn-secondary" href={exportDownload(item)} download aria-label={`Download ${exportName(item)}`}>Download</a>
+                </li>
+              })}</ul> : <p className="cb-hint">Nothing to download yet. A game’s package appears here once it finishes.</p>}
+            </section>
 
-          <section className="cb-panel" aria-labelledby="readiness">
-            <header><h2 id="readiness">Readiness</h2></header>
-            <Facts rows={[
-              ['Model connection check', status?.preflight ? `${checkExpired ? 'Expired' : status.preflight.passed ? 'Passed' : 'Failed'}${status.preflight.created_at ? `, ${when(status.preflight.created_at)}` : ''}` : 'Not run yet'],
-              ['Maintenance', status?.drain ? 'Paused for maintenance' : 'Off'],
-              ['Account pause', status?.account_stop ? 'Active, check keys and funding' : 'None'],
-              ['Free disk', status ? `${(status.free_disk / 1e9).toFixed(1)} GB` : '—'],
-            ]} />
-          </section>
+            <section className="cb-panel" aria-labelledby="readiness">
+              <header><h2 id="readiness">Readiness</h2></header>
+              <Facts rows={[
+                ['Model connection check', status?.preflight ? `${checkExpired ? 'Expired' : status.preflight.passed ? 'Passed' : 'Failed'}${status.preflight.created_at ? `, ${when(status.preflight.created_at)}` : ''}` : 'Not run yet'],
+                ['Maintenance', status?.drain ? 'Paused for maintenance' : 'Off'],
+                ['Account pause', status?.account_stop ? 'Active, check keys and funding' : 'None'],
+                ['Free disk', status ? `${(status.free_disk / 1e9).toFixed(1)} GB` : '—'],
+              ]} />
+            </section>
           </div>
         </div>
       </> : null}
@@ -96,7 +97,7 @@ function RecentJob({ job }: { job: DashboardCards['recent_jobs'][number] }) {
   return <li>
     <span className="cb-row-main">
       <a href={`/games/${job.job_id}`}>{jobTitle(job)}</a>
-      <span className="cb-meta">{[job.campaign_name, turn != null ? `Turn ${turn}` : null, when(job.created_at)].filter(Boolean).join(' · ')}</span>
+      <span className="cb-meta">{[job.campaign_name, turn != null ? `Turn\u00a0${turn}` : null, when(job.created_at)].filter(Boolean).join(' · ')}</span>
     </span>
     <SeatTokens models={job.models} />
     <StatusPill label={label} tone={tone} />

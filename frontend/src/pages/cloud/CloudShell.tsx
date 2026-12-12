@@ -44,6 +44,11 @@ export function Shell({ children, section }: { children: ReactNode; section?: Se
   </div>
 }
 
+/** An older server ignores view=cards. Reload its matching UI before showing data. */
+export function WorkspaceChanged() {
+  return <Shell><p role="alert">The workspace version changed. <a href={window.location.href}>Reload this page</a> to continue.</p></Shell>
+}
+
 export function StatusPill({ label, tone }: { label: string; tone: Tone }) {
   return <span className="cb-pill" data-tone={tone}>{label}</span>
 }

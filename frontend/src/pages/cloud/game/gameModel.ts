@@ -32,7 +32,7 @@ export function buildSeats(job: CloudJob, snapshot: StateSnapshot | null): Seat[
       label: (counts.get(p.openrouter_model_id) ?? 0) > 1 ? `${modelName} (seat ${i + 1})` : modelName,
       color: getPlayerColor(p.player_id),
       player: byId.get(p.player_id) ?? null,
-    holdings: selectOwnedSpaces(snapshot, p.player_id),
+      holdings: selectOwnedSpaces(snapshot, p.player_id),
     }
   })
 }

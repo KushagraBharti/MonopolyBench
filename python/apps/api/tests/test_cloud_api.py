@@ -86,6 +86,9 @@ def test_review_and_retry_after_interrupted_launch(setup_client, monkeypatch, ki
     client, store, _ = setup_client
     monkeypatch.setenv("MB_DEMO", "1")
     path = "/api/" + kind
+    monkeypatch.delenv("MB_TEST_MODE", raising=False)
+    assert not client.post(path + "/prepare?summary=true", json={}).json()["demo"]
+    monkeypatch.setenv("MB_TEST_MODE", "1")
     assert client.get("/api/dashboard?view=cards").json()["status"]["demo"]
     review = client.post(path + "/prepare?summary=true", json={"count": 2} if kind == "smoke" else {}).json()
     validate(review, "gameReview")
@@ -93,9 +96,18 @@ def test_review_and_retry_after_interrupted_launch(setup_client, monkeypatch, ki
     prepared = store.state("prepare:" + review["preparation_id"])
     assert prepared["configs"] == review["configs"] and prepared["preflight"]["passed"]
     body = {"preparation_id": review["preparation_id"], "idempotency_key": "retry-launch"}
-    # Simulate the durable prefix left if the request dies after the first insert.
-    first = store.create_job(review["configs"][0], kind="smoke" if kind == "smoke" else "single",
-                             key=f"{prepared['kind']}:{review['preparation_id']}:0")
+    # Interrupt the actual launch after one durable write but before its reply.
+    create = store.create_job
+
+    def interrupt(*args, **kwargs):
+        create(*args, **kwargs)
+        raise TimeoutError("lost response")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(store, "create_job", interrupt)
+        with pytest.raises(TimeoutError, match="lost response"):
+            client.post(path + "?summary=true", json=body)
+    first, = store.rows("SELECT job_id FROM jobs")
     links = client.post(path + "?summary=true", json=body).json()
     validate(links, "gameLinks")
     assert links[0]["job_id"] == first["job_id"]

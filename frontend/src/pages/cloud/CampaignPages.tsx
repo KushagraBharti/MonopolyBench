@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode } from 'react'
 import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob } from '@/net/jobs'
 import type { CampaignCards } from '@contracts/cloud'
 import { Board } from '@/components/board/Board'
-import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill } from './CloudShell'
+import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
 import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, money, needsConnectionCheck, newestFirst, playerModels, settingsLine, usePoll, waitingText, when } from './cloudUi'
 
 export function CampaignsRoute() {
@@ -12,6 +12,7 @@ export function CampaignsRoute() {
 
 function CampaignListPage() {
   const { data, error, refresh } = usePoll<CampaignCards>('/campaigns?view=cards')
+  if (Array.isArray(data)) return <WorkspaceChanged />
   const campaigns = data?.campaigns ?? []
   const saved = campaigns.filter(c => c.status !== 'draft')
   const drafts = campaigns.filter(c => c.status === 'draft')
