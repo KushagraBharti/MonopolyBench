@@ -5,7 +5,7 @@ import pytest
 from monopoly_telemetry.execution_cost import call_cost
 from monopoly_telemetry.export import package_zip, unpack_verified
 from monopoly_telemetry.inventory import write_inventory, verify_inventory, tree_hash
-from monopoly_telemetry.writer_jsonl import read_jsonl_strict
+from monopoly_telemetry.writer_jsonl import read_jsonl_strict, write_jsonl
 
 
 def test_byok_cost_keeps_missing_unknown_and_zero_distinct():
@@ -52,14 +52,20 @@ def test_export_rejects_unsafe_paths(tmp_path, name):
         unpack_verified(archive, tmp_path / "result")
 
 
-def test_strict_jsonl_reports_damage(tmp_path):
-    path = tmp_path / "events.jsonl"
-    path.write_text('{"ok":1}\n{"partial":')
-    with pytest.raises(ValueError, match="trailing"):
-        read_jsonl_strict(path)
-    path.write_text('{"ok":1}\nbad\n')
-    with pytest.raises(ValueError, match=":2:"):
-        read_jsonl_strict(path)
+def test_failed_report_replacement_keeps_prior_rows(tmp_path):
+    path = tmp_path / "reports" / "usage_attempts.jsonl"
+    write_jsonl(path, [{"seq": 1}])
+
+    def interrupted():
+        yield {"seq": 2}
+        raise OSError("source interrupted")
+
+    with pytest.raises(OSError, match="source interrupted"):
+        write_jsonl(path, interrupted())
+    assert read_jsonl_strict(path) == [{"seq": 1}]
+    assert list(path.parent.iterdir()) == [path]
+    write_jsonl(path, [])
+    assert path.read_bytes() == b""
 
 
 def test_live_readers_may_skip_only_an_unterminated_tail(tmp_path):
@@ -69,8 +75,9 @@ def test_live_readers_may_skip_only_an_unterminated_tail(tmp_path):
         read_jsonl_strict(path)
     assert read_jsonl_strict(path, allow_partial_tail=True) == [{"seq": 1}]
     path.write_bytes(b'{"seq":1}\n{broken}\n')
-    with pytest.raises(ValueError, match="malformed JSON"):
-        read_jsonl_strict(path, allow_partial_tail=True)
+    for live in (False, True):
+        with pytest.raises(ValueError, match=":2: malformed JSON"):
+            read_jsonl_strict(path, allow_partial_tail=live)
 
 
 @pytest.mark.parametrize("usage", [{"prompt_tokens": 100, "completion_tokens": None}, {"prompt_tokens": None, "completion_tokens": None},
