@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from dataclasses import dataclass
 from typing import Any, AsyncIterable, Awaitable, Callable
 
-from monopoly_engine import Engine, canonical_event_lines
+from monopoly_engine import Engine
+from monopoly_engine.replay import replay_interrupted
 from monopoly_telemetry.writer_jsonl import iter_jsonl_strict
 from monopoly_telemetry import (
     RunFiles,
@@ -48,12 +48,6 @@ DecisionAttempt = DecisionResolutionAttempt
 DecisionOutcome = DecisionResolutionOutcome
 
 
-@dataclass(slots=True)
-class PendingResolution:
-    decision: dict[str, Any]
-    outcome: DecisionOutcome
-
-
 class LlmRunner:
     def __init__(
         self,
@@ -77,7 +71,6 @@ class LlmRunner:
         resume_at_boundary: bool = False,
     ) -> None:
         self.run_id = run_id
-        self._resume_at_boundary = resume_at_boundary
         if len(players) != EXPECTED_PLAYER_COUNT:
             raise ValueError(f"Exactly {EXPECTED_PLAYER_COUNT} players are required for LLM runs.")
         self._seed = seed
@@ -121,18 +114,22 @@ class LlmRunner:
             rules_validator=self._rules_validator,
             check_billing=check_billing,
         )
-        self._paused = False
         self._resume_event = asyncio.Event()
         self._resume_event.set()
-        self._pending_resolution: PendingResolution | None = None
-        self._advance_lock = asyncio.Lock()
-        self._applied_decision_ids: set[str] = set()
+        self._pending_resolution = False
         self._recovered_pending_decision_id: str | None = None
         self._resumed_after_events = bool(resume_events)
         if resume_actions is not None or resume_events is not None:
             if resume_actions is None or resume_events is None:
                 raise ValueError("Interrupted-run recovery requires both actions and events.")
-            self._restore_interrupted_run(actions=resume_actions, expected_events=resume_events)
+            replayed, self._recovered_pending_decision_id = replay_interrupted(
+                self._engine, resume_actions, resume_events, step_boundary=resume_at_boundary,
+            )
+            if run_files is not None and self._engine.is_game_over():
+                # Check for conflicts before the caller publishes any repairs.
+                run_files.check_terminal_snapshot(self.get_snapshot())
+            for event in replayed:
+                self._prompt_memory.update(event)
         else:
             self._write_static_run_artifacts()
 
@@ -143,94 +140,19 @@ class LlmRunner:
         self.resume()
 
     def pause(self) -> None:
-        self._paused = True
         self._resume_event.clear()
 
     def resume(self) -> None:
-        self._paused = False
         self._resume_event.set()
 
     def is_paused(self) -> bool:
-        return self._paused
+        return not self._resume_event.is_set()
 
     def has_pending_resolution(self) -> bool:
-        return self._pending_resolution is not None
+        return self._pending_resolution
 
     def get_snapshot(self) -> dict[str, Any]:
         return self._engine.get_snapshot()
-
-    def _restore_interrupted_run(
-        self,
-        *,
-        actions: list[dict[str, Any]],
-        expected_events: list[dict[str, Any]],
-    ) -> None:
-        replayed_events: list[dict[str, Any]] = []
-        from monopoly_engine.replay import UNCAPPED_MAX_AUTO_STEPS
-        max_auto_steps = UNCAPPED_MAX_AUTO_STEPS if self._max_turns is None else max(1, self._max_turns + len(self._players) + 1)
-
-        for entry in actions:
-            _, decision_events, decision, _ = self._engine.advance_until_decision(max_steps=max_auto_steps)
-            replayed_events.extend(decision_events)
-            if decision is None:
-                raise ValueError("Interrupted-run replay could not reach the next recorded decision.")
-            expected_decision_id = entry.get("decision_id")
-            if isinstance(expected_decision_id, str) and decision.get("decision_id") != expected_decision_id:
-                raise ValueError(
-                    "Interrupted-run replay decision mismatch: "
-                    f"expected {expected_decision_id}, got {decision.get('decision_id')}."
-                )
-            action = entry.get("action")
-            if not isinstance(action, dict):
-                raise ValueError("Interrupted-run replay found an invalid recorded action.")
-            decision_meta = entry.get("decision_meta") if isinstance(entry.get("decision_meta"), dict) else None
-            _, action_events, _, _ = self._engine.apply_action(action, decision_meta=decision_meta)
-            replayed_events.extend(action_events)
-            self._applied_decision_ids.add(str(decision["decision_id"]))
-
-        pending_decision: dict[str, Any] | None = None
-        at_committed_boundary = False
-        if self._resume_at_boundary:
-            # Cloud journals commit single engine steps; replay exactly to the last one.
-            while not self._engine.is_game_over() and len(replayed_events) < len(expected_events):
-                _, tail_events, pending_decision, _ = self._engine.advance_until_decision(max_steps=1)
-                replayed_events.extend(tail_events)
-                if not tail_events or pending_decision is not None:
-                    break
-        else:
-            # A durable commit may end exactly at TURN_ENDED. Do not generate the
-            # next turn until the normal event stream can persist its events.
-            at_committed_boundary = canonical_event_lines(replayed_events) == canonical_event_lines(expected_events)
-            _, _, pending_decision, _ = self._engine.advance_until_decision(max_steps=0)
-            if not self._engine.is_game_over() and not at_committed_boundary:
-                _, tail_events, pending_decision, _ = self._engine.advance_until_decision(max_steps=max_auto_steps)
-                replayed_events.extend(tail_events)
-
-        replayed_lines = canonical_event_lines(replayed_events)
-        expected_lines = canonical_event_lines(expected_events)
-        if replayed_lines != expected_lines:
-            mismatch_index = next(
-                (
-                    index
-                    for index, (actual, expected) in enumerate(zip(replayed_lines, expected_lines))
-                    if actual != expected
-                ),
-                min(len(replayed_lines), len(expected_lines)),
-            )
-            raise ValueError(
-                "Interrupted-run event replay mismatch at index "
-                f"{mismatch_index} (replayed={len(replayed_lines)}, recorded={len(expected_lines)})."
-            )
-        if (pending_decision is None and not self._engine.is_game_over()
-                and not self._resume_at_boundary and not at_committed_boundary):
-            raise ValueError("Interrupted run has no recoverable pending decision.")
-        if self._run_files is not None and self._engine.is_game_over():
-            # Validate before the caller publishes any proposed journal repairs.
-            self._run_files.check_terminal_snapshot(self.get_snapshot())
-
-        for event in replayed_events:
-            self._prompt_memory.update(event)
-        self._recovered_pending_decision_id = str(pending_decision["decision_id"]) if pending_decision else None
 
     async def run(
         self,
@@ -399,15 +321,14 @@ class LlmRunner:
         last_turn = -1
         while True:
             await self._await_resume()
-            async with self._advance_lock:
-                if self._stop_reason is not None and not self._engine.is_game_over():
-                    if self._run_files is not None:
-                        self._run_files.write_json_artifact(self._run_files.run_dir / "operator_stop.json", {
-                            "schema_version": "v1", "run_id": self.run_id, "reason": self._stop_reason,
-                            "action_count": len(self._applied_decision_ids), "event_count": self._engine.event_count,
-                        })
-                    self._engine.request_stop(self._stop_reason)
-                _, events, decision, _ = self._engine.advance_until_decision(max_steps=1)
+            if self._stop_reason is not None and not self._engine.is_game_over():
+                if self._run_files is not None:
+                    self._run_files.write_json_artifact(self._run_files.run_dir / "operator_stop.json", {
+                        "schema_version": "v1", "run_id": self.run_id, "reason": self._stop_reason,
+                        "action_count": self._engine.action_count, "event_count": self._engine.event_count,
+                    })
+                self._engine.request_stop(self._stop_reason)
+            _, events, decision, _ = self._engine.advance_until_decision(max_steps=1)
             if not events and decision is None:
                 break
             for event in events:
@@ -428,23 +349,13 @@ class LlmRunner:
                     outcome = await self._resolve_decision(decision, write_decision)
                 except DecisionStopped:
                     continue
-                self._pending_resolution = PendingResolution(decision=decision, outcome=outcome)
-                await self._await_resume()
-                pending = self._pending_resolution
-                self._pending_resolution = None
-                if pending is None:
-                    continue
-                decision = pending.decision
-                outcome = self._decision_resolver.ensure_valid_outcome(decision=decision, outcome=pending.outcome)
-                async with self._advance_lock:
-                    decision_id = decision["decision_id"]
-                    if decision_id in self._applied_decision_ids:
-                        raise RuntimeError(f"Decision {decision_id} already applied.")
-                    _, action_events, _, _ = self._engine.apply_action(
-                        outcome.action,
-                        decision_meta=outcome.decision_meta,
-                    )
-                    self._applied_decision_ids.add(decision_id)
+                self._pending_resolution = True
+                try:
+                    await self._await_resume()
+                finally:
+                    self._pending_resolution = False
+                outcome = self._decision_resolver.ensure_valid_outcome(decision=decision, outcome=outcome)
+                _, action_events, _, _ = self._engine.apply_action(outcome.action, decision_meta=outcome.decision_meta)
                 resolved_entry = self.resolved_entry(decision, outcome, action_events)
                 if self._run_files is not None:
                     action_entry = self.action_entry(decision, outcome)
