@@ -37,7 +37,7 @@ def _inventory(saved: Path, run: Path) -> Tables:
     # implies a successful replay, a complete bill or a completed review.
     paths = vars(build_run_files(run.parent, run.name))
     names = {p.name for p in paths.values() if isinstance(p, Path) and p.parent == run}
-    names.update(("calls", "completion.json", "recovery_prompts.json"))
+    names.update(("calls", "completion.json", "recovery_prompts.json", "operator_stop.json"))
     areas = {"run": run, "quality_check": saved / "quality_check", "cloud": saved / "cloud"}
     inventory, totals = [], []
     by_name: Counter[str] = Counter()

@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .writer_jsonl import iter_jsonl_strict
+from .writer_jsonl import decode_json, iter_jsonl_strict
 
 Row = dict[str, Any]
 TERMINALS = {
@@ -26,11 +26,12 @@ class ResearchLogs:
     actions: list[Row]
     hashes: dict[str, str]
     starts: int
+    pending: str | None = None
 
 
 def read_document(run: Path, name: str, hashes: dict[str, str]) -> Row:
     data = (run / name).read_bytes()
-    document = json.loads(data)
+    document = decode_json(data)
     if not isinstance(document, dict):
         raise ValueError(f"{run / name}: expected object")
     hashes[name] = sha256(data).hexdigest()
@@ -86,6 +87,26 @@ def _identifier(row: Row, key: str) -> str:
     return value
 
 
+def _stop_marker(run: Path, events: list[Row], hashes: dict[str, str], *, actions: bool) -> Row | None:
+    path = run / "operator_stop.json"
+    if not path.exists():
+        return None
+    if actions:
+        raise ValueError("Operator-stopped runs are diagnostic only")
+    marker = read_document(run, path.name, hashes)
+    last = events[-1]
+    if (marker.keys() != {"schema_version", "run_id", "reason", "action_count", "event_count"}
+            or marker["schema_version"] != "v1" or marker["run_id"] != events[0]["run_id"]
+            or type(marker["action_count"]) is not int or type(marker["event_count"]) is not int
+            or marker["event_count"] != (0 if len(events) == 2 else len(events) - 1)
+            or last["type"] != "GAME_ENDED" or events[0]["type"] != "GAME_STARTED"
+            or marker["reason"] != last["payload"].get("reason")
+            or not isinstance(marker["reason"], str) or not marker["reason"].strip()
+            or marker["reason"] in {"TURN_LIMIT", "BANKRUPTCY"}):
+        raise ValueError("Operator stop does not match the event boundary")
+    return marker
+
+
 def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> ResearchLogs:
     """Join by explicit identities. Never infer a decision from turn number or list position."""
     hashes: dict[str, str] = {}
@@ -111,6 +132,10 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
     started = 0
     emitted: dict[str, str] = {}
     requested = [_identifier(e["payload"], "decision_id") for e in events if e["type"] == "LLM_DECISION_REQUESTED"]
+    stop = _stop_marker(run, events, hashes, actions=actions)
+    # A stopped run may end at a menu, before a provider call or while
+    # waiting for a valid response. Only that exact last request can be open.
+    pending = requested.pop() if stop and events[-2]["type"] == "LLM_DECISION_REQUESTED" else None
     # A game can finish without reaching a single decision. The live writer
     # creates journals lazily. Missing records otherwise invalidate the export.
     needs_decisions = bool(requested) or (run / "decisions.jsonl").is_file() or (run / "actions.jsonl").is_file()
@@ -148,16 +173,22 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
             decision["evidence_event_ids"] = evidence
             if evidence:
                 decision["evidence_end"] = by_event[evidence[-1]]["seq"]
+    if stop and (len(decisions) != stop["action_count"] or pending in decisions):
+        raise ValueError(f"{run_id}: incorrect operator stop action count or pending request")
+    if pending and pending in starts:
+        p = events[-2]["payload"]
+        if starts.pop(pending)[:3] != (p["player_id"], events[-2]["turn_index"], p["decision_type"]):
+            raise ValueError(f"{pending}: stopped request and start differ")
     if (starts or actions) and starts.keys() != decisions.keys():
         raise ValueError(f"{run_id}: incomplete start/resolution join")
-    if requested and (len(requested) != len(decisions) or set(requested) != decisions.keys()):
+    if (requested or stop) and (len(requested) != len(decisions) or set(requested) != decisions.keys()):
         raise ValueError(f"{run_id}: incomplete request/resolution join")
     for event in events:
         # One move can emit the request for the *next* decision. That request
         # identifies its own subject. Do not label it with the preceding move.
         direct = event["payload"].get("decision_id")
         cause = emitted.get(event["event_id"])
-        if direct is not None:
+        if direct is not None and not (direct == pending and event is events[-2]):
             if not isinstance(direct, str) or direct not in decisions:
                 raise ValueError(f"{run_id}: unrecognized decision on {event['event_id']}")
             if event["type"] == "LLM_DECISION_REQUESTED":
@@ -174,7 +205,7 @@ def read_logs(run: Path, *, actions: bool = True, review: bool = False) -> Resea
     applied = list(read_rows(run, "actions.jsonl", hashes)) if actions and needs_decisions else []
     if actions:
         _check_actions(applied, decisions, run_id)
-    return ResearchLogs(run_id, events, decisions, applied, hashes, started)
+    return ResearchLogs(run_id, events, decisions, applied, hashes, started, pending)
 
 
 def _check_actions(actions: list[Row], decisions: dict[str, Row], run_id: str) -> None:

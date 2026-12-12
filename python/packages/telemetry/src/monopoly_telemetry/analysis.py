@@ -290,6 +290,7 @@ def _summary(logs: ResearchLogs, kind: str, findings: list[Row]) -> Row:
         "kind": kind, "total_findings": len(findings), "review_required": sum(f["human_review_required"] for f in findings),
         "by_type": counts, "by_finding_type": counts, "by_severity": Counter(f["severity"] for f in findings),
         "source_sha256": logs.hashes,
+        "operator_stopped": "operator_stop.json" in logs.hashes, "unanswered_request": logs.pending,
     }
 
 
