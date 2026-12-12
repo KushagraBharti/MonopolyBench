@@ -97,19 +97,34 @@ def test_replay_links_legacy_and_flat_events_to_their_recorded_checkpoints(clien
     ]
     event = {"type": "LLM_DECISION_REQUESTED", "turn_index": 0, "seq": 0, "payload": {"decision_id": "a"}}
     append_jsonl(files.replay_steps_path, {"step_index": 0, "event": event, "event_seq": None})
+    append_jsonl(files.replay_steps_path, {"step_index": 1, **event, "seq": 1, "type": "LLM_DECISION_RESPONSE"})
+    append_jsonl(files.replay_steps_path, {"step_index": 3, "event_type": "CASH_CHANGED", "seq": 2, "turn_index": 0})
+    files.decision_index_path.write_text(json.dumps({"run_id": "run", "decisions": [
+        {"decision_id": "a", "event_seq_start": 1, "event_seq_end": 4},
+    ]}))
     append_jsonl(files.replay_steps_path, {"step_index": 4, **event, "seq": 4, "payload": {"decision_id": "b"}})
     append_jsonl(files.replay_steps_path, {"step_index": 5, "event_type": "GAME_ENDED", "turn_index": 0})
     append_jsonl(files.replay_flags_path, {"step_index": 0})
     append_jsonl(files.trace_findings_path, {"event_seq_start": 0, "event_seq_end": 4})
     data = client.get(view).json()
     assert data["flagged_steps"] == [0] and data["trace"][0]["event_seq_start"] == 0
-    assert [row["checkpoint"] for row in data["steps"]] == [start.name, later.name, terminal.name]
-    assert [row["event_seq"] for row in data["steps"]] == [0, 4, None]
-    assert data["steps"][0]["payload"] == {"decision_id": "a"}
+    first, response, cash, following, end = data["steps"]
+    assert [first["checkpoint"], following["checkpoint"], end["checkpoint"]] == [start.name, later.name, terminal.name]
+    assert [row["event_seq"] for row in data["steps"]] == [0, 1, 2, 4, None]
+    assert first["payload"] == {"decision_id": "a"}
+    assert cash["decision_id"] is None and cash["request_step"] == response["request_step"] == 0
+    assert "request_step" not in following
+    queued = client.post("/runs/run/review/queue", json={"event_seq": 0, "decision_id": "a"})
+    assert queued.json()["queue_item"]["event_seq"] == 0
+    assert client.post("/runs/run/review/queue", json={"event_seq": False}).status_code == 422
+    files.decision_index_path.write_text(json.dumps({"run_id": "other", "decisions": [
+        {"decision_id": "a", "event_seq_start": 1, "event_seq_end": 4},
+    ]}))
+    assert "request_step" not in client.get(view).json()["steps"][2]
     later.unlink()
     assert all("checkpoint" not in s for s in client.get(view).json()["steps"][:2])
     files.replay_steps_path.write_bytes(files.replay_steps_path.read_bytes() + b'{"step":')
-    assert len(client.get(view).json()["steps"]) == 3
+    assert len(client.get(view).json()["steps"]) == 5
     files.replay_steps_path.write_bytes(files.replay_steps_path.read_bytes() + b'\n')
     assert client.get(view).status_code == 409
     files.replay_steps_path.unlink()

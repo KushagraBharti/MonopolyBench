@@ -347,6 +347,7 @@ def _queue_item(files: RunFiles, queue_id: str, payload: dict[str, Any]) -> dict
         "origin": "manual",
         "run_id": files.run_id,
         "decision_id": payload.get("decision_id"),
+        **({"event_seq": payload["event_seq"]} if payload.get("event_seq") is not None else {}),
         "turn_index": payload.get("turn_index"),
         "player_id": payload.get("player_id"),
         "model_id": payload.get("model_id"),

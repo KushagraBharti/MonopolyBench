@@ -124,6 +124,7 @@ export const addReviewQueueItem = (
   body: {
     queue_item_id?: string;
     decision_id?: string | null;
+    event_seq?: number | null;
     turn_index?: number | null;
     player_id?: string | null;
     model_id?: string | null;
@@ -134,6 +135,12 @@ export const addReviewQueueItem = (
   }
 ): Promise<{ queue_item: ReviewQueueItem }> =>
   apiPost(`/runs/${encodeURIComponent(runId)}/review/queue`, body);
+
+export async function fetchReviewLabels(id: string, signal: AbortSignal) {
+  const data = await apiGet<{ run_id: string; labels: ReviewLabel[] }>(runPath(id) + '/review/labels', signal)
+  if (data.run_id !== id || !Array.isArray(data.labels)) throw new Error('Unexpected review history.')
+  return data.labels
+}
 
 export const saveReviewLabel = (
   runId: string,

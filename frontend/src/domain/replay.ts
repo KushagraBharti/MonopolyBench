@@ -14,14 +14,21 @@ export function decisionId(step?: Step) {
   return typeof id === 'string' ? id : undefined
 }
 
-export function selectedDecision({ item, finding, step }: Selection) {
+export function requestFor(view: ReplayView, step?: Step) {
+  const index = step?.request_step
+  if (index == null) return
+  const request = view.steps[index]?.step_index === index ? view.steps[index] : view.steps.find(s => s.step_index === index)
+  if (request?.event_type === 'LLM_DECISION_REQUESTED') return request
+}
+
+export function selectedDecision({ item, finding, step }: Selection, request?: Step) {
   const explicit = item?.decision_id ?? finding?.decision_id
   if (explicit) return explicit
   // A turn-only review can navigate to the first event as context. That
   // event's decision is unrelated unless the finding actually links it.
-  const seq = finding?.event_seq ?? finding?.event_seq_start
+  const seq = item?.event_seq ?? finding?.event_seq ?? finding?.event_seq_start
   if ((item || finding) && (seq == null || seq !== step?.event_seq)) return
-  return decisionId(step)
+  return decisionId(step) ?? decisionId(request)
 }
 
 export function checkpoint(snapshots: string[], step?: Step) {
@@ -52,13 +59,20 @@ export function locate(view: ReplayView, row: ReviewQueueItem | TraceFinding): S
     ? view.failures.find(f => linked(row, f)) ?? view.trace.find(f => linked(row, f))
     : row
   const item = queued ? row : view.queue.find(q => linked(q, row))
-  const seq = finding?.event_seq ?? finding?.event_seq_start
+  const seq = item?.event_seq ?? finding?.event_seq ?? finding?.event_seq_start
   const decision = row.decision_id ?? finding?.decision_id ?? item?.decision_id
   const turn = row.turn_index ?? finding?.turn_index ?? item?.turn_index
-  const step = (seq != null ? view.steps.find(s => s.event_seq === seq) : undefined)
+  const match = seq != null ? view.steps.find(s => s.event_seq === seq) : undefined
+  const recorded = decisionId(match) ?? decisionId(requestFor(view, match))
+  const step = (decision && recorded && recorded !== decision ? undefined : match)
     ?? (decision ? view.steps.find(s => decisionId(s) === decision) : undefined)
     ?? (turn != null ? view.steps.find(s => s.turn_index === turn) : undefined)
   return { step, item, finding }
+}
+
+export function reviewOrder(rows: ReviewQueueItem[]) {
+  const manual = rows.filter(row => row.origin === 'manual').reverse()
+  return [...manual, ...rows.filter(row => row.origin !== 'manual')]
 }
 
 export const modes = ['All', 'Important', 'Trace', 'Failures', 'Trades', 'Auctions', 'Bankruptcy', 'Model'] as const

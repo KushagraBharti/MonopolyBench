@@ -81,6 +81,40 @@ def _link_checkpoints(files: RunFiles, names: list[str], steps: list[dict[str, A
                     break
 
 
+def _link_resolutions(files: RunFiles, steps: list[dict[str, Any]]) -> None:
+    """Link effects to the recorded request without rewriting the original event."""
+    index = read_json_object(files.decision_index_path)
+    decisions = index.get("decisions")
+    if index.get("run_id") != files.run_id or not isinstance(decisions, list):
+        return
+    ranges = {
+        row["decision_id"]: (row["event_seq_start"], row["event_seq_end"])
+        for row in decisions if isinstance(row, dict) and isinstance(row.get("decision_id"), str)
+        and type(row.get("event_seq_start")) is int and type(row.get("event_seq_end")) is int
+    }
+    request = None
+    end = None
+    for step in steps:
+        seq = step["event_seq"]
+        key = step["decision_id"]
+        if step["event_type"] == "LLM_DECISION_REQUESTED":
+            # Applying one decision may emit the next request as its last event.
+            request = step if isinstance(key, str) and key in ranges else None
+            end = None
+            continue
+        if request is None:
+            continue
+        if end is None:
+            start, end = ranges[request["decision_id"]]
+            if step["event_type"] != "LLM_DECISION_RESPONSE" or key != request["decision_id"] or seq != start:
+                request = None
+                continue
+        if type(seq) is not int or seq > end or key not in (None, request["decision_id"]):
+            request = None
+            continue
+        step["request_step"] = request["step_index"]
+
+
 def _findings(path: Path) -> list[dict[str, Any]]:
     fields = ("finding_id", "finding_type", "severity", "decision_id", "turn_index", "player_id", "model_id",
               "event_seq", "event_seq_start", "event_seq_end", "summary")
@@ -91,12 +125,13 @@ def _findings(path: Path) -> list[dict[str, Any]]:
 def replay_view(files: RunFiles) -> dict[str, Any]:
     if any(path.is_symlink() for path in (
         files.replay_steps_path, files.replay_flags_path, files.replay_report_path, files.trace_findings_path,
-        files.failure_findings_path, files.review_queue_path, files.reviews_dir, files.review_labels_path,
+        files.failure_findings_path, files.review_queue_path, files.reviews_dir, files.review_labels_path, files.decision_index_path,
     )):
         raise ValueError("Expected a self-contained replay")
     steps = _steps(files.replay_steps_path)
     names = snapshot_names(files)
     _link_checkpoints(files, names, steps)
+    _link_resolutions(files, steps)
     labels = read_review_labels(files)
     flags = iter_jsonl_strict(files.replay_flags_path, allow_partial_tail=True)
     return {

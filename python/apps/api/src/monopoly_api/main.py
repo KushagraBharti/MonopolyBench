@@ -101,6 +101,7 @@ class ReviewLabelRequest(BaseModel):
 class ReviewQueueItemRequest(BaseModel):
     queue_item_id: str | None = None
     decision_id: str | None = None
+    event_seq: int | None = Field(default=None, ge=0, strict=True)
     turn_index: int | None = None
     player_id: str | None = None
     model_id: str | None = None

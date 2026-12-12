@@ -1,14 +1,16 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ReplayView } from '@contracts/replay'
-import type { ReviewQueueItem, ReviewSummary, StateSnapshot } from '@/net/contracts'
+import type { ReviewLabel, ReviewQueueItem, ReviewSummary, StateSnapshot } from '@/net/contracts'
 import { Board } from '@/components/board/Board'
 import { useDecisionBundle } from '@/components/panels/useDecisionBundle'
 import { LoadState } from '@/components/ui/LoadState'
 import { NeoBadge } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
 import { getPlayerColor } from '@/domain/monopoly/colors'
-import { checkpoint, filterSteps, locate, modes, neighbors, selectedDecision, type Mode, type Selection } from '@/domain/replay'
-import { addReviewQueueItem, fetchDiff, fetchReplayView, fetchRunSnapshot, saveReviewLabel } from '@/net/artifacts'
+import { getSpaceNameByKey } from '@/domain/monopoly/constants'
+import { describeDecision } from '@/domain/activity'
+import { checkpoint, filterSteps, locate, modes, neighbors, requestFor, reviewOrder, selectedDecision, type Mode, type Selection } from '@/domain/replay'
+import { addReviewQueueItem, fetchDiff, fetchReplayView, fetchReviewLabels, fetchRunSnapshot, saveReviewLabel } from '@/net/artifacts'
 import { useResource } from '@/net/useResource'
 import { readOnlyCloud } from '@/net/ws'
 
@@ -39,32 +41,49 @@ export function ReplayReviewPage() {
 
 function Replay({ view }: { view: ReplayView }) {
   const { run_id: id, steps, snapshots, report } = view
-  const [{ selection, tab }, navigate] = useState<{ selection: Selection; tab: Tab }>({
-    selection: { step: steps[0], snapshot: !steps.length ? snapshots[0] : undefined },
-    tab: /\/review\/?$/.test(location.pathname) ? 'Review' : 'Timeline',
+  const [{ selection, tab }, navigate] = useState<{ selection: Selection; tab: Tab }>(() => {
+    const key = new URLSearchParams(location.search).get('review')
+    const row = view.queue.find(q => q.queue_item_id === key)
+    return {
+      selection: row ? locate(view, row) : { step: steps[0], snapshot: !steps.length ? snapshots[0] : undefined },
+      tab: row || /\/review\/?$/.test(location.pathname) ? 'Review' : 'Timeline',
+    }
   })
   const select = useCallback((selection: Selection, tab?: Tab) => {
     navigate(current => ({ selection, tab: tab ?? current.tab }))
   }, [])
   const [mode, setMode] = useState<Mode>('All')
+  const [expanded, setExpanded] = useState(false)
   const panel = useRef<HTMLDivElement>(null)
-  const [queue, setQueue] = useState(view.queue)
+  const [queue, setQueue] = useState(() => reviewOrder(view.queue))
   const [summary, setSummary] = useState(view.summary)
   const [reviewer, setReviewer] = useState(storedReviewer)
-  const [labeled, setLabeled] = useState(() => new Set(view.labeled_items))
+  const prior = useResource(view.summary.label_count > 0 ? id : null, fetchReviewLabels)
+  const [saved, setSaved] = useState<ReviewLabel[]>([])
+  const labels = useMemo(() => {
+    const reviews = [...(prior.data ?? []), ...saved]
+    return [...new Map(reviews.map(review => [review.label_id, review])).values()].reverse()
+  }, [prior.data, saved])
+  const labeled = useMemo(() => new Set([...(view.labeled_items ?? []), ...labels.map(l => l.queue_item_id)]), [view, labels])
   const [adding, setAdding] = useState(false)
   const pendingQueue = useRef<{ decision: string; id: string } | null>(null)
   const [queueError, setQueueError] = useState('')
   const { step, item, finding } = selection
-  const decision = selectedDecision(selection)
-  const actor = step?.payload?.player_id ?? step?.actor?.player_id
-  const player = item?.player_id ?? finding?.player_id ?? (typeof actor === 'string' ? actor : null)
-  const name = selection.snapshot ?? checkpoint(snapshots, step)
+  const request = requestFor(view, step)
+  const decision = selectedDecision(selection, request)
+  const queued = decision && queue.find(q => q.origin === 'manual' && q.decision_id === decision)
+  const actor = request?.payload?.player_id ?? step?.payload?.player_id ?? step?.actor?.player_id
+  const player = typeof actor === 'string' ? actor : item?.player_id ?? finding?.player_id
+  const name = selection.snapshot ?? step?.checkpoint ?? request?.checkpoint ?? checkpoint(snapshots, step)
   const read = useCallback((key: string, signal: AbortSignal) => fetchRunSnapshot(id, key, signal), [id])
   const snapshot = useResource(name ?? null, read)
   const board = snapshot.data ?? snapshot.previous?.data
   const boardName = snapshot.previous?.key ?? name
-  const checkpointOnly = selection.snapshot || (board && board.turn_index !== step?.turn_index)
+  const boardTiming = snapshot.loading ? 'Loading checkpoint…' : selection.snapshot ? 'Manual checkpoint'
+    : board?.phase === 'GAME_OVER' ? 'Final board' : board && board.turn_index !== step?.turn_index ? 'Earlier checkpoint'
+    : board?.phase === 'START_TURN' ? 'Start of turn'
+    : board?.phase === 'AWAITING_DECISION' ? (request?.checkpoint || step?.checkpoint ? 'Before decision' : 'First saved decision')
+    : 'Saved checkpoint'
   const rows = useMemo(() => filterSteps(view, mode), [view, mode])
   const { prev, next, at } = neighbors(rows, step)
   const status = String(report.status ?? 'unverified')
@@ -84,9 +103,21 @@ function Replay({ view }: { view: ReplayView }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [prev, next, select])
 
-  useEffect(() => {
-    if (panel.current) panel.current.scrollTop = 0
+  useLayoutEffect(() => {
+    if (panel.current && tab !== 'Timeline') panel.current.scrollTop = 0
+    if (tab === 'Review' && item && panel.current) {
+      panel.current.focus({ preventScroll: true })
+      const section = panel.current.parentElement
+      if (section && section.getBoundingClientRect().top < 0) section.scrollIntoView({ block: 'start' })
+    }
   }, [tab, item, mode])
+
+  useEffect(() => {
+    const url = new URL(location.href)
+    if (item) url.searchParams.set('review', item.queue_item_id)
+    else url.searchParams.delete('review')
+    if (url.href !== location.href) history.replaceState(null, '', url)
+  }, [item])
 
   async function enqueue() {
     if (!decision || adding) return
@@ -96,7 +127,7 @@ function Replay({ view }: { view: ReplayView }) {
       if (pendingQueue.current?.decision !== decision) pendingQueue.current = { decision, id: 'review-' + crypto.randomUUID() }
       const { queue_item } = await addReviewQueueItem(id, {
         queue_item_id: pendingQueue.current.id,
-        decision_id: decision, turn_index: step?.turn_index, player_id: player,
+        decision_id: decision, event_seq: step?.event_seq, turn_index: request?.turn_index ?? step?.turn_index, player_id: player,
         model_id: finding?.model_id, reviewer_id: reviewer, suggested_labels: ['user_selected_decision'],
       })
       pendingQueue.current = null
@@ -116,14 +147,16 @@ function Replay({ view }: { view: ReplayView }) {
       <div className="font-mono text-xs font-bold uppercase tracking-widest">Turn {board?.turn_index ?? '–'}</div>
       <h1 className="my-1 text-[clamp(1.8rem,4.5vw,4.5rem)] leading-none font-black uppercase">Replay</h1>
       <div role="status" className="inline-block border-2 border-black bg-neo-yellow px-3 py-1 text-[11px] font-black uppercase shadow-neo-sm">
-        {snapshot.loading ? 'Loading checkpoint…' : selection.snapshot ? 'Manual checkpoint'
-          : checkpointOnly ? 'Earlier checkpoint' : step ? 'Step #' + step.step_index : 'No event'}
+        {boardTiming}
       </div>
     </div>
   )
   return (
     <main className="grid min-h-dvh min-w-0 bg-neo-bg text-xs lg:h-dvh lg:grid-cols-[clamp(14rem,19vw,20rem)_1fr_clamp(23rem,31vw,32rem)] lg:grid-rows-[auto_minmax(0,1fr)]">
       <header className="min-w-0 border-b-2 border-black bg-white p-3 lg:border-r-2 lg:p-4">
+        <a className="sr-only focus:not-sr-only focus:underline" href={tab === 'Review' ? '#review-queue' : '#replay-panel'}>
+          {tab === 'Review' ? 'Skip to review queue' : 'Skip to replay details'}
+        </a>
         <div className="flex items-center justify-between gap-2">
           <a href="/" className="text-base font-black uppercase">Monopoly<span className="text-neo-pink">Bench</span></a>
           <NeoBadge variant={status === 'passed' ? 'success' : status === 'failed' ? 'error' : 'neutral'}>{status}</NeoBadge>
@@ -142,7 +175,8 @@ function Replay({ view }: { view: ReplayView }) {
             label={'Saved board ' + boardName} centerContent={replayLabel}
             spaces={board.board} players={board.players}
             activePlayerId={snapshot.loading ? null : board.active_player_id} phase={board.phase}
-            highlightState={{ eventHighlight: typeof space === 'number' && !checkpointOnly && !snapshot.loading ? [space] : null }}
+            highlightState={{ eventHighlight: typeof space === 'number' && !selection.snapshot && !snapshot.loading
+              && board.turn_index === step?.turn_index ? [space] : null }}
           />
         ) : (
           <div className="grid aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] place-items-center">
@@ -151,21 +185,24 @@ function Replay({ view }: { view: ReplayView }) {
         )}
       </section>
 
-      <section className="min-w-0 border-black bg-white lg:col-start-1 lg:row-start-2 lg:overflow-y-auto lg:border-r-2 brutal-scroll">
-        <div className="space-y-2 p-3 lg:p-4">
-          <div className="flex items-center justify-between">
+      <section className="min-w-0 border-black bg-white max-lg:border-t-2 lg:col-start-1 lg:row-start-2 lg:overflow-y-auto lg:border-r-2 brutal-scroll">
+        <div className="flex flex-col gap-2 p-3 lg:p-4">
+          <div className={cn('flex items-center justify-between', !expanded && 'max-lg:hidden')}>
             <h2 className={heading}>Step through</h2>
             <span className="font-mono text-[11px]">{rows.length.toLocaleString('en-US')} events</span>
           </div>
-          <div className="grid grid-cols-4 gap-1 lg:grid-cols-2">
+          <div className={cn('grid grid-cols-4 gap-1 lg:grid-cols-2', !expanded && 'max-lg:hidden')}>
             {modes.map(m => <button key={m} className={toggle} aria-pressed={m === mode} onClick={() => setMode(m)}>{m}</button>)}
           </div>
-          <div className="grid grid-cols-2 gap-2 pb-1">
+          <div className="grid grid-cols-[1fr_1fr_auto] gap-2 pb-1 max-lg:order-first lg:grid-cols-2">
             <button className={button} disabled={!prev} aria-keyshortcuts="ArrowLeft" onClick={() => select({ step: prev })}>Prev</button>
             <button className={cn(button, 'brutal-btn-primary')} disabled={!next} aria-keyshortcuts="ArrowRight" onClick={() => select({ step: next })}>Next</button>
+            <button className={cn(toggle, 'px-3 lg:hidden')} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? 'Hide controls' : 'Filters & seats'}
+            </button>
           </div>
           {steps.length > 0 && (
-            <form className="flex items-center gap-2" onSubmit={e => {
+            <form className={cn('flex items-center gap-2', !expanded && 'max-lg:hidden')} onSubmit={e => {
               e.preventDefault()
               const input = e.currentTarget.elements.namedItem('step') as HTMLInputElement
               const target = steps.find(s => s.step_index === input.valueAsNumber)
@@ -184,8 +221,8 @@ function Replay({ view }: { view: ReplayView }) {
               <button className={cn(toggle, 'px-3')}>Jump</button>
             </form>
           )}
-          <label className={cn(heading, 'block')}>
-            {selection.snapshot ? 'Manual checkpoint' : step?.checkpoint ? 'Linked checkpoint' : 'Turn checkpoint'}
+          <label className={cn(heading, 'block', !expanded && 'max-lg:hidden')}>
+            {selection.snapshot ? 'Manual checkpoint' : request?.checkpoint || step?.checkpoint ? 'Linked checkpoint' : 'Turn checkpoint'}
             <select className={cn(field, 'mt-1')} value={name ?? ''} disabled={!snapshots.length}
               onChange={e => select({ ...selection, snapshot: e.target.value || undefined })}>
               {!name && <option value="">No checkpoint</option>}
@@ -194,23 +231,23 @@ function Replay({ view }: { view: ReplayView }) {
           </label>
           {selection.snapshot && step && <button className="underline" onClick={() => select({ ...selection, snapshot: undefined })}>Follow selected step</button>}
         </div>
-        <div aria-busy={snapshot.loading} className={snapshot.loading ? 'opacity-50' : undefined}>
+        <div aria-busy={snapshot.loading} className={cn(snapshot.loading && 'opacity-50', !expanded && 'max-lg:hidden')}>
           <Seats snapshot={board} />
         </div>
       </section>
 
-      <section className="flex min-h-0 min-w-0 flex-col border-t-2 border-black bg-white lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:border-t-0 lg:border-l-2">
+      <section className="flex min-h-dvh min-w-0 flex-col border-t-2 border-black bg-white lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:min-h-0 lg:border-t-0 lg:border-l-2">
         <header className="border-b-2 border-black bg-neo-bg p-3">
           <div className="mb-2 flex items-center justify-between gap-2" aria-live="polite">
             <b className="break-words">{step?.event_type.replaceAll('_', ' ') ?? 'No replay step'}</b>
-            <span className="shrink-0 font-mono">#{step?.step_index ?? '–'}</span>
+            <span className="shrink-0 font-mono">Turn {step?.turn_index ?? '–'} · #{step?.step_index ?? '–'}</span>
           </div>
           <div className="grid grid-cols-[1.1fr_1.1fr_1fr_1.1fr_.7fr] gap-1">
             {tabs.map(t => <button key={t} className={cn(toggle, 'bg-white')} aria-pressed={tab === t} onClick={() => select(selection, t)}>{t}</button>)}
           </div>
           {queueError && <p role="alert" className="mt-2">{queueError}</p>}
         </header>
-        <div ref={panel} className="min-h-0 flex-1 p-3 [overflow-wrap:anywhere] lg:overflow-y-auto brutal-scroll">
+        <div ref={panel} id="replay-panel" tabIndex={-1} className="min-h-0 flex-1 p-3 [overflow-wrap:anywhere] lg:overflow-y-auto brutal-scroll">
           {tab === 'Timeline' && (
             <Page key={mode} rows={rows} anchor={Math.min(at, rows.length - 1)} empty="No events match this filter.">
               {s => <button className={row} aria-pressed={s === step} onClick={() => select({ step: s })}>
@@ -233,31 +270,46 @@ function Replay({ view }: { view: ReplayView }) {
             </Page>
           )}
           <div hidden={tab !== 'Review'}>
+            {item && <section className="mb-3 space-y-1 border-l-4 border-neo-yellow pl-2">
+              <h2 className={heading}>{item.reason_for_review?.replaceAll('_', ' ')}</h2>
+              {finding?.summary && <p>{finding.summary}</p>}
+              {step && <details><summary className="cursor-pointer font-bold">Event #{step.step_index} · {step.event_type.replaceAll('_', ' ')}</summary>
+                <Json title="Recorded payload" data={step.payload} />
+              </details>}
+              {decision && <button className="py-1 font-bold underline" onClick={() => select(selection, 'Decision')}>
+                Inspect decision {decision.split('-dec-').at(-1)}
+              </button>}
+            </section>}
+            <LoadState {...prior} label="review history" />
+            <ReviewHistory labels={labels.filter(l => (l.queue_item_id ?? null) === (item?.queue_item_id ?? null))} />
             {readOnlyCloud ? <p className="mb-3 font-bold">Read-only archive</p> : (
-              <LabelForm key={item?.queue_item_id ?? 'run'} id={id} reviewer={reviewer} setReviewer={setReviewer}
-                item={item} onSaved={result => {
+              <LabelForm id={id} reviewer={reviewer} setReviewer={setReviewer} hasHistory={labels.some(l => (l.queue_item_id ?? null) === (item?.queue_item_id ?? null))}
+                item={item} onSaved={(result, label) => {
                   setSummary(current => result.label_count >= current.label_count ? result : current)
-                  if (item) setLabeled(current => new Set(current).add(item.queue_item_id))
+                  setSaved(current => [...current, label])
                 }} />
             )}
             {tab === 'Review' && <>
-              <h2 className={cn(heading, 'my-2')}>Queue ({queue.length}) · {summary.gold_label_count ?? 0} gold labels</h2>
+              <h2 id="review-queue" tabIndex={-1} className={cn(heading, 'my-2')}>Queue ({queue.length}) · {summary.gold_label_count ?? 0} gold labels</h2>
               <Page rows={queue} empty="No queued reviews." anchor={item ? queue.indexOf(item) : 0}>
                 {q => <button className={row} aria-pressed={q === item} onClick={() => select(locate(view, q))}>
-                  <span><b className="uppercase">{q.reason_for_review?.replaceAll('_', ' ') ?? q.queue_item_id}</b>
+                  <span><b className="uppercase">{q.origin === 'manual' && q.decision_id ? 'Decision ' + q.decision_id.split('-dec-').at(-1)
+                    : q.reason_for_review?.replaceAll('_', ' ') ?? q.queue_item_id}</b>
                     <span className="block font-mono text-[11px]">Turn {q.turn_index ?? '–'} · {q.player_id ?? '–'} · {labeled.has(q.queue_item_id) ? 'labeled' : q.status ?? 'unreviewed'}</span>
                   </span>
-                  <span className="font-mono text-[11px]">{q.queue_item_id}</span>
+                  <span className="min-w-0 max-w-[45%] truncate font-mono text-[11px]" title={q.queue_item_id}>{q.queue_item_id}</span>
                 </button>}
               </Page>
             </>}
           </div>
           {tab === 'Decision' && <div className="space-y-3">
-            {decision && !readOnlyCloud && <button className={cn(button, 'w-full')} onClick={enqueue} disabled={adding}>
+            {queued ? <button className={cn(button, 'w-full')} onClick={() => select(locate(view, queued), 'Review')}>
+              View queued decision
+            </button> : decision && !readOnlyCloud && <button className={cn(button, 'w-full')} onClick={enqueue} disabled={adding}>
               {adding ? 'Adding…' : 'Queue selected decision'}
             </button>}
             <p className="font-bold">{snapshot.data?.players.find(p => p.player_id === player)?.name ?? player ?? 'System'}</p>
-            {step && <Json title="Selected event" data={step} />}
+            {step && <details><summary className="cursor-pointer font-bold">Selected event #{step.step_index}</summary><Json title="Event" data={step} /></details>}
             {decision ? <Decision id={id} decision={decision} /> : <p>No decision linked to this event.</p>}
           </div>}
           {tab === 'Diff' && <Diff view={view} />}
@@ -327,48 +379,64 @@ function Page<T>({ rows, anchor = 0, empty, children }: {
   )
 }
 
-function LabelForm({ id, item, reviewer, setReviewer, onSaved }: {
-  id: string; item?: ReviewQueueItem; reviewer: string
-  setReviewer: (id: string) => void; onSaved: (summary: ReviewSummary) => void
+function ReviewHistory({ labels }: { labels: ReviewLabel[] }) {
+  if (!labels.length) return null
+  return (
+    <section className="mb-3 space-y-2">
+      <h2 className={heading}>Saved reviews ({labels.length})</h2>
+      {labels.map(label => (
+        <article key={label.label_id} className="rounded-[2px] border border-black/20 bg-neo-yellow/20 p-2">
+          <b>{label.selected_labels.join(', ')}</b>
+          {label.notes && <p className="my-1 whitespace-pre-wrap">{label.notes}</p>}
+          <span className="font-mono text-[10px]">{label.reviewer_id} · {label.reviewed_at}</span>
+        </article>
+      ))}
+    </section>
+  )
+}
+
+type Draft = { labels: string; notes: string; receipt?: string; saving?: boolean; message?: string }
+
+function LabelForm({ id, item, reviewer, setReviewer, onSaved, hasHistory }: {
+  id: string; item?: ReviewQueueItem; reviewer: string; hasHistory: boolean
+  setReviewer: (id: string) => void; onSaved: (summary: ReviewSummary, label: ReviewLabel) => void
 }) {
-  const [labels, setLabels] = useState(item?.suggested_labels?.join(', ') ?? '')
-  const [notes, setNotes] = useState('')
-  const receipt = useRef<string | null>(null)
-  const [saving, setSaving] = useState(false)
-  const [message, setMessage] = useState('')
+  // A reviewer can visit another event or item to check evidence before submitting.
+  const [drafts, setDrafts] = useState(() => new Map<string | undefined, Draft>())
+  const key = item?.queue_item_id
+  const draft = drafts.get(key) ?? { labels: item?.suggested_labels?.join(', ') ?? '', notes: '' }
+  const { labels, notes, saving, message } = draft
   const selected = [...new Set(labels.split(',').map(v => v.trim()).filter(Boolean))]
+  function update(next: Draft) {
+    setDrafts(current => new Map(current).set(key, next))
+  }
   async function save() {
-    if (saving || !selected.length) return
-    setSaving(true)
-    setMessage('')
+    if (saving || !selected.length || !reviewer.trim()) return
+    const receipt = draft.receipt ?? 'review_label_' + crypto.randomUUID()
+    update({ labels, notes, receipt, saving: true })
     try {
-      receipt.current ??= 'review_label_' + crypto.randomUUID()
-      const { summary } = await saveReviewLabel(id, {
-        label_id: receipt.current,
-        reviewer_id: reviewer.trim(), queue_item_id: item?.queue_item_id,
-        selected_labels: selected, notes, evidence_references: item ? [{ queue_item_id: item.queue_item_id }] : [],
+      const { summary, label } = await saveReviewLabel(id, {
+        label_id: receipt, reviewer_id: reviewer.trim(), queue_item_id: key,
+        selected_labels: selected, notes, evidence_references: item ? [{ queue_item_id: key }] : [],
       })
-      receipt.current = null
-      onSaved(summary)
+      onSaved(summary, label)
       try { localStorage.setItem(reviewerKey, reviewer.trim()) } catch { /* Storage is optional. */ }
-      setNotes('')
-      setLabels('')
-      setMessage('Review label saved.')
+      update({ labels: '', notes: '', message: 'Review label saved.' })
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : 'Could not save. Check the run before retrying.')
-    } finally {
-      setSaving(false)
+      update({ labels, notes, receipt, message: err instanceof Error ? err.message : 'Could not save. Check the run before retrying.' })
     }
   }
   return (
-    <details open={Boolean(item)} className="rounded-[2px] border border-black bg-neo-bg p-3">
-      <summary className="cursor-pointer font-black uppercase">{item ? 'Label ' + item.queue_item_id + ' · Turn ' + (item.turn_index ?? '–') : 'Label the whole run'}</summary>
-      <form className="mt-3 space-y-2" onChange={() => { receipt.current = null; setMessage('') }}
-        onSubmit={e => { e.preventDefault(); void save() }}>
+    <details key={key ?? 'run'} open={Boolean(item)} className="rounded-[2px] border border-black bg-neo-bg p-3">
+      <summary className="cursor-pointer font-black uppercase">{hasHistory ? 'Add another label' : item ? 'Label ' + key + ' · Turn ' + (item.turn_index ?? '–') : 'Label the whole run'}</summary>
+      <form className="mt-3 space-y-2" onSubmit={e => { e.preventDefault(); void save() }}>
         <fieldset disabled={saving} className="space-y-2">
-          <label className={cn(heading, 'block')}>Reviewer<input className={field} value={reviewer} required onChange={e => setReviewer(e.target.value)} /></label>
-          <label className={cn(heading, 'block')}>Labels, separated by commas<input className={field} value={labels} required onChange={e => setLabels(e.target.value)} /></label>
-          <label className={cn(heading, 'block')}>Review notes<textarea className={field} rows={2} value={notes} onChange={e => setNotes(e.target.value)} /></label>
+          <label className={cn(heading, 'block')}>Reviewer<input className={field} value={reviewer} required onChange={e => {
+            setReviewer(e.target.value)
+            update({ labels, notes })
+          }} /></label>
+          <label className={cn(heading, 'block')}>Labels, separated by commas<input className={field} value={labels} required onChange={e => update({ notes, labels: e.target.value })} /></label>
+          <label className={cn(heading, 'block')}>Review notes<textarea className={field} rows={2} value={notes} onChange={e => update({ labels, notes: e.target.value })} /></label>
           <button className={cn(button, 'brutal-btn-primary')} disabled={!selected.length || !reviewer.trim()}>{saving ? 'Saving…' : 'Save label'}</button>
         </fieldset>
         {message && <p role="status" className="font-bold">{message}</p>}
@@ -377,10 +445,45 @@ function LabelForm({ id, item, reviewer, setReviewer, onSaved }: {
   )
 }
 
+function Move({ title, action }: { title: string; action: unknown }) {
+  if (action == null) return null
+  const data = typeof action === 'object' ? action as Record<string, unknown> : {}
+  const name = data.action ?? data.name
+  const args = data.args ?? data.arguments ?? action
+  const plan = typeof args === 'object' && Object.keys(args).length === 1 && 'build_plan' in args && args.build_plan
+  return (
+    <div className="min-w-0">
+      <h3 className={heading}>{title}</h3>
+      {typeof name === 'string' && <p className="font-mono font-bold">{name}</p>}
+      {Array.isArray(plan) && plan.every(p => typeof p?.space_key === 'string' && typeof p.count === 'number' && typeof p.kind === 'string')
+        ? <ol className="mt-1 list-inside list-decimal rounded-[2px] bg-black/5 p-2 font-mono text-[11px]">
+          {plan.map((p, i) => <li key={i}>{getSpaceNameByKey(p.space_key)} · {p.kind} × {p.count}</li>)}
+        </ol>
+        : <pre tabIndex={0} className="mt-1 max-h-44 overflow-y-auto whitespace-pre-wrap rounded-[2px] bg-black/5 p-2 font-mono text-[11px] brutal-scroll">
+          {JSON.stringify(args, null, 2)}
+        </pre>}
+    </div>
+  )
+}
+
 function Decision({ id, decision }: { id: string; decision: string }) {
   const { bundle, error, refresh, loading } = useDecisionBundle(id, decision)
-  return bundle ? <Json title="Decision bundle" data={bundle} />
-    : <LoadState error={error} retry={refresh} loading={loading} label="decision" />
+  if (!bundle) return <LoadState error={error} retry={refresh} loading={loading} label="decision" />
+  const view = describeDecision(bundle, null)
+  return <>
+    <div className="space-y-2 border-l-4 border-neo-yellow pl-2">
+      <p className="font-bold">{view.outcome}</p>
+      {view.finalAction && <Move title="Applied action" action={bundle.final_action} />}
+    </div>
+    {view.attempts.map(({ record, label, index, errors }) => (
+      <section key={index} className="space-y-1 rounded-[2px] border border-black/20 p-2">
+        <b>{label}</b>
+        {errors.map((error, i) => <p key={i} className="font-bold text-red-800">{error}</p>)}
+        <Move title="Proposed action" action={record.tool_action ?? record.parsed_tool_calls ?? record.parsed_tool_call} />
+      </section>
+    ))}
+    <Json title="Decision bundle" data={bundle} />
+  </>
 }
 
 function Diff({ view }: { view: ReplayView }) {

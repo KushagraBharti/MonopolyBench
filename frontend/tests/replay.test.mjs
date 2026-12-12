@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { checkpoint, filterSteps, locate, neighbors, selectedDecision } from '../src/domain/replay.ts'
+import { checkpoint, filterSteps, locate, neighbors, requestFor, reviewOrder, selectedDecision } from '../src/domain/replay.ts'
 
 test('a repeated legacy finding ID still opens the right queued evidence and decision checkpoint', () => {
   const steps = [
@@ -32,4 +32,16 @@ test('a repeated legacy finding ID still opens the right queued evidence and dec
   assert.equal(neighbors(filtered, steps[1]).next, steps[2])
   assert.equal(neighbors(filtered, steps[1]).prev, steps[0])
   assert.deepEqual(filterSteps(view, 'Failures'), [])
+})
+
+test('a manual review reopens the emitted effect with its recorded request, even after a sparse replay reload', () => {
+  const request = { step_index: 5, event_type: 'LLM_DECISION_REQUESTED', event_seq: 8, decision_id: 'd' }
+  const cash = { step_index: 9, event_type: 'CASH_CHANGED', event_seq: 12, request_step: 5 }
+  const view = { steps: [request, cash], queue: [], failures: [], trace: [] }
+  const row = { origin: 'manual', queue_item_id: 'q', event_seq: 12, decision_id: 'd' }
+  assert.equal(locate(view, row).step, cash)
+  assert.equal(requestFor(view, cash), request)
+  assert.equal(selectedDecision({ step: cash }, request), 'd')
+  const later = { ...row, queue_item_id: 'q2' }
+  assert.deepEqual(reviewOrder([{}, row, later]), [later, row, {}])
 })

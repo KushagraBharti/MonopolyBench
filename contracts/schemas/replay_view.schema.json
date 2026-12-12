@@ -26,6 +26,7 @@
       "required": ["step_index", "event_type", "turn_index", "event_seq", "actor", "payload", "decision_id"],
       "properties": {
         "step_index": { "type": "integer", "minimum": 0 },
+        "request_step": { "type": "integer", "minimum": 0, "description": "Index of the request whose recorded resolution emitted this event." },
         "event_type": { "type": "string" },
         "turn_index": { "type": ["integer", "null"], "minimum": 0 },
         "event_seq": { "type": ["integer", "null"], "minimum": 0 },

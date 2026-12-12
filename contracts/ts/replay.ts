@@ -5,7 +5,7 @@ export interface ReplayView {
   schema_version: "v1";
   replay_view_version: "replay_view_v1";
   run_id: string;
-  steps: (ReplayStep & { checkpoint?: string; ts_ms?: number | null })[];
+  steps: (ReplayStep & { checkpoint?: string; request_step?: number; ts_ms?: number | null })[];
   snapshots: string[];
   flagged_steps: number[];
   trace: TraceFinding[];
