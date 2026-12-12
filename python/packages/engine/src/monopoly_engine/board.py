@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -10,15 +9,12 @@ from .models import SpaceState
 
 
 def _resolve_repo_root() -> Path:
-    start = Path(__file__).resolve()
-    current = start if start.is_dir() else start.parent
-    for parent in [current, *current.parents]:
+    for parent in Path(__file__).resolve().parents:
         if (parent / "contracts").is_dir():
             return parent
     raise RuntimeError("Repo root not found (expected a contracts/ directory).")
 
 
-@lru_cache(maxsize=1)
 def _load_board_spec() -> dict[str, Any]:
     board_path = _resolve_repo_root() / "contracts" / "data" / "board.json"
     spec = json.loads(board_path.read_text(encoding="utf-8"))

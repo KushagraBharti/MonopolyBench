@@ -2,16 +2,58 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 import time
 from typing import Any
 
-from monopoly_telemetry import RunFiles
+from monopoly_telemetry import RunFiles, write_usage_artifacts
 
-from .decision_resolver import SharedDecisionResolver
+from .decision_resolver import DecisionResolutionOutcome, SharedDecisionResolver
 from .fixture_validation import validate_fixture_action
+from .micro_scenarios import require_valid_reference, validate_micro_scenario
 from .player_config import PlayerConfig
 from .prompting import PromptMemory, build_space_key_by_index
+
+
+@contextmanager
+def record_micro_run(files: RunFiles, scenario: dict[str, Any]) -> Iterator[None]:
+    """Retain received charges even on cancellation, scoring or client-close failure."""
+    files.write_json_artifact(files.run_dir / "scenario.json", scenario)
+    files.write_snapshot(scenario["decision_point"]["state"])
+    try:
+        yield
+    except (Exception, asyncio.CancelledError) as exc:
+        files.write_json_artifact(files.run_dir / "failure.json", {
+            "run_id": files.run_id, "error": str(exc) or type(exc).__name__, "complete": False,
+        })
+        raise
+    finally:
+        if files.decisions_path.exists():
+            write_usage_artifacts(files)
+
+
+async def resolve_micro_decision(
+    decision: dict[str, Any], player: PlayerConfig, client: Any, files: RunFiles,
+) -> tuple[DecisionResolutionOutcome, dict[str, Any]]:
+    space_keys = build_space_key_by_index()
+    resolver = SharedDecisionResolver(
+        rules_validator=validate_fixture_action, openrouter=client, run_files=files,
+        prompt_memory=PromptMemory(space_key_by_index=space_keys), space_key_by_index=space_keys,
+    )
+
+    async def log_writer(entry: dict[str, Any]) -> None:
+        files.write_decision(entry)
+
+    outcome = await resolver.resolve_decision(decision=decision, player_config=player, log_writer=log_writer)
+    resolved = resolver.build_decision_log_entry(
+        decision=decision, player_config=player, phase="decision_resolved",
+        action=outcome.action, attempts=outcome.attempts, retry_used=outcome.retry_used,
+        fallback_used=outcome.fallback_used, fallback_reason=outcome.fallback_reason,
+        applied=False, sequence_meta=outcome.sequence_meta,
+    )
+    files.write_decision(resolved)
+    return outcome, resolved
 
 
 class MicroRunner:
@@ -29,15 +71,6 @@ class MicroRunner:
         self._run_id = run_id
         self._openrouter = openrouter
         self._run_files = run_files
-        self._space_key_by_index = build_space_key_by_index()
-        self._prompt_memory = PromptMemory(space_key_by_index=self._space_key_by_index)
-        self._resolver = SharedDecisionResolver(
-            rules_validator=validate_fixture_action,
-            openrouter=openrouter,
-            run_files=run_files,
-            prompt_memory=self._prompt_memory,
-            space_key_by_index=self._space_key_by_index,
-        )
 
     def prepare_scenario(self) -> dict[str, Any]:
         scenario = copy.deepcopy(self._scenario)
@@ -48,24 +81,18 @@ class MicroRunner:
         return scenario
 
     async def run(self) -> dict[str, Any]:
+        validate_micro_scenario(self._scenario)
+        require_valid_reference(self._scenario)
         scenario = self.prepare_scenario()
         decision = scenario["decision_point"]
 
-        self._run_files.run_dir.mkdir(parents=True, exist_ok=True)
-        (self._run_files.run_dir / "scenario.json").write_text(
-            json.dumps(scenario, separators=(",", ":"), ensure_ascii=True),
-            encoding="utf-8",
-        )
-        self._run_files.write_snapshot(decision["state"])
-
-        async def log_writer(entry: dict[str, Any]) -> None:
-            self._run_files.write_decision(entry)
-
-        outcome = await self._resolver.resolve_decision(
-            decision=decision,
-            player_config=self._player_config,
-            log_writer=log_writer,
-        )
+        if self._player_config.player_id != decision["player_id"] or self._run_files.run_id != self._run_id:
+            raise ValueError("Micro player and run IDs must match the scenario and artifact directory")
+        files = self._run_files
+        if files.run_dir.exists() and any(path.is_file() for path in files.run_dir.rglob("*")):
+            raise FileExistsError(f"Micro run already exists: {files.run_dir}")
+        with record_micro_run(files, scenario):
+            outcome, resolved_entry = await resolve_micro_decision(decision, self._player_config, self._openrouter, files)
         self._run_files.write_action(
             {
                 "decision_id": decision["decision_id"],
@@ -76,19 +103,6 @@ class MicroRunner:
                 "decision_meta": outcome.decision_meta,
             }
         )
-        resolved_entry = self._resolver.build_decision_log_entry(
-            decision=decision,
-            player_config=self._player_config,
-            phase="decision_resolved",
-            action=outcome.action,
-            attempts=outcome.attempts,
-            retry_used=outcome.retry_used,
-            fallback_used=outcome.fallback_used,
-            fallback_reason=outcome.fallback_reason,
-            applied=False,
-            sequence_meta=outcome.sequence_meta,
-        )
-        self._run_files.write_decision(resolved_entry)
 
         summary = {
             "run_id": self._run_id,

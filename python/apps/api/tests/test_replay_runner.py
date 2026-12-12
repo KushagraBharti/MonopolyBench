@@ -1,261 +1,113 @@
 import asyncio
 import json
-from typing import Any, Callable
 
-from monopoly_arena import OpenRouterResult
+from runner_scripts import Script, engine, runner, tool, validator
+
+from monopoly_api.action_validation import validate_action_payload
 from monopoly_arena.replay_verification import write_replay_verification_artifacts
-from monopoly_engine import canonical_event_lines, load_jsonl, replay_actions
+from monopoly_engine import load_jsonl
 from monopoly_telemetry import init_run_files
 
-from monopoly_api.llm_runner import LlmRunner
-from monopoly_api.player_config import PlayerConfig, derive_model_display_name, DEFAULT_SYSTEM_PROMPT
+
+def _play_turn(tmp_path, router):
+    """Compare live artifacts to a fresh engine, including the legal menu before each action."""
+    files = init_run_files(tmp_path / "runs", "game")
+    live = runner(files, router)
+    initial = live.get_snapshot()
+    state_schema = validator("state")
+    state_schema.validate(initial)
+    assert initial["active_player_id"] == "p1" and initial["turn_index"] == 0
+    assert initial["run_id"] == files.run_id and initial["phase"] == "START_TURN"
+    assert [s["index"] for s in initial["board"]] == list(range(40))
+    assert all(s["kind"] and s["name"] for s in initial["board"])
+    asyncio.run(live.run())
+
+    events = load_jsonl(files.events_path)
+    assert len({e["event_id"] for e in events}) == len(events)
+    event_schema, decision_schema = validator("event"), validator("decision")
+    for index, event in enumerate(events):
+        event_schema.validate(event)
+        assert event["seq"] == index and event["run_id"] == files.run_id
+    assert events[2]["payload"] == {"d1": 3, "d2": 6, "is_double": False}
+    assert events[3]["payload"] == {"from": 0, "to": 9, "passed_go": False}
+
+    replay = engine()
+    replayed = []
+    for row in load_jsonl(files.actions_path):
+        _, before, decision, _ = replay.advance_until_decision()
+        decision_schema.validate(decision)
+        assert decision["decision_id"] == row["decision_id"]
+        assert validate_action_payload(row["action"]) == (True, [])
+        assert row["decision_meta"] == {"valid": True, "error": None}
+        _, after, _, _ = replay.apply_action(row["action"], decision_meta=row["decision_meta"])
+        replayed.extend(before + after)
+    assert replay.is_game_over() and replayed == events
+    final = live.get_snapshot()
+    state_schema.validate(final)
+    assert replay.get_snapshot() == final
+    return files, events, final
 
 
-def _make_player(player_id: str, name: str) -> PlayerConfig:
-    model_id = "openai/gpt-oss-120b"
-    return PlayerConfig(
-        player_id=player_id,
-        name=name,
-        openrouter_model_id=model_id,
-        model_display_name=derive_model_display_name(model_id),
-        system_prompt=DEFAULT_SYSTEM_PROMPT,
-        reasoning=None,
-    )
+def test_illegal_bid_retries_against_the_same_auction_then_settles(tmp_path):
+    router = Script("start_auction", tool("bid_auction", bid_amount=0), tool("bid_auction", bid_amount=25),
+                    "drop_out", "drop_out", "drop_out", "end_turn")
+    files, _, final = _play_turn(tmp_path, router)
+    assert final["board"][9]["owner_id"] == "p2" and final["players"][1]["cash"] == 1475
+
+    first_bid, retry, next_bid = router.calls[1:4]
+    params = {t["function"]["name"]: t["function"]["parameters"] for t in first_bid["tools"]}
+    assert set(params) == {"bid_auction", "drop_out"}
+    assert "bid_amount" in params["bid_auction"]["required"] and "bid_amount" in params["bid_auction"]["properties"]
+    focus = json.loads(first_bid["messages"][1]["content"])["action_state"]
+    assert focus["decision_type"] == "AUCTION_BID_DECISION"
+    assert set(focus["available_actions"]) == params.keys()
+    assert not {"cash", "position", "space_index"}.intersection(focus["scenario"])
+    assert focus["scenario"]["property_space"] == "CONNECTICUT_AVENUE"
+    assert (focus["scenario"]["current_high_bid"], focus["scenario"]["min_next_bid"]) == (0, 1)
+    correction = json.loads(retry["messages"][1]["content"])["action_state"]
+    notes = correction["scenario"].pop("notes")
+    assert correction == focus and any("Previous action was not legal in the current game state" in n for n in notes)
+    assert json.loads(next_bid["messages"][1]["content"])["action_state"]["scenario"]["min_next_bid"] == 26
+    resolved = load_jsonl(files.decisions_path)[3]
+    invalid, valid = resolved["attempts"]
+    assert resolved["retry_used"] and not resolved["fallback_used"]
+    assert (invalid["outcome"], invalid["reason"], valid["outcome"]) == ("illogical", "bid_below_minimum", "valid")
 
 
-def _make_players() -> list[PlayerConfig]:
-    return [
-        _make_player("p1", "P1"),
-        _make_player("p2", "P2"),
-        _make_player("p3", "P3"),
-        _make_player("p4", "P4"),
-    ]
-
-
-def _write_jsonl(path, rows: list[dict[str, Any]]) -> None:
-    path.write_text(
-        "\n".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) for row in rows) + "\n",
-        encoding="utf-8",
-    )
-
-
-def _tool_call_response(name: str, args: dict[str, Any]) -> OpenRouterResult:
-    return _tool_calls_response([(name, args)])
-
-
-def _tool_calls_response(calls: list[tuple[str, dict[str, Any]]]) -> OpenRouterResult:
-    tool_calls = []
-    for index, (name, raw_args) in enumerate(calls, start=1):
-        args = {
-            **raw_args,
-            "public_message": raw_args.get("public_message", ""),
-            "private_thought": raw_args.get("private_thought", "test"),
-        }
-        tool_calls.append(
-            {
-                "id": f"call-{index}",
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": json.dumps(args),
-                },
-            }
-        )
-    payload = {
-        "id": "resp-1",
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": tool_calls,
-                }
-            }
-        ],
+def test_replay_matches_event_stream_with_trade(tmp_path):
+    offer = {"cash": 0, "properties": ["CONNECTICUT_AVENUE"], "get_out_of_jail_cards": 0}
+    request = {"cash": 160, "properties": [], "get_out_of_jail_cards": 0}
+    trade = tool("propose_trade", to_player_id="p2", offer=offer, request=request)
+    router = Script("buy_property", trade, "accept_trade", "end_turn")
+    files, events, final = _play_turn(tmp_path, router)
+    assert final["board"][9]["owner_id"] == "p2"
+    assert [p["cash"] for p in final["players"]] == [1540, 1340, 1500, 1500]
+    purchase, = [event for event in events if event["type"] == "PROPERTY_PURCHASED"]
+    assert purchase["payload"] == {"player_id": "p1", "space_index": 9, "price": 120}
+    focus = json.loads(router.calls[2]["messages"][1]["content"])["action_state"]
+    assert focus["decision_type"] == "TRADE_RESPONSE_DECISION" and focus["actor_player_id"] == "p2"
+    assert set(focus["available_actions"]) == {"accept_trade", "reject_trade", "counter_trade"}
+    assert focus["scenario"] == {
+        "counterparty_player_id": "p1", "max_exchanges": 20, "exchange_index": 0, "history": [],
+        "current_offer": {"from_player_id": "p1", "if_you_accept": {"you_give": request, "you_receive": offer}},
     }
-    return OpenRouterResult(
-        ok=True,
-        status_code=200,
-        response_json=payload,
-        error=None,
-        error_type=None,
-        request_id="req-1",
-    )
 
+    report = json.loads(files.replay_report_path.read_text())
+    assert report["status"] == report["state_status"] == report["artifact_status"] == "passed"
+    assert report["original_canonical_hash"] == report["replay_canonical_hash"]
+    assert [s["event"] for s in load_jsonl(files.replay_steps_path)] == events
+    navigation = json.loads(files.replay_navigation_path.read_text())
+    assert [events[i]["type"] for i in navigation["negotiations"]] == ["TRADE_PROPOSED", "TRADE_ACCEPTED"]
+    assert len(navigation["model_decisions"]) == 8
+    flags = load_jsonl(files.replay_flags_path)
+    assert [f["step_index"] for f in flags] == navigation["important_steps"]
 
-def _extract_payload(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
-    for message in messages:
-        if message.get("role") != "user":
-            continue
-        try:
-            payload = json.loads(message.get("content", "{}"))
-        except json.JSONDecodeError:
-            continue
-        if "action_state" in payload and "game_state" in payload:
-            action_state = payload.get("action_state", {})
-            game_state = payload.get("game_state", {})
-            legal_actions = [
-                {"action": tool.get("function", {}).get("name")}
-                for tool in tools or []
-                if tool.get("function", {}).get("name")
-            ]
-            normalized = dict(payload)
-            normalized["decision"] = {
-                "turn_index": game_state.get("metadata", {}).get("turn_index") if isinstance(game_state, dict) else None,
-                "decision_type": action_state.get("decision_type"),
-                "player_id": action_state.get("actor_player_id"),
-                "legal_actions": legal_actions,
-            }
-            normalized["decision_focus"] = action_state
-            normalized["full_state"] = game_state
-            return normalized
-        if "decision" in payload and "full_state" in payload:
-            return payload
-    return None
-
-
-class TradeOpenRouter:
-    def __init__(
-        self,
-        policy: Callable[[dict[str, Any], dict[str, Any]], tuple[str, dict[str, Any]]],
-    ) -> None:
-        self._policy = policy
-        self._trade_proposed_turns: set[int] = set()
-
-    async def create_chat_completion(
-        self,
-        *,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        **_: Any,
-    ) -> OpenRouterResult:
-        payload = _extract_payload(messages, tools)
-        if payload is None:
-            return _tool_call_response("end_turn", {})
-        decision = payload["decision"]
-        focus = payload["decision_focus"]
-        tool_name, args = self._policy(decision, focus)
-        if decision.get("decision_type") == "POST_TURN_ACTION_DECISION" and tool_name == "propose_trade":
-            turn_index = int(decision.get("turn_index", -1))
-            if turn_index in self._trade_proposed_turns:
-                return _tool_call_response("end_turn", {})
-            self._trade_proposed_turns.add(turn_index)
-        return _tool_call_response(tool_name, args)
-
-
-def _policy(decision: dict[str, Any], focus: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    legal = {entry.get("action") for entry in decision.get("legal_actions", [])}
-    decision_type = decision.get("decision_type")
-    if decision_type == "POST_TURN_ACTION_DECISION" and "propose_trade" in legal:
-        options = focus.get("scenario", {}).get("options", {})
-        targets = options.get("can_trade_with", [])
-        if targets:
-            return "propose_trade", {
-                "to_player_id": targets[0],
-                "offer": {"cash": 0, "properties": [], "get_out_of_jail_cards": 0},
-                "request": {"cash": 0, "properties": [], "get_out_of_jail_cards": 0},
-            }
-    if decision_type == "TRADE_RESPONSE_DECISION":
-        if "accept_trade" in legal:
-            return "accept_trade", {}
-        if "reject_trade" in legal:
-            return "reject_trade", {}
-    if "buy_property" in legal:
-        return "buy_property", {}
-    if "start_auction" in legal:
-        return "start_auction", {}
-    if "end_turn" in legal:
-        return "end_turn", {}
-    return next(iter(legal)), {}
-
-
-def test_replay_matches_event_stream_with_trade(tmp_path) -> None:
-    players = _make_players()
-    max_trade_exchanges = 1
-    max_auction_actions = 200
-    run_files = init_run_files(tmp_path, "run-replay")
-    runner = LlmRunner(
-        seed=101,
-        players=players,
-        run_id="run-replay",
-        openrouter=TradeOpenRouter(_policy),
-        run_files=run_files,
-        event_delay_s=0,
-        max_turns=6,
-        ts_step_ms=1,
-        max_trade_exchanges=max_trade_exchanges,
-        max_auction_actions=max_auction_actions,
-    )
-    asyncio.run(runner.run())
-
-    events = load_jsonl(run_files.events_path)
-    actions = load_jsonl(run_files.actions_path)
-    assert actions
-    assert all(isinstance(entry.get("decision_meta"), dict) for entry in actions)
-    assert any(event.get("type") == "TRADE_PROPOSED" for event in events)
-
-    replayed = replay_actions(
-        seed=101,
-        players=[{"player_id": player.player_id, "name": player.name} for player in players],
-        run_id="run-replay",
-        actions=actions,
-        max_turns=6,
-        start_ts_ms=0,
-        ts_step_ms=1,
-        max_trade_exchanges=max_trade_exchanges,
-        max_auction_actions=max_auction_actions,
-    )
-
-    assert canonical_event_lines(events) == canonical_event_lines(replayed)
-    replay_report = json.loads(run_files.replay_report_path.read_text(encoding="utf-8"))
-    replay_steps = load_jsonl(run_files.replay_steps_path)
-    replay_flags = load_jsonl(run_files.replay_flags_path)
-    replay_navigation = json.loads(run_files.replay_navigation_path.read_text(encoding="utf-8"))
-
-    assert replay_report["status"] == "passed"
-    assert replay_report["state_status"] == "passed"
-    assert replay_report["artifact_status"] == "passed"
-    assert replay_report["original_canonical_hash"] == replay_report["replay_canonical_hash"]
-    state_report = json.loads(run_files.state_replay_report_path.read_text(encoding="utf-8"))
-    artifact_report = json.loads(run_files.artifact_replay_report_path.read_text(encoding="utf-8"))
-    assert state_report["status"] == "passed"
-    assert artifact_report["status"] == "passed"
-    assert replay_steps
-    assert replay_flags
-    assert replay_navigation["important_steps"]
-    assert replay_navigation["model_decisions"]
-
-
-def test_state_replay_passes_when_artifact_metadata_differs(tmp_path) -> None:
-    players = _make_players()
-    run_files = init_run_files(tmp_path, "run-replay-artifact-diff")
-    runner = LlmRunner(
-        seed=101,
-        players=players,
-        run_id="run-replay-artifact-diff",
-        openrouter=TradeOpenRouter(_policy),
-        run_files=run_files,
-        event_delay_s=0,
-        max_turns=6,
-        ts_step_ms=1,
-        max_trade_exchanges=1,
-        max_auction_actions=200,
-    )
-    asyncio.run(runner.run())
-
-    events = load_jsonl(run_files.events_path)
-    response_event = next(event for event in events if event.get("type") == "LLM_DECISION_RESPONSE")
-    response_event["payload"]["valid"] = False
-    response_event["payload"]["error"] = "fallback:illogical_after_retry"
-    _write_jsonl(run_files.events_path, events)
-
-    replay_report = write_replay_verification_artifacts(run_files)
-    state_report = json.loads(run_files.state_replay_report_path.read_text(encoding="utf-8"))
-    artifact_report = json.loads(run_files.artifact_replay_report_path.read_text(encoding="utf-8"))
-
-    assert state_report["status"] == "passed"
-    assert artifact_report["status"] == "failed"
-    assert replay_report["status"] == "state_passed_artifact_failed"
-    assert replay_report["state_status"] == "passed"
-    assert replay_report["artifact_status"] == "failed"
-    assert artifact_report["first_mismatch_original_event"]["payload"]["error"] == "fallback:illogical_after_retry"
+    # Alter only an observation. The same economic outcome must still replay.
+    response = next(e for e in events if e["type"] == "LLM_DECISION_RESPONSE")
+    response["payload"].update(valid=False, error="fallback:illogical_after_retry")
+    files.events_path.write_text("".join(json.dumps(event) + "\n" for event in events))
+    report = write_replay_verification_artifacts(files)
+    assert report["status"] == "state_passed_artifact_failed"
+    assert json.loads(files.state_replay_report_path.read_text())["status"] == "passed"
+    artifact = json.loads(files.artifact_replay_report_path.read_text())
+    assert artifact["status"] == "failed" and artifact["first_mismatch_original_event"] == response

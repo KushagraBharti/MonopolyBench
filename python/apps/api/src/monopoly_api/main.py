@@ -2,34 +2,38 @@ from __future__ import annotations
 
 import secrets
 import os
-from typing import Any
-from fastapi import FastAPI, WebSocket, HTTPException, Query
-from fastapi import WebSocketDisconnect
+from typing import Any, Literal
+from fastapi import APIRouter, FastAPI, Request, Response, WebSocket, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from monopoly_api.micro import (
+from monopoly_microbench import (
     MicroBatchRequest,
     MicroRunRequest,
-    get_micro_batch,
-    get_micro_batch_leaderboard,
-    get_micro_run,
-    get_micro_scenario_detail,
-    get_micro_suite,
-    list_micro_suites,
-    list_micro_scenario_summaries,
+    get_batch as get_micro_batch,
+    get_batch_leaderboard as get_micro_batch_leaderboard,
+    get_run as get_micro_run,
+    get_suite as get_micro_suite,
+    list_suites as list_micro_suites,
+    load_scenario as get_micro_scenario_detail,
+)
+from monopoly_microbench.catalog import ScenarioCatalog
+from monopoly_api.micro import (
+    MicroStream,
     run_micro_batch,
     run_micro_scenario,
     stream_micro_batch,
     stream_micro_scenario,
 )
 from monopoly_api.run_manager import RunManager
+from monopoly_api.replay_view import replay_view
+from monopoly_api.responses import view_response
 from monopoly_api.settings import load_settings
 from monopoly_arena import OpenRouterClient, build_player_configs
-from monopoly_arena.player_config import EXPECTED_PLAYER_COUNT
 
 app = FastAPI(title="Monopoly LLM Benchmark API")
+# Only this explicit subset of read routes is mounted under cloud authentication.
+reads = APIRouter()
 settings = load_settings()
 run_manager = RunManager(settings.runs_dir)
 
@@ -71,11 +75,11 @@ class PlayerSpec(BaseModel):
 
 
 class StartRunRequest(BaseModel):
-    seed: int | None = None
+    seed: int | None = Field(None, strict=True)
     players: list[PlayerSpec] | None = None
-    max_turns: int | None = None
-    max_trade_exchanges: int | None = None
-    max_auction_actions: int | None = None
+    max_turns: int | None = Field(None, ge=1, strict=True)
+    max_trade_exchanges: int | None = Field(None, ge=1, strict=True)
+    max_auction_actions: int | None = Field(None, ge=1, strict=True)
 
 
 class RecoverRunRequest(BaseModel):
@@ -83,10 +87,11 @@ class RecoverRunRequest(BaseModel):
 
 
 class ReviewLabelRequest(BaseModel):
+    label_id: str | None = Field(None, min_length=1, max_length=128)
     queue_item_id: str | None = None
     reviewer_id: str | None = None
     selected_labels: list[str] = Field(default_factory=list)
-    confidence: float | None = None
+    confidence: float | None = Field(None, ge=0, le=1, allow_inf_nan=False)
     notes: str | None = None
     adjudication_status: str | None = None
     gold_label: bool = False
@@ -96,6 +101,7 @@ class ReviewLabelRequest(BaseModel):
 class ReviewQueueItemRequest(BaseModel):
     queue_item_id: str | None = None
     decision_id: str | None = None
+    event_seq: int | None = Field(default=None, ge=0, strict=True)
     turn_index: int | None = None
     player_id: str | None = None
     model_id: str | None = None
@@ -110,26 +116,18 @@ class ReviewQueueItemRequest(BaseModel):
 @app.post("/run/start")
 async def run_start(body: StartRunRequest) -> dict:
     seed = body.seed if body.seed is not None else generate_run_seed()
-    requested_players = [player.model_dump(exclude_none=True) for player in body.players] if body.players else None
+    requested_players = [player.model_dump(exclude_none=True) for player in body.players] if body.players is not None else None
     try:
         players = build_player_configs(
             requested_players=requested_players,
             config_path=settings.players_config_path,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if len(players) != EXPECTED_PLAYER_COUNT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Exactly {EXPECTED_PLAYER_COUNT} players are required for LLM runs.",
-        )
-    try:
         run_id = await run_manager.start_run(
             seed=seed,
             players=players,
-            max_turns=max(1, int(body.max_turns or 200)),
-            max_trade_exchanges=max(1, int(body.max_trade_exchanges or 20)),
-            max_auction_actions=max(1, int(body.max_auction_actions or 200)),
+            max_turns=body.max_turns or 200,
+            max_trade_exchanges=body.max_trade_exchanges or 20,
+            max_auction_actions=body.max_auction_actions or 200,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -171,7 +169,7 @@ async def run_resume() -> dict:
 
 
 @app.get("/run/status")
-def run_status() -> dict:
+async def run_status() -> dict:
     return run_manager.get_status()
 
 
@@ -182,209 +180,188 @@ def run_decisions_recent(limit: int = Query(50, ge=1, le=200)) -> dict:
 
 @app.get("/run/decision/{decision_id}")
 def run_decision(decision_id: str) -> dict:
-    bundle = run_manager.get_decision_bundle(decision_id)
-    if bundle is None:
-        raise HTTPException(status_code=404, detail="Decision not found")
-    return bundle
+    return _found(run_manager.get_decision_bundle(decision_id), "Decision")
 
 
-@app.get("/runs")
-def runs_list() -> dict:
-    return run_manager.list_runs()
+def _found(value: dict | None, name: str) -> dict:
+    if value is None:
+        raise HTTPException(status_code=404, detail=f"{name} not found")
+    return value
 
 
-@app.get("/runs/{run_id}")
-def runs_detail(run_id: str) -> dict:
-    run = run_manager.get_run(run_id)
-    if run is None:
+@reads.get("/runs")
+def runs_list(request: Request) -> Response:
+    return view_response(request, run_manager.saved.list_runs())
+
+
+@reads.get("/runs/{run_id}")
+def runs_detail(request: Request, run_id: str, compact: bool = False) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("run", run_id, compact=compact), "Run"))
+
+
+@reads.get("/models/{model_id:path}")
+def model_detail(request: Request, model_id: str, compact: bool = False) -> Response:
+    return view_response(request, _found(run_manager.saved.get_model(model_id, compact=compact), "Model"))
+
+
+@reads.get("/runs/{run_id}/replay-view")
+def runs_replay_view(run_id: str, request: Request) -> Response:
+    files = run_manager.saved.files(run_id)
+    if files is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    return run
+    try:
+        return view_response(request, replay_view(files))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="A saved replay artifact is malformed.") from exc
 
 
-@app.get("/models/{model_id:path}")
-def model_detail(model_id: str) -> dict:
-    model = run_manager.get_model(model_id)
-    if model is None:
-        raise HTTPException(status_code=404, detail="Model not found")
-    return model
-
-
-@app.get("/runs/{run_id}/decisions")
-def runs_decisions(run_id: str, limit: int | None = Query(None, ge=1, le=1000)) -> dict:
-    decisions = run_manager.get_decisions_for_run(run_id, limit=limit)
+@reads.get("/runs/{run_id}/decisions")
+def runs_decisions(
+    request: Request, run_id: str, limit: int | None = Query(None, ge=1, le=1000), cursor: int | None = Query(None, ge=0),
+) -> Response:
+    page_size = limit if cursor is None else (limit or 50)
+    take = page_size + 1 if cursor is not None and page_size else page_size
+    decisions = run_manager.get_decisions_for_run(run_id, limit=take, offset=cursor or 0)
     if decisions is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    return {"run_id": run_id, "decisions": decisions}
+    result: dict[str, Any] = {"run_id": run_id, "decisions": decisions}
+    if cursor is not None and page_size:
+        result["next_cursor"] = cursor + page_size if len(decisions) > page_size else None
+        result["decisions"] = decisions[:page_size]
+    return view_response(request, result)
 
 
-@app.get("/runs/{run_id}/decisions/{decision_id}")
-def runs_decision_detail(run_id: str, decision_id: str) -> dict:
-    bundle = run_manager.get_decision_bundle_for_run(run_id, decision_id)
-    if bundle is None:
-        raise HTTPException(status_code=404, detail="Decision not found")
-    return bundle
+@reads.get("/runs/{run_id}/decisions/{decision_id}")
+def runs_decision_detail(request: Request, run_id: str, decision_id: str) -> Response:
+    return view_response(request, _found(run_manager.get_decision_bundle_for_run(run_id, decision_id), "Decision"))
 
 
-@app.get("/runs/{run_id}/artifacts")
-def runs_artifacts(run_id: str) -> dict:
-    artifacts = run_manager.list_run_artifacts(run_id)
-    if artifacts is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return artifacts
+@reads.get("/runs/{run_id}/artifacts")
+def runs_artifacts(request: Request, run_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("run", run_id), "Run"))
 
 
-@app.get("/runs/{run_id}/artifacts/{artifact_name}")
-def runs_artifact(run_id: str, artifact_name: str) -> dict:
-    artifact = run_manager.get_run_artifact(run_id, artifact_name)
-    if artifact is None:
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    return artifact
+@reads.get("/runs/{run_id}/artifacts/{artifact_name}")
+def runs_artifact(request: Request, run_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("run", run_id, artifact_name), "Artifact"))
 
 
-@app.get("/runs/{run_id}/snapshots")
-def runs_snapshots(run_id: str) -> dict:
-    snapshots = run_manager.list_run_snapshots(run_id)
-    if snapshots is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return snapshots
+@reads.get("/runs/{run_id}/snapshots")
+def runs_snapshots(request: Request, run_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.snapshots(run_id), "Run"))
 
 
-@app.get("/runs/{run_id}/snapshots/{snapshot_name}")
-def runs_snapshot(run_id: str, snapshot_name: str) -> dict:
-    snapshot = run_manager.get_run_snapshot(run_id, snapshot_name)
-    if snapshot is None:
-        raise HTTPException(status_code=404, detail="Snapshot not found")
-    return snapshot
+@reads.get("/runs/{run_id}/snapshots/{snapshot_name}")
+def runs_snapshot(request: Request, run_id: str, snapshot_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.snapshots(run_id, snapshot_name), "Snapshot"))
 
 
-@app.get("/runs/{run_id}/review/queue")
+@reads.get("/runs/{run_id}/review/queue")
 def runs_review_queue(run_id: str) -> dict:
-    queue = run_manager.get_review_queue(run_id)
-    if queue is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return queue
+    return _found(run_manager.saved.reviews(run_id, "queue"), "Run")
 
 
 @app.post("/runs/{run_id}/review/queue")
 def runs_review_queue_create(run_id: str, body: ReviewQueueItemRequest) -> dict:
-    queue_item = run_manager.add_review_queue_item(run_id, body.model_dump())
-    if queue_item is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return queue_item
+    try:
+        return _found(run_manager.saved.reviews(run_id, "queue", body.model_dump()), "Run")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@app.get("/runs/{run_id}/review/labels")
+@reads.get("/runs/{run_id}/review/labels")
 def runs_review_labels(run_id: str) -> dict:
-    labels = run_manager.get_review_labels(run_id)
-    if labels is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return labels
+    return _found(run_manager.saved.reviews(run_id, "labels"), "Run")
 
 
 @app.post("/runs/{run_id}/review/labels")
 def runs_review_label_create(run_id: str, body: ReviewLabelRequest) -> dict:
-    label = run_manager.add_review_label(run_id, body.model_dump())
-    if label is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return label
+    try:
+        return _found(run_manager.saved.reviews(run_id, "labels", body.model_dump()), "Run")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@app.get("/runs/{run_id}/review/summary")
+@reads.get("/runs/{run_id}/review/summary")
 def runs_review_summary(run_id: str) -> dict:
-    summary = run_manager.get_review_summary(run_id)
-    if summary is None:
-        raise HTTPException(status_code=404, detail="Run not found")
-    return summary
+    return _found(run_manager.saved.reviews(run_id, "summary"), "Run")
 
 
-@app.get("/batches")
+@reads.get("/batches")
 def batches_list() -> dict:
-    return run_manager.list_batches()
+    return run_manager.saved.list_batches()
 
 
-@app.get("/batches/{batch_id}")
-def batch_detail(batch_id: str) -> dict:
-    batch = run_manager.get_batch(batch_id)
-    if batch is None:
-        raise HTTPException(status_code=404, detail="Batch not found")
-    return batch
+@reads.get("/batches/{batch_id}")
+def batch_detail(request: Request, batch_id: str, compact: bool = False) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("batch", batch_id, compact=compact), "Batch"))
 
 
-@app.get("/batches/{batch_id}/artifacts")
-def batch_artifacts(batch_id: str) -> dict:
-    artifacts = run_manager.list_batch_artifacts(batch_id)
-    if artifacts is None:
-        raise HTTPException(status_code=404, detail="Batch not found")
-    return artifacts
+@reads.get("/batches/{batch_id}/artifacts")
+def batch_artifacts(request: Request, batch_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("batch", batch_id), "Batch"))
 
 
-@app.get("/batches/{batch_id}/artifacts/{artifact_name}")
-def batch_artifact(batch_id: str, artifact_name: str) -> dict:
-    artifact = run_manager.get_batch_artifact(batch_id, artifact_name)
-    if artifact is None:
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    return artifact
+@reads.get("/batches/{batch_id}/artifacts/{artifact_name}")
+def batch_artifact(request: Request, batch_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("batch", batch_id, artifact_name), "Artifact"))
 
 
-@app.get("/batches/{batch_id}/model_cards/{card_id}")
-def batch_model_card(batch_id: str, card_id: str) -> dict:
-    card = run_manager.get_batch_model_card(batch_id, card_id)
-    if card is None:
-        raise HTTPException(status_code=404, detail="Model card not found")
-    return card
+@reads.get("/batches/{batch_id}/model_cards/{card_id}")
+def batch_model_card(request: Request, batch_id: str, card_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.get_batch_model_card(batch_id, card_id), "Model card"))
 
 
 @app.get("/campaigns")
 def campaigns_list() -> dict:
-    return run_manager.list_campaigns()
+    return run_manager.saved.list_campaigns()
 
 
 @app.get("/campaigns/{campaign_id}")
-def campaign_detail(campaign_id: str) -> dict:
-    campaign = run_manager.get_campaign(campaign_id)
-    if campaign is None:
-        raise HTTPException(status_code=404, detail="Campaign not found")
-    return campaign
+def campaign_detail(request: Request, campaign_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("campaign", campaign_id), "Campaign"))
 
 
 @app.get("/campaigns/{campaign_id}/artifacts")
-def campaign_artifacts(campaign_id: str) -> dict:
-    artifacts = run_manager.list_campaign_artifacts(campaign_id)
-    if artifacts is None:
-        raise HTTPException(status_code=404, detail="Campaign not found")
-    return artifacts
+def campaign_artifacts(request: Request, campaign_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("campaign", campaign_id), "Campaign"))
 
 
 @app.get("/campaigns/{campaign_id}/artifacts/{artifact_name}")
-def campaign_artifact(campaign_id: str, artifact_name: str) -> dict:
-    artifact = run_manager.get_campaign_artifact(campaign_id, artifact_name)
-    if artifact is None:
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    return artifact
+def campaign_artifact(request: Request, campaign_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("campaign", campaign_id, artifact_name), "Artifact"))
 
 
-@app.get("/micro/scenarios")
-def micro_scenarios() -> dict:
-    return {"scenarios": list_micro_scenario_summaries()}
+@reads.get("/micro/scenarios", response_model=dict)
+def micro_scenarios(request: Request, view: Literal["full", "cards"] = "full") -> Response:
+    catalog = ScenarioCatalog()
+    scenarios = catalog.summaries()
+    if view == "full":
+        return view_response(request, {"scenarios": scenarios})
+    for row in scenarios:
+        metadata = row.get("research_metadata")
+        if metadata is not None:
+            row["research_metadata"] = {key: metadata[key] for key in ("target_capability", "expected_failure_modes")}
+    return view_response(request, {"scenarios": scenarios, "suite_ids": [suite["suite_id"] for suite in catalog.suites]})
 
 
-@app.get("/micro/suites")
-def micro_suites() -> dict:
-    return {"suites": list_micro_suites()}
+@reads.get("/micro/suites", response_model=dict)
+def micro_suites(request: Request) -> Response:
+    return view_response(request, {"suites": list_micro_suites()})
 
 
-@app.get("/micro/suites/{suite_id}")
-def micro_suite_detail(suite_id: str) -> dict:
+@reads.get("/micro/suites/{suite_id}", response_model=dict)
+def micro_suite_detail(request: Request, suite_id: str) -> Response:
     try:
-        return get_micro_suite(suite_id)
+        return view_response(request, get_micro_suite(suite_id))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro suite not found") from exc
 
 
-@app.get("/micro/scenarios/{scenario_id}")
-def micro_scenario_detail(scenario_id: str) -> dict:
+@reads.get("/micro/scenarios/{scenario_id}", response_model=dict)
+def micro_scenario_detail(request: Request, scenario_id: str) -> Response:
     try:
-        return get_micro_scenario_detail(scenario_id)
+        return view_response(request, get_micro_scenario_detail(scenario_id))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro scenario not found") from exc
     except ValueError as exc:
@@ -406,18 +383,14 @@ async def micro_run(body: MicroRunRequest) -> dict:
 
 
 @app.post("/micro/run/stream")
-async def micro_run_stream(body: MicroRunRequest) -> StreamingResponse:
-    return StreamingResponse(
-        stream_micro_scenario(settings=settings, request=body),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+async def micro_run_stream(body: MicroRunRequest) -> MicroStream:
+    return MicroStream(stream_micro_scenario(settings=settings, request=body))
 
 
-@app.get("/micro/runs/{run_id}")
-def micro_run_detail(run_id: str) -> dict:
+@reads.get("/micro/runs/{run_id}", response_model=dict)
+def micro_run_detail(request: Request, run_id: str) -> Response:
     try:
-        return get_micro_run(run_id, runs_dir=settings.runs_dir)
+        return view_response(request, get_micro_run(run_id, runs_dir=settings.runs_dir))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro run not found") from exc
 
@@ -437,94 +410,54 @@ async def micro_batch(body: MicroBatchRequest) -> dict:
 
 
 @app.post("/micro/batches/stream")
-async def micro_batch_stream(body: MicroBatchRequest) -> StreamingResponse:
-    return StreamingResponse(
-        stream_micro_batch(settings=settings, request=body),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+async def micro_batch_stream(body: MicroBatchRequest) -> MicroStream:
+    return MicroStream(stream_micro_batch(settings=settings, request=body))
 
 
-@app.get("/micro/batches/{batch_id}")
-def micro_batch_detail(batch_id: str) -> dict:
+@reads.get("/micro/batches/{batch_id}", response_model=dict)
+def micro_batch_detail(request: Request, batch_id: str) -> Response:
     try:
-        return get_micro_batch(batch_id, runs_dir=settings.runs_dir)
+        return view_response(request, get_micro_batch(batch_id, runs_dir=settings.runs_dir))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro batch not found") from exc
 
 
-@app.get("/micro/batches/{batch_id}/leaderboard")
-def micro_batch_leaderboard(batch_id: str) -> dict:
+@reads.get("/micro/batches/{batch_id}/leaderboard", response_model=dict)
+def micro_batch_leaderboard(request: Request, batch_id: str) -> Response:
     try:
-        return get_micro_batch_leaderboard(batch_id, runs_dir=settings.runs_dir)
+        return view_response(request, get_micro_batch_leaderboard(batch_id, runs_dir=settings.runs_dir))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro batch not found") from exc
 
 
-@app.get("/micro/research-reports")
+@reads.get("/micro/research-reports")
 def micro_research_reports() -> dict:
-    return run_manager.list_micro_research_reports()
+    return run_manager.saved.list_micro_research_reports()
 
 
-@app.get("/micro/research-reports/{report_id}")
-def micro_research_report_detail(report_id: str) -> dict:
-    report = run_manager.get_micro_research_report(report_id)
-    if report is None:
-        raise HTTPException(status_code=404, detail="Micro research report not found")
-    return report
+@reads.get("/micro/research-reports/{report_id}")
+def micro_research_report_detail(request: Request, report_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.detail("report", report_id), "Micro research report"))
 
 
-@app.get("/micro/research-reports/{report_id}/artifacts")
-def micro_research_report_artifacts(report_id: str) -> dict:
-    artifacts = run_manager.list_micro_research_artifacts(report_id)
-    if artifacts is None:
-        raise HTTPException(status_code=404, detail="Micro research report not found")
-    return artifacts
+@reads.get("/micro/research-reports/{report_id}/artifacts")
+def micro_research_report_artifacts(request: Request, report_id: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("report", report_id), "Micro research report"))
 
 
-@app.get("/micro/research-reports/{report_id}/artifacts/{artifact_name}")
-def micro_research_report_artifact(report_id: str, artifact_name: str) -> dict:
-    artifact = run_manager.get_micro_research_artifact(report_id, artifact_name)
-    if artifact is None:
-        raise HTTPException(status_code=404, detail="Artifact not found")
-    return artifact
+@reads.get("/micro/research-reports/{report_id}/artifacts/{artifact_name}")
+def micro_research_report_artifact(request: Request, report_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("report", report_id, artifact_name), "Artifact"))
 
 
 @app.websocket("/ws")
-async def ws(websocket: WebSocket) -> None:
+async def ws(websocket: WebSocket, status: bool = False) -> None:
     await websocket.accept()
-    try:
-        await run_manager.subscribe(websocket)
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        await websocket.send_json(
-            {
-                "type": "ERROR",
-                "payload": {
-                    "schema_version": "v1",
-                    "message": "WebSocket error",
-                    "details": None,
-                },
-            }
-        )
-    finally:
-        await run_manager.unsubscribe(websocket)
-
+    await run_manager.subscribe(websocket, status=status)
 
 # Cloud exposes only the authenticated, job-scoped application.
 if os.getenv("MB_MODE") == "cloud":
     from monopoly_api.jobs_api import create_cloud_app
-    legacy_app = app
-    app = create_cloud_app()
-    from fastapi.routing import APIRoute
-    read_routes = []
-    for route in legacy_app.routes:
-        if isinstance(route, APIRoute) and route.methods == {"GET"} and route.path.startswith(("/runs", "/models", "/batches", "/micro")):
-            route.path = "/api" + route.path
-            from starlette.routing import compile_path
-            route.path_regex, route.path_format, route.param_convertors = compile_path(route.path)
-            read_routes.append(route)
-    app.router.routes = read_routes + app.router.routes
+    app = create_cloud_app(reads=reads)
+else:
+    app.include_router(reads)

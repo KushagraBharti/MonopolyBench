@@ -1,4 +1,5 @@
-import type { Event, Player, Space, StateSnapshot } from '@/net/contracts'
+import type { Event, Player, StateSnapshot } from '@/net/contracts'
+import { portfolioMetrics } from '@/domain/monopoly/portfolio'
 import type { CloudJob } from '@/net/jobs'
 import { getPlayerColor } from '@/domain/monopoly/colors'
 import { capitalize, modelInfo } from '../cloudUi'
@@ -13,10 +14,8 @@ export type Seat = {
   label: string
   color: string
   player: Player | null
-  holdings: Space[]
+  portfolio: ReturnType<typeof portfolioMetrics>
 }
-
-const OWNABLE = new Set<Space['kind']>(['PROPERTY', 'RAILROAD', 'UTILITY'])
 
 /** Seats in configured order. Identity comes from config; cash, jail and ownership from the snapshot. */
 export function buildSeats(job: CloudJob, snapshot: StateSnapshot | null): Seat[] {
@@ -25,6 +24,7 @@ export function buildSeats(job: CloudJob, snapshot: StateSnapshot | null): Seat[
   const byId = new Map((snapshot?.players ?? []).map(p => [p.player_id, p]))
   return job.config.players.map((p, i) => {
     const modelName = modelInfo(p.openrouter_model_id).name
+    const player = byId.get(p.player_id) ?? null
     return {
       playerId: p.player_id,
       seat: i + 1,
@@ -32,8 +32,8 @@ export function buildSeats(job: CloudJob, snapshot: StateSnapshot | null): Seat[
       modelName,
       label: (counts.get(p.openrouter_model_id) ?? 0) > 1 ? `${modelName} (seat ${i + 1})` : modelName,
       color: getPlayerColor(p.player_id),
-      player: byId.get(p.player_id) ?? null,
-      holdings: (snapshot?.board ?? []).filter(s => s.owner_id === p.player_id && OWNABLE.has(s.kind)).sort((a, b) => a.index - b.index),
+      player,
+      portfolio: portfolioMetrics(player, snapshot?.board ?? [], snapshot?.derived?.net_worth_estimate_by_player?.[p.player_id]),
     }
   })
 }

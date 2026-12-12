@@ -66,7 +66,7 @@ def _auction_action(decision: dict[str, Any], baseline_id: str) -> dict[str, Any
     if "bid_auction" in legal and min_bid is not None and cash >= min_bid:
         cap = _auction_bid_cap(decision, baseline_id)
         if min_bid <= cap:
-            return _action(decision, "bid_auction", {"bid_amount": min(max(min_bid, cap), cash)}, baseline_id)
+            return _action(decision, "bid_auction", {"bid_amount": min(cap, cash)}, baseline_id)
     if "drop_out" in legal:
         return _action(decision, "drop_out", {}, baseline_id)
     return _construct_action(decision, legal[0], baseline_id)
@@ -74,8 +74,6 @@ def _auction_action(decision: dict[str, Any], baseline_id: str) -> dict[str, Any
 
 def _trade_response_action(decision: dict[str, Any], baseline_id: str) -> dict[str, Any]:
     legal = _legal_actions(decision)
-    if baseline_id in {BASELINE_NO_TRADE, BASELINE_CASH_CONSERVATIVE, BASELINE_RANDOM} and "reject_trade" in legal:
-        return _action(decision, "reject_trade", {}, baseline_id)
     if "accept_trade" in legal and baseline_id in {BASELINE_ALWAYS_BUY, BASELINE_BUILDER}:
         return _action(decision, "accept_trade", {}, baseline_id)
     if "reject_trade" in legal:
@@ -93,8 +91,6 @@ def _trade_propose_action(decision: dict[str, Any], baseline_id: str) -> dict[st
         target = _first_trade_target(decision)
         if target is not None:
             return _action(decision, "propose_trade", _empty_trade_args(to_player_id=target), baseline_id)
-    if "end_turn" in legal:
-        return _action(decision, "end_turn", {}, baseline_id)
     return _construct_action(decision, legal[0], baseline_id)
 
 
@@ -194,8 +190,6 @@ def _constructible_actions(decision: dict[str, Any], legal: list[str]) -> list[s
             options = _liquidation_options(decision) if decision.get("decision_type") == "LIQUIDATION_DECISION" else _post_turn_options(decision)
             if not _sell_plan_args(decision, options.get("sellable_building_space_indices")):
                 continue
-        if action_name == "propose_trade" and (_first_trade_target(decision) is None and _first_other_player_id(decision) is None):
-            continue
         constructible.append(action_name)
     return constructible or legal
 

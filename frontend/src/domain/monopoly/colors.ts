@@ -1,7 +1,7 @@
-import type { GroupKey } from '@/domain/monopoly/constants';
-import { normalizeGroupKey } from '@/domain/monopoly/constants';
+import type { Space } from '@/net/contracts';
+import { normalizeGroupKey, type GroupKey } from '@/domain/monopoly/constants';
 
-export const GROUP_COLORS: Record<GroupKey, string> = {
+const GROUP_COLORS: Record<GroupKey, string> = {
   BROWN: '#8B4513',
   LIGHT_BLUE: '#87CEEB',
   PINK: '#DB7093',
@@ -25,63 +25,41 @@ const PLAYER_COLOR_LIST = [
   '#64748b',
 ];
 
-export const PLAYER_COLORS: Record<string, string> = {
-  p1: PLAYER_COLOR_LIST[0],
-  p2: PLAYER_COLOR_LIST[1],
-  p3: PLAYER_COLOR_LIST[2],
-  p4: PLAYER_COLOR_LIST[3],
-  p5: PLAYER_COLOR_LIST[4],
-  p6: PLAYER_COLOR_LIST[5],
-  p7: PLAYER_COLOR_LIST[6],
-  p8: PLAYER_COLOR_LIST[7],
-  player_0: PLAYER_COLOR_LIST[0],
-  player_1: PLAYER_COLOR_LIST[1],
-  player_2: PLAYER_COLOR_LIST[2],
-  player_3: PLAYER_COLOR_LIST[3],
-  player_4: PLAYER_COLOR_LIST[4],
-  player_5: PLAYER_COLOR_LIST[5],
-  player_6: PLAYER_COLOR_LIST[6],
-  player_7: PLAYER_COLOR_LIST[7],
-};
-
-/** Seat color by 0-based seat position. Matches getPlayerColor for p1..p4 seat ids. */
-export const getSeatColor = (seatIndex: number): string =>
-  PLAYER_COLOR_LIST[((seatIndex % PLAYER_COLOR_LIST.length) + PLAYER_COLOR_LIST.length) % PLAYER_COLOR_LIST.length];
-
-export const getPlayerColor = (playerId: string): string => {
-  if (PLAYER_COLORS[playerId]) return PLAYER_COLORS[playerId];
-  let hash = 0;
-  for (let i = 0; i < playerId.length; i += 1) {
-    hash = playerId.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  return PLAYER_COLOR_LIST[Math.abs(hash) % PLAYER_COLOR_LIST.length];
-};
-
-export const getGroupColor = (group: GroupKey | string | null | undefined): string => {
-  const key = typeof group === 'string' ? normalizeGroupKey(group) : group;
-  if (!key) return 'transparent';
-  return GROUP_COLORS[key] ?? 'transparent';
-};
-
-export const getPlayerIndex = (playerId: string): number => {
-  if (/^p\d+$/.test(playerId)) {
-    return Math.max(0, parseInt(playerId.slice(1), 10) - 1);
-  }
-  if (/^player_\d+$/.test(playerId)) {
-    return Math.max(0, parseInt(playerId.split('_')[1], 10));
-  }
+function hashedIndex(playerId: string) {
   let hash = 0;
   for (let i = 0; i < playerId.length; i += 1) {
     hash = playerId.charCodeAt(i) + ((hash << 5) - hash);
   }
   return Math.abs(hash) % PLAYER_COLOR_LIST.length;
+}
+
+/** Seat color by 0-based seat position. Matches getPlayerColor for p1..p4 seat ids. */
+export const getSeatColor = (seatIndex: number): string =>
+  PLAYER_COLOR_LIST[((seatIndex % PLAYER_COLOR_LIST.length) + PLAYER_COLOR_LIST.length) % PLAYER_COLOR_LIST.length];
+
+export const getPlayerIndex = (playerId: string): number => {
+  if (/^p\d+$/.test(playerId)) return Math.max(0, Number(playerId.slice(1)) - 1);
+  if (/^player_\d+$/.test(playerId)) return Number(playerId.slice(7));
+  return hashedIndex(playerId);
 };
 
+// Preserve the original palette for the eight named seats and stable colors for custom IDs.
+export const getPlayerColor = (id: string): string =>
+  PLAYER_COLOR_LIST[/^(p[1-8]|player_[0-7])$/.test(id) ? getPlayerIndex(id) : hashedIndex(id)];
+
+export const getGroupColor = (group: string | null | undefined): string => {
+  const key = normalizeGroupKey(group);
+  return key ? GROUP_COLORS[key] : 'transparent';
+};
+
+export const getDeedColor = (space: Pick<Space, 'kind' | 'group'>): string =>
+  space.kind === 'RAILROAD' ? GROUP_COLORS.RAILROAD : space.kind === 'UTILITY' ? '#8a96a3' : getGroupColor(space.group);
+
 const PLAYER_TOKEN_IMAGES = [
-  'redplayer.png',
-  'blueplayer.png',
-  'greenplayer.png',
-  'goldplayer.png',
+  'redplayer.webp',
+  'blueplayer.webp',
+  'greenplayer.webp',
+  'goldplayer.webp',
 ] as const
 
 export const getPlayerTokenSrc = (playerId: string): string => {
@@ -91,20 +69,4 @@ export const getPlayerTokenSrc = (playerId: string): string => {
   return `${baseUrl}${fileName}`
 }
 
-export const getPlayerInitials = (playerId: string, name?: string | null): string => {
-  if (name && name.trim().length > 0) {
-    const trimmed = name.trim();
-    const parts = trimmed.split(/\s+/);
-    if (parts.length === 1) {
-      return parts[0].slice(0, 2).toUpperCase();
-    }
-    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
-  }
-  if (playerId.startsWith('player_')) {
-    return playerId.replace('player_', '').slice(0, 2).toUpperCase();
-  }
-  if (playerId.startsWith('p')) {
-    return playerId.slice(1, 3).toUpperCase();
-  }
-  return playerId.slice(0, 2).toUpperCase();
-};
+export const getPlayerInitials = (id: string) => id.replace(/^(player_|p)/, '').slice(0, 2).toUpperCase();

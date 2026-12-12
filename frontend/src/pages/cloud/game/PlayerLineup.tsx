@@ -1,24 +1,17 @@
 import type { CSSProperties } from 'react'
-import type { Space, StateSnapshot } from '@/net/contracts'
+import type { Space } from '@/net/contracts'
 import { LabLogo } from '@/components/LabLogo'
-import { getGroupColor } from '@/domain/monopoly/colors'
+import { getDeedColor } from '@/domain/monopoly/colors'
 import { getGroupDisplayName, normalizeGroupKey } from '@/domain/monopoly/constants'
-import { portfolioMetrics } from '@/domain/monopoly/portfolio'
+import { buildingLabel } from '@/domain/monopoly/portfolio'
 import { useGameStore } from '@/state/store'
 import { money, type Seat } from './gameModel'
 
 type Props = {
   seats: Seat[]
-  snapshot: StateSnapshot | null
   turnPlayerId: string | null
   turnLabel?: string
   winnerId: string | null
-}
-
-function buildingText(space: Space) {
-  if (space.hotel) return 'Hotel'
-  if (space.houses > 0) return `${space.houses} house${space.houses === 1 ? '' : 's'}`
-  return ''
 }
 
 function BuildingPieces({ space }: { space: Space }) {
@@ -30,10 +23,10 @@ function BuildingPieces({ space }: { space: Space }) {
 
 /** Visible deed name and state; clicking only highlights the authoritative board square. */
 function PropertyChip({ space, selected, onSelect }: { space: Space; selected: boolean; onSelect: () => void }) {
-  const color = space.kind === 'PROPERTY' ? getGroupColor(space.group) : space.kind === 'RAILROAD' ? '#1a1a1a' : '#8a96a3'
+  const color = getDeedColor(space)
   const groupKey = normalizeGroupKey(space.group) ?? (space.kind === 'RAILROAD' ? 'RAILROAD' : space.kind === 'UTILITY' ? 'UTILITY' : null)
   const group = groupKey ? getGroupDisplayName(groupKey) : 'Property'
-  const state = [buildingText(space), space.mortgaged ? 'Mortgaged' : ''].filter(Boolean).join(', ')
+  const state = [buildingLabel(space), space.mortgaged ? 'Mortgaged' : ''].filter(Boolean).join(', ')
   return <li>
     <button type="button" className="mbg-property-chip" aria-pressed={selected}
       aria-label={`${space.name}, ${group}${state ? `, ${state}` : ''}. Highlight on board`}
@@ -48,16 +41,16 @@ function PropertyChip({ space, selected, onSelect }: { space: Space; selected: b
 }
 
 /** Every player's finances and possessions are visible without opening a card. */
-export function PlayerLineup({ seats, snapshot, turnPlayerId, turnLabel = 'Turn', winnerId }: Props) {
+export function PlayerLineup({ seats, turnPlayerId, turnLabel = 'Turn', winnerId }: Props) {
   const deedHighlight = useGameStore(state => state.ui.deedHighlight)
   const setDeedHighlight = useGameStore(state => state.setDeedHighlight)
   if (seats.length === 0) return <p className="mbg-muted">Waiting for players…</p>
-  const rows = seats.map(seat => seat.player?.bankrupt && !seat.holdings.length ? 'auto' : 'minmax(0, max-content)').join(' ')
+  const rows = seats.map(seat => seat.player?.bankrupt && !seat.portfolio.deeds ? 'auto' : 'minmax(0, max-content)').join(' ')
   return <div className="mbg-roster">
     <ol className="mbg-lineup" aria-label="Players in seat order" style={{ '--seat-rows': rows } as CSSProperties}>
       {seats.map(seat => {
         const player = seat.player
-        const metrics = portfolioMetrics(player, seat.holdings, snapshot?.derived?.net_worth_estimate_by_player?.[seat.playerId])
+        const metrics = seat.portfolio
         const creditor = player?.bankrupt_to ? seats.find(other => other.playerId === player.bankrupt_to)?.label ?? player.bankrupt_to : 'the bank'
         return <li key={seat.playerId} className="mbg-seat" data-turn={turnPlayerId === seat.playerId || undefined}
           data-bankrupt={player?.bankrupt || undefined} style={{ '--seat': seat.color } as CSSProperties}>
@@ -82,8 +75,8 @@ export function PlayerLineup({ seats, snapshot, turnPlayerId, turnLabel = 'Turn'
             {metrics.mortgaged ? <span>{metrics.mortgaged} mortgaged</span> : null}
             {player?.get_out_of_jail_cards ? <span>{player.get_out_of_jail_cards} jail {player.get_out_of_jail_cards === 1 ? 'card' : 'cards'}</span> : null}
           </p>
-          {seat.holdings.length ? <div className="mbg-property-scroll" tabIndex={0} role="region" aria-label={`${seat.label}, seat ${seat.seat} properties`}>
-            <ul className="mbg-seat-properties">{seat.holdings.map(space => <PropertyChip key={space.index} space={space} selected={deedHighlight === space.index} onSelect={() => setDeedHighlight(deedHighlight === space.index ? null : space.index)} />)}</ul>
+          {metrics.deeds ? <div className="mbg-property-scroll" tabIndex={0} role="region" aria-label={`${seat.label}, seat ${seat.seat} properties`}>
+            <ul className="mbg-seat-properties">{metrics.holdings.map(space => <PropertyChip key={space.index} space={space} selected={deedHighlight === space.index} onSelect={() => setDeedHighlight(deedHighlight === space.index ? null : space.index)} />)}</ul>
           </div> : <p className="mbg-empty-portfolio">{player?.bankrupt ? `Assets passed to ${creditor}.` : player ? 'No properties yet.' : 'Waiting for the first snapshot.'}</p>}
         </li>
       })}

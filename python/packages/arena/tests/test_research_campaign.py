@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,7 @@ import pytest
 from monopoly_arena import OpenRouterResult
 from monopoly_arena.long_campaign import (
     _CampaignBillingGuard,
+    _credit_gate_stop_reason,
     _preflight_gate_stop_reason,
     build_campaign_plan,
     load_campaign_config,
@@ -351,37 +352,6 @@ def test_run_campaign_executes_one_all_baseline_cell_without_prompt_artifacts(
     assert "does not change prompt text" in report
 
 
-def test_credit_gate_preserves_every_planned_cell_without_generation_calls(
-    tmp_path: Path,
-) -> None:
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-credit-gate-test"
-    config["model_roster"] = "frontier_medium_4lab"
-    config["seat_permutation"] = "configured_order"
-    config["minimum_available_credits"] = 20.0
-    _LowCreditOpenRouter.generation_call_count = 0
-
-    result = asyncio.run(
-        run_campaign(
-            config,
-            runs_dir=tmp_path,
-            openrouter_factory=_LowCreditOpenRouter,
-            force_execute=True,
-        )
-    )
-
-    run_results = json.loads(
-        (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
-    )
-    assert len(run_results["runs"]) == 2
-    assert {entry["status"] for entry in run_results["runs"]} == {
-        "not_started_credit_gate"
-    }
-    assert result["stop_reason"] == "available_credit_10.0_below_required_20.0"
-    assert result["actual_cost"] == 0
-    assert _LowCreditOpenRouter.generation_call_count == 0
-
-
 def test_e1_pilot_config_fails_closed_with_all_eight_cells_on_low_credit(
     tmp_path: Path,
 ) -> None:
@@ -403,6 +373,7 @@ def test_e1_pilot_config_fails_closed_with_all_eight_cells_on_low_credit(
         (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
     )
     assert len(run_results["runs"]) == 8
+    assert result["stop_reason"] == "available_credit_10.0_below_required_110.0"
     assert {entry["status"] for entry in run_results["runs"]} == {
         "not_started_credit_gate"
     }
@@ -504,6 +475,21 @@ def test_current_authorized_preflight_shape_opens_the_preflight_gate() -> None:
     }
 
     assert _preflight_gate_stop_reason(config, snapshot) is None
+    payload = snapshot["payload"]
+    for flag in payload["verdict"]:
+        payload["verdict"][flag] = "false"
+        assert _preflight_gate_stop_reason(config, snapshot)
+        payload["verdict"][flag] = True
+    for invalid in (True, float("nan"), float("inf"), -1.0):
+        payload["credits"]["available_credits"] = invalid
+        assert _preflight_gate_stop_reason(config, snapshot) == "preflight_gate_available_credit_missing"
+        for key in ("total_credits", "total_usage"):
+            credits = {"total_credits": 110.0, "total_usage": 0.0, key: invalid}
+            live = {"status": "ok", "data": {"data": credits}}
+            assert _credit_gate_stop_reason(config, live) == "credit_gate_accounting_missing_required_110.0"
+    payload["credits"]["available_credits"] = 110.0
+    payload["observed_at_utc"] = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    assert _preflight_gate_stop_reason(config, snapshot) == "preflight_gate_timestamp_invalid"
 
 
 class _BillingResponseOpenRouter:

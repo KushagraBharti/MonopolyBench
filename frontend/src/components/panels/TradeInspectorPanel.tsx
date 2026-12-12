@@ -1,45 +1,13 @@
 import { NeoCard } from '@/components/ui/NeoPrimitive';
-import { getSpaceName, SPACE_INDEX_BY_KEY } from '@/domain/monopoly/constants';
-import { useGameStore } from '@/state/store';
+import { getSpaceNameByKey } from '@/domain/monopoly/constants';
+import { formatTradeBundle } from '@/domain/activity';
+import type { Player, TradeState } from '@/net/contracts';
 
-type TradeInspectorPanelProps = {
-  visible: boolean;
-};
+const formatBundle = (bundle: TradeState['current_offer']['offer']) => formatTradeBundle(bundle, getSpaceNameByKey);
 
-export const TradeInspectorPanel = ({ visible }: TradeInspectorPanelProps) => {
-  const snapshot = useGameStore((state) => state.snapshot);
-  const trade = snapshot?.trade ?? null;
-
-  if (!visible || !trade) return null;
-
-  const playerMap = new Map(
-    (snapshot?.players ?? []).map((player) => [player.player_id, player.name])
-  );
-
-  const formatPlayer = (playerId: string | null | undefined) =>
-    playerId ? playerMap.get(playerId) ?? playerId : 'Unknown';
-
-  const formatSpaceKey = (spaceKey: string) => {
-    const spaceIndex = SPACE_INDEX_BY_KEY[spaceKey];
-    return spaceIndex !== undefined ? getSpaceName(spaceIndex) : spaceKey;
-  };
-
-  const formatBundle = (bundle: {
-    cash: number;
-    properties: string[];
-    get_out_of_jail_cards: number;
-  }) => {
-    const parts: string[] = [];
-    if (bundle.cash > 0) parts.push(`$${bundle.cash}`);
-    if (bundle.properties.length) {
-      parts.push(bundle.properties.map(formatSpaceKey).join(', '));
-    }
-    if (bundle.get_out_of_jail_cards > 0) {
-      const label = bundle.get_out_of_jail_cards === 1 ? 'jail card' : 'jail cards';
-      parts.push(`${bundle.get_out_of_jail_cards} ${label}`);
-    }
-    return parts.length ? parts.join(' + ') : 'none';
-  };
+export const TradeInspectorPanel = ({ trade, players }: { trade: TradeState; players: Player[] }) => {
+  const names = new Map(players.map(player => [player.player_id, player.name]));
+  const formatPlayer = (id: string) => names.get(id) ?? id;
 
   return (
     <NeoCard className="p-2.5 bg-white">
@@ -61,7 +29,9 @@ export const TradeInspectorPanel = ({ visible }: TradeInspectorPanelProps) => {
             </span>
           </div>
           <div>
-            <span className="text-[8px] uppercase text-gray-400">Current Offer</span>
+            <span className="text-[9px] uppercase text-gray-600">
+              Current offer{trade.current_offer.from_player_id && ` from ${formatPlayer(trade.current_offer.from_player_id)}`}
+            </span>
             <div className="font-mono text-[10px] mt-0.5 space-y-0.5">
               <div className="text-neo-green">Offer: {formatBundle(trade.current_offer.offer)}</div>
               <div className="text-neo-pink">Request: {formatBundle(trade.current_offer.request)}</div>

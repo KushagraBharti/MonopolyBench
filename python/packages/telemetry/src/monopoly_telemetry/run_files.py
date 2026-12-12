@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
+import os
 import re
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .writer_jsonl import append_jsonl, atomic_write
+from .inventory import file_fingerprint
+from .writer_jsonl import decode_json, encode_json, append_jsonl, atomic_write
 
 
 @dataclass
@@ -75,7 +76,7 @@ class RunFiles:
         turn_index = snapshot.get("turn_index", 0)
         canonical_path = self.snapshots_dir / f"turn_{turn_index:04d}.json"
         canonical_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True)
+        payload = encode_json(snapshot)
         if not canonical_path.exists():
             self._write_text(canonical_path, payload, encoding="utf-8")
             return canonical_path
@@ -92,22 +93,17 @@ class RunFiles:
 
     def snapshot_exists(self, snapshot: dict[str, Any]) -> bool:
         """Whether these exact snapshot bytes are already saved for their turn."""
-        payload = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True)
+        payload = encode_json(snapshot)
         turn_index = int(snapshot.get("turn_index", 0))
         return any(path.read_text(encoding="utf-8") == payload
                    for path in self.snapshots_dir.glob(f"turn_{turn_index:04d}*.json"))
 
     def write_summary(self, summary: dict[str, Any]) -> None:
-        self.summary_path.parent.mkdir(parents=True, exist_ok=True)
-        self._write_text(self.summary_path,
-            json.dumps(summary, separators=(",", ":"), ensure_ascii=True),
-            encoding="utf-8",
-        )
+        self.write_json_artifact(self.summary_path, summary)
 
     def write_json_artifact(self, path: Path, payload: dict[str, Any] | list[Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
         self._write_text(path,
-            json.dumps(payload, separators=(",", ":"), ensure_ascii=True),
+            encode_json(payload),
             encoding="utf-8",
         )
 
@@ -137,7 +133,7 @@ class RunFiles:
         response: dict[str, Any] | None,
         parsed: dict[str, Any] | None,
     ) -> None:
-        prefix = _prompt_file_prefix(decision_id, attempt_index=attempt_index)
+        prefix = prompt_file_prefix(decision_id, attempt_index)
         self.prompts_dir.mkdir(parents=True, exist_ok=True)
         try:
             self._write_prompt_artifact_files(
@@ -149,7 +145,7 @@ class RunFiles:
                 parsed=parsed,
             )
         except OSError:
-            compact_prefix = _compact_prompt_file_prefix(decision_id, attempt_index=attempt_index)
+            compact_prefix = prompt_file_prefix(decision_id, attempt_index, compact=True)
             if compact_prefix == prefix:
                 raise
             self._write_prompt_artifact_files(
@@ -173,26 +169,9 @@ class RunFiles:
     ) -> None:
         if system_prompt is not None:
             self._write_evidence(self.prompts_dir / f"{prefix}_system.txt", system_prompt)
-        if user_payload is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_user.json",
-                json.dumps(user_payload, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
-        if tools is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_tools.json",
-                json.dumps(tools, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
-        if response is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_response.json",
-                json.dumps(response, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
-        if parsed is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_parsed.json",
-                json.dumps(parsed, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
+        for name, value in (("user", user_payload), ("tools", tools), ("response", response), ("parsed", parsed)):
+            if value is not None:
+                self._write_evidence(self.prompts_dir / f"{prefix}_{name}.json", encode_json(value))
 
     def write_quality_artifacts(
         self,
@@ -204,7 +183,7 @@ class RunFiles:
     ) -> None:
         if self.quality_dir is None:
             return
-        prefix = _prompt_file_prefix(decision_id, attempt_index=attempt_index)
+        prefix = prompt_file_prefix(decision_id, attempt_index)
         self.quality_dir.mkdir(parents=True, exist_ok=True)
         if request_text is not None:
             self._write_evidence(self.quality_dir / f"{prefix}_request.txt", request_text)
@@ -231,9 +210,18 @@ def evidence_paths(directory: Path, pattern: str = "*.json") -> list[Path]:
 
 
 def init_run_files(runs_dir: Path, run_id: str) -> RunFiles:
-    run_files = build_run_files(runs_dir, run_id)
-    run_files.snapshots_dir.mkdir(parents=True, exist_ok=True)
-    return run_files
+    files = build_run_files(runs_dir, run_id)
+    files.snapshots_dir.mkdir(parents=True, exist_ok=True)
+    return files
+
+
+def read_json_object(path: Path) -> dict[str, Any]:
+    """Return an empty object for missing or damaged optional report inputs."""
+    try:
+        parsed = decode_json(path.read_bytes())
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def build_run_files(
@@ -242,12 +230,12 @@ def build_run_files(
     *,
     quality_base_dir: Path | None = None,
 ) -> RunFiles:
+    """Describe a run without creating directories on a reader's behalf."""
     run_dir = runs_dir / run_id
     snapshots_dir = run_dir / "state"
     prompts_dir = run_dir / "prompts"
     quality_root = quality_base_dir if quality_base_dir is not None else runs_dir.parent / "quality_check"
     quality_dir = quality_root / run_id
-    snapshots_dir.mkdir(parents=True, exist_ok=True)
     return RunFiles(
         run_id=run_id,
         run_dir=run_dir,
@@ -381,10 +369,8 @@ def _artifact_entry(label: str, run_dir: Path, path: Path) -> dict[str, Any]:
         "relative_path": _relative_path(run_dir, path),
         "exists": path.exists(),
     }
-    if path.exists() and path.is_file():
-        data = path.read_bytes()
-        entry["bytes"] = len(data)
-        entry["sha256"] = hashlib.sha256(data).hexdigest()
+    if entry["exists"] and path.is_file():
+        entry.update(file_fingerprint(path))
     return entry
 
 
@@ -395,19 +381,13 @@ def _relative_path(root: Path, path: Path) -> str:
         return str(path)
 
 
-def _prompt_file_prefix(decision_id: str, *, attempt_index: int) -> str:
+def prompt_file_prefix(decision_id: str, attempt_index: int = 0, *, compact: bool = False) -> str:
+    """The normal and path-length fallback names shared by writers and readers."""
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", decision_id.strip())
     safe = safe.strip("._-") or "decision"
-    if attempt_index <= 0:
-        return f"decision_{safe}"
-    return f"decision_{safe}_retry{attempt_index}"
-
-
-def _compact_prompt_file_prefix(decision_id: str, *, attempt_index: int) -> str:
-    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", decision_id.strip())
-    safe = safe.strip("._-") or "decision"
-    digest = hashlib.sha1(safe.encode("utf-8")).hexdigest()[:10]
-    safe = f"{safe[:23]}-{digest}"
+    if compact:
+        digest = hashlib.sha1(safe.encode("utf-8")).hexdigest()[:10]
+        safe = f"{safe[:23]}-{digest}"
     if attempt_index <= 0:
         return f"decision_{safe}"
     return f"decision_{safe}_retry{attempt_index}"
@@ -415,19 +395,11 @@ def _compact_prompt_file_prefix(decision_id: str, *, attempt_index: int) -> str:
 
 def _next_snapshot_variant_path(snapshots_dir: Path, turn_index: int, kind: str) -> Path:
     prefix = f"turn_{turn_index:04d}_{kind}_"
-    pattern = re.compile(rf"^{re.escape(prefix)}(?P<num>[0-9]+)\.json$")
+    # Avoid a filesystem stat per snapshot from every previous turn.
     max_seen = 0
-    if snapshots_dir.exists():
-        for path in snapshots_dir.iterdir():
-            if not path.is_file():
-                continue
-            match = pattern.match(path.name)
-            if not match:
-                continue
-            try:
-                num = int(match.group("num"))
-            except (TypeError, ValueError):
-                continue
-            if num > max_seen:
-                max_seen = num
+    for name in os.listdir(snapshots_dir):
+        if name.startswith(prefix) and name.endswith(".json"):
+            number = name[len(prefix):-5]
+            if number.isascii() and number.isdigit():
+                max_seen = max(max_seen, int(number))
     return snapshots_dir / f"{prefix}{max_seen + 1:04d}.json"

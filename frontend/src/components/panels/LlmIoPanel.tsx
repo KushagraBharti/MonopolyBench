@@ -1,706 +1,312 @@
-/* eslint-disable react-hooks/set-state-in-effect */
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useGameStore } from '@/state/store';
-import { NeoBadge } from '@/components/ui/NeoPrimitive';
-import { cn } from '@/components/ui/cn';
-import { getPlayerColor } from '@/domain/monopoly/colors';
-import type { DecisionAttempt, DecisionBundle, DecisionSummary } from '@/net/decisions';
-import { fetchDecisionBundle, fetchDecisionList } from '@/net/decisions';
-import { isDecisionResolved } from '@/domain/decisionOutcome';
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { useGameStore } from '@/state/store'
+import { CopyButton } from '@/components/ui/CopyButton'
+import { NeoBadge } from '@/components/ui/NeoPrimitive'
+import { cn } from '@/components/ui/cn'
+import { getPlayerColor } from '@/domain/monopoly/colors'
+import { describeDecision, type AttemptView } from '@/domain/activity'
+import { hasFinalAction, isDecisionResolved } from '@/domain/decisionOutcome'
+import { fetchDecisionList, type DecisionPage, type DecisionSummary } from '@/net/decisions'
+import { useDecisionBundle } from './useDecisionBundle'
 
-type DiffLine = {
-  type: 'add' | 'remove' | 'context';
-  text: string;
-};
+// Stable key order avoids noisy diffs between equivalent JSON objects.
+function formatJson(value: unknown): string | null {
+  if (value == null) return null
+  if (typeof value === 'string') return value
+  return JSON.stringify(value, (_key, item) =>
+    item && typeof item === 'object' && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)))
+      : item, 2)
+}
 
-type DiffResult = {
-  lines: DiffLine[];
-  truncated: boolean;
-};
+type DiffLine = { type: 'add' | 'remove' | 'context'; text: string }
 
-const MAX_DIFF_CELLS = 200000;
-const COPY_RESET_MS = 1400;
-
-const formatAttemptLabel = (index: number): string => (index <= 0 ? 'Initial' : `Retry ${index}`);
-
-const stableNormalize = (value: unknown): unknown => {
-  if (Array.isArray(value)) {
-    return value.map(stableNormalize);
-  }
-  if (value && typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
-      a.localeCompare(b)
-    );
-    const next: Record<string, unknown> = {};
-    for (const [key, entry] of entries) {
-      next[key] = stableNormalize(entry);
-    }
-    return next;
-  }
-  return value;
-};
-
-const formatJson = (value: unknown): string | null => {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(stableNormalize(value), null, 2);
-  } catch {
-    return String(value);
-  }
-};
-
-const diffLines = (leftText: string, rightText: string): DiffResult => {
-  const left = leftText.split('\n');
-  const right = rightText.split('\n');
-  const size = left.length * right.length;
-  if (size > MAX_DIFF_CELLS) {
-    return { lines: [], truncated: true };
-  }
-  const dp: number[][] = Array.from({ length: left.length + 1 }, () =>
-    Array(right.length + 1).fill(0)
-  );
-  for (let i = left.length - 1; i >= 0; i -= 1) {
-    for (let j = right.length - 1; j >= 0; j -= 1) {
-      if (left[i] === right[j]) {
-        dp[i][j] = dp[i + 1][j + 1] + 1;
-      } else {
-        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
+function diffLines(leftText: string, rightText: string): DiffLine[] | null {
+  const left = leftText.split('\n')
+  const right = rightText.split('\n')
+  if (left.length * right.length > 200_000) return null
+  const width = right.length + 1
+  const lengths = new Uint32Array((left.length + 1) * width)
+  for (let i = left.length - 1; i >= 0; i--) {
+    for (let j = right.length - 1; j >= 0; j--) {
+      const cell = i * width + j
+      lengths[cell] = left[i] === right[j] ? lengths[cell + width + 1] + 1 : Math.max(lengths[cell + width], lengths[cell + 1])
     }
   }
-  const lines: DiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < left.length && j < right.length) {
+  const lines: DiffLine[] = []
+  let i = 0, j = 0
+  while (i < left.length || j < right.length) {
+    const cell = i * width + j
     if (left[i] === right[j]) {
-      lines.push({ type: 'context', text: left[i] });
-      i += 1;
-      j += 1;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      lines.push({ type: 'remove', text: left[i] });
-      i += 1;
+      lines.push({ type: 'context', text: left[i++] })
+      j++
+    } else if (j === right.length || (i < left.length && lengths[cell + width] >= lengths[cell + 1])) {
+      lines.push({ type: 'remove', text: left[i++] })
     } else {
-      lines.push({ type: 'add', text: right[j] });
-      j += 1;
+      lines.push({ type: 'add', text: right[j++] })
     }
   }
-  while (i < left.length) {
-    lines.push({ type: 'remove', text: left[i] });
-    i += 1;
-  }
-  while (j < right.length) {
-    lines.push({ type: 'add', text: right[j] });
-    j += 1;
-  }
-  return { lines, truncated: false };
-};
+  return lines
+}
 
-const CopyButton = ({
-  value,
-  label,
-  onCopied,
-}: {
-  value: string | null;
-  label: string;
-  onCopied: (label: string) => void;
-}) => {
-  const handleCopy = async () => {
-    if (!value) return;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(value);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = value;
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.focus();
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-      }
-      onCopied(`Copied ${label}`);
-    } catch {
-      onCopied('Copy failed');
-    }
-  };
-
-  return (
-    <button
-      type="button"
-      onClick={handleCopy}
-      disabled={!value}
-      className={cn(
-        'text-[9px] py-0.5 px-2 font-bold uppercase rounded-[2px] border transition-colors',
-        value ? 'bg-neo-yellow/80 text-black border-black/20 hover:bg-neo-yellow' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
-      )}
-    >
-      Copy
-    </button>
-  );
-};
-
-const ArtifactSection = ({
-  title,
-  value,
-  onCopied,
-}: {
-  title: string;
-  value: string | null;
-  onCopied: (label: string) => void;
-}) => (
-  <div className="border border-black/15 bg-white rounded-[2px] flex flex-col min-h-[120px]">
-    <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-black/10 bg-neo-bg/60">
+const ArtifactSection = memo(function ArtifactSection({ title, data }: { title: string; data: unknown }) {
+  const value = formatJson(data)
+  return <section className="min-w-0 border border-black/15 bg-white rounded-[2px]">
+    <header className="flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-black/10 bg-neo-bg/60">
       <span className="text-[10px] font-black uppercase tracking-wide text-gray-700">{title}</span>
-      <CopyButton value={value} label={title} onCopied={onCopied} />
-    </div>
-    <div className="p-2.5 text-[11px] font-mono whitespace-pre-wrap overflow-auto text-gray-700 leading-relaxed">
-      {value ? value : <span className="text-gray-400 italic">Artifact unavailable.</span>}
-    </div>
+      <CopyButton value={value} label={title} />
+    </header>
+    <pre className="max-h-[42vh] overflow-auto p-2.5 text-[11px] font-mono whitespace-pre-wrap break-words text-gray-700 leading-relaxed brutal-scroll">
+      {value ?? <span className="text-gray-500 italic">Artifact unavailable.</span>}
+    </pre>
+  </section>
+})
+
+const DiffSection = memo(function DiffSection({ title, a, b }: { title: string; a: unknown; b: unknown }) {
+  const left = formatJson(a), right = formatJson(b)
+  const lines = left !== null && right !== null ? diffLines(left, right) : null
+  return <section className="border border-black/15 bg-white rounded-[2px]">
+    <div className="px-2 py-1 border-b border-black/10 bg-neo-bg/60 text-[10px] font-black uppercase">{title}</div>
+    {left === null && right === null ? <p className="p-2 text-[11px] text-gray-500">Artifact unavailable.</p>
+      : !lines ? <>
+        {left !== null && right !== null && <p className="p-2 text-[11px] text-gray-600">Large diff. Showing both records in full.</p>}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 p-2 text-[11px] font-mono">
+          {[left, right].map((text, index) => <pre key={index} className="overflow-auto border border-black/10 p-2 bg-gray-50 whitespace-pre-wrap">{text ?? 'Missing'}</pre>)}
+        </div>
+      </> : <div className="p-2 text-[11px] font-mono whitespace-pre-wrap max-h-60 overflow-auto brutal-scroll">
+        {lines.map(({ type, text }, index) => <div key={index} className={cn('flex gap-2',
+          type === 'add' ? 'text-green-800' : type === 'remove' ? 'text-red-800' : 'text-gray-600'
+        )}>
+          <span className="w-4 shrink-0">{type === 'add' ? '+' : type === 'remove' ? '-' : ' '}</span>
+          <span className="flex-1 break-words">{text}</span>
+        </div>)}
+      </div>}
+  </section>
+})
+
+function AttemptSelect({ label, attempts, value, onChange }: {
+  label: string
+  attempts: AttemptView[]
+  value: AttemptView
+  onChange: (index: number) => void
+}) {
+  return <label className="text-[10px] font-bold uppercase flex flex-wrap items-center gap-1">
+    {label}
+    <select className="border border-black/20 rounded-[2px] px-1.5 py-1 text-[11px] font-mono bg-white"
+      value={value.index} onChange={event => onChange(Number(event.target.value))}>
+      {attempts.map(attempt => <option key={attempt.index} value={attempt.index}>{attempt.label}</option>)}
+    </select>
+  </label>
+}
+
+function identity(attempt: AttemptView) {
+  return [attempt.label, attempt.requestedModel && `requested ${attempt.requestedModel}`,
+    attempt.returnedModel && `returned ${attempt.returnedModel}`,
+    attempt.withoutPrivateThought && 'without private thoughts'].filter(Boolean).join(' · ')
+}
+
+function parsedCall(attempt?: AttemptView) {
+  return attempt?.record.parsed_tool_calls ?? attempt?.record.parsed_tool_call
+}
+
+function errors(attempt?: AttemptView) {
+  return attempt?.errors.length ? attempt.errors.join('\n') : null
+}
+
+function DecisionPanel({ runId, jobId, decisionId, revision }: {
+  runId: string
+  jobId?: string
+  decisionId: string
+  revision: number
+}) {
+  const { bundle, loading, error, refresh } = useDecisionBundle(runId, decisionId, jobId, revision)
+  const view = useMemo(() => bundle && describeDecision(bundle, null), [bundle])
+  const [selected, setSelected] = useState<number>()
+  const [compare, setCompare] = useState(false)
+  const [left, setLeft] = useState<number>()
+  const [right, setRight] = useState<number>()
+  if (error) return <p className="p-3 text-xs text-red-800" role="alert">{error}
+    <button type="button" className="ml-2 underline" onClick={refresh}>Try again</button>
+  </p>
+  if (!bundle || !view) return <p className="p-3 text-xs text-gray-600" role="status">Loading decision…</p>
+
+  const { attempts, retried, defaultActionApplied } = view
+  const latest = attempts.at(-1)
+  const attempt = attempts.find(a => a.index === selected) ?? latest
+  const a = attempts.find(a => a.index === left) ?? attempts[0]
+  const b = attempts.find(a => a.index === right) ?? latest
+  const comparing = compare && attempts.length > 1 && a && b
+  const final = hasFinalAction(bundle)
+  return <div className="flex flex-col min-h-0 min-w-0 gap-2 overflow-y-auto lg:overflow-hidden brutal-scroll">
+    <header className="border border-black/15 bg-white rounded-[2px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 p-2 border-b border-black/10 bg-neo-bg/60">
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-[10px] font-black uppercase break-all">LLM I/O #{decisionId}</span>
+          {bundle.summary?.decision_type && <NeoBadge>{bundle.summary.decision_type}</NeoBadge>}
+          {retried && <NeoBadge variant="warning">Retry</NeoBadge>}
+          {defaultActionApplied && <NeoBadge variant="error" title={view.outcome}>Default action applied</NeoBadge>}
+          {!final && <NeoBadge variant="warning">Provisional</NeoBadge>}
+          {loading ? <span role="status" className="text-xs">Updating…</span> : !final &&
+            <button type="button" className="px-1 text-xs underline" onClick={refresh}>Refresh</button>}
+        </div>
+        {attempts.length > 1 && attempt && <div className="flex items-center gap-2">
+          {!comparing && <AttemptSelect label="Attempt" value={attempt} attempts={attempts} onChange={setSelected} />}
+          <button type="button" aria-pressed={Boolean(comparing)} onClick={() => setCompare(!compare)}
+            className={cn('brutal-btn text-[10px] min-h-7 px-2 py-1', comparing && 'bg-black text-white')}>Compare</button>
+        </div>}
+      </div>
+      {!comparing && attempt && <dl className="px-2 py-1.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-[10px]">
+        <dt className="font-bold uppercase text-gray-600">Attempt</dt>
+        <dd className="font-mono">{attempt.label}</dd>
+        <dt className="font-bold uppercase text-gray-600">Requested model</dt>
+        <dd className="font-mono break-all">{attempt.requestedModel ?? 'Not recorded'}</dd>
+        <dt className="font-bold uppercase text-gray-600">Returned model</dt>
+        <dd className="font-mono break-all">{attempt.returnedModel ?? 'Not reported by the provider'}</dd>
+        {defaultActionApplied && <>
+          <dt className="font-bold uppercase text-gray-600">Applied action</dt>
+          <dd>{view.outcome}</dd>
+        </>}
+      </dl>}
+    </header>
+    {comparing ? <div className="space-y-2 lg:flex-1 lg:min-h-0 lg:overflow-y-auto brutal-scroll">
+      <div className="flex flex-wrap items-center gap-3 p-2 bg-neo-bg/60">
+        <AttemptSelect label="Attempt A" value={a} attempts={attempts} onChange={setLeft} />
+        <AttemptSelect label="Attempt B" value={b} attempts={attempts} onChange={setRight} />
+        <div className="text-[10px] font-mono text-gray-600 break-words">{identity(a)} vs {identity(b)}</div>
+      </div>
+      <DiffSection title="Input Payload Diff" a={a.record.user_payload} b={b.record.user_payload} />
+      <DiffSection title="Raw Response Diff" a={a.record.response} b={b.record.response} />
+      <DiffSection title="Parsed Tool Call Diff" a={parsedCall(a)} b={parsedCall(b)} />
+      <DiffSection title="Validation Errors Diff" a={errors(a)} b={errors(b)} />
+    </div> : <div key={attempt?.index} className="grid grid-cols-1 lg:flex-1 lg:min-h-0 lg:grid-cols-2 gap-2">
+      <div className="space-y-2 lg:min-h-0 lg:overflow-y-auto brutal-scroll">
+        <ArtifactSection title="System Prompt" data={attempt?.record.system_prompt} />
+        <ArtifactSection title="Input Payload" data={attempt?.record.user_payload} />
+        <ArtifactSection title="Tools Schema" data={attempt?.record.tools} />
+      </div>
+      <div className="space-y-2 lg:min-h-0 lg:overflow-y-auto brutal-scroll">
+        <ArtifactSection title="Raw Response" data={attempt?.record.response} />
+        <ArtifactSection title="Parsed Tool Call" data={parsedCall(attempt)} />
+        <ArtifactSection title="Validation Errors" data={errors(attempt)} />
+        <ArtifactSection title="Tool Action" data={attempt?.record.tool_action} />
+        {(final || bundle.final_action != null) &&
+          <ArtifactSection title={final ? 'Final Action' : 'Provisional Action'} data={bundle.final_action} />}
+      </div>
+    </div>}
   </div>
-);
+}
 
-const DiffSection = ({
-  title,
-  leftValue,
-  rightValue,
-}: {
-  title: string;
-  leftValue: string | null;
-  rightValue: string | null;
-}) => {
-  if (!leftValue && !rightValue) {
-    return (
-      <div className="border border-black/15 bg-white rounded-[2px]">
-        <div className="px-2 py-1 border-b border-black/10 bg-neo-bg/60 text-[10px] font-black uppercase">
-          {title}
-        </div>
-        <div className="p-2 text-[11px] text-gray-400">Artifact unavailable.</div>
-      </div>
-    );
-  }
-  if (!leftValue || !rightValue) {
-    return (
-      <div className="border border-black/15 bg-white rounded-[2px]">
-        <div className="px-2 py-1 border-b border-black/10 bg-neo-bg/60 text-[10px] font-black uppercase">
-          {title}
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 p-2 text-[11px] font-mono">
-          <div className="border border-black/10 p-2 bg-gray-50 whitespace-pre-wrap">
-            {leftValue ?? 'Missing'}
-          </div>
-          <div className="border border-black/10 p-2 bg-gray-50 whitespace-pre-wrap">
-            {rightValue ?? 'Missing'}
-          </div>
-        </div>
-      </div>
-    );
+function DecisionList({ page, selected, onSelect }: {
+  page: DecisionPage
+  selected?: string | null
+  onSelect: (decisionId: string) => void
+}) {
+  const participants = useGameStore(state => state.runStatus.players)
+  const [search, setSearch] = useState('')
+  const selectedRow = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    selectedRow.current?.scrollIntoView({ block: 'nearest' })
+  }, [selected])
+
+  const names = new Map(participants?.map(player => [player.player_id, player.name]))
+  const playerName = (id: string) => names.get(id) ?? id
+  const groups = new Map<number | null, DecisionSummary[]>()
+  const query = search.trim().toLowerCase()
+  for (const row of page.decisions) {
+    const label = [row.decision_id, row.decision_type, playerName(row.player_id ?? ''), row.turn_index]
+    if (query && !label.join(' ').toLowerCase().includes(query)) continue
+    const turn = row.turn_index ?? null
+    if (!groups.has(turn)) groups.set(turn, [])
+    groups.get(turn)!.push(row)
   }
 
-  const diff = diffLines(leftValue, rightValue);
-  if (diff.truncated) {
-    return (
-      <div className="border border-black/15 bg-white rounded-[2px]">
-        <div className="px-2 py-1 border-b border-black/10 bg-neo-bg/60 text-[10px] font-black uppercase">
-          {title}
-        </div>
-        <div className="p-2 text-[11px] text-gray-500">
-          Diff too large to render. Showing raw side by side.
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 p-2 text-[11px] font-mono">
-          <div className="border border-black/10 p-2 bg-gray-50 whitespace-pre-wrap">{leftValue}</div>
-          <div className="border border-black/10 p-2 bg-gray-50 whitespace-pre-wrap">{rightValue}</div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="border border-black/15 bg-white rounded-[2px]">
-      <div className="px-2 py-1 border-b border-black/10 bg-neo-bg/60 text-[10px] font-black uppercase">
-        {title}
-      </div>
-      <div className="p-2 text-[11px] font-mono whitespace-pre-wrap max-h-[240px] overflow-auto">
-        {diff.lines.map((line, idx) => (
-          <div
-            key={`${title}-${idx}`}
-            className={cn(
-              'flex gap-2',
-              line.type === 'add' && 'text-neo-green',
-              line.type === 'remove' && 'text-neo-pink',
-              line.type === 'context' && 'text-gray-600'
-            )}
-          >
-            <span className="w-4 shrink-0">{line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}</span>
-            <span className="flex-1">{line.text}</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-};
-
-const buildAttemptMap = (attempts: DecisionAttempt[]) =>
-  new Map(attempts.map((attempt) => [attempt.attempt_index, attempt]));
-
-/** Model in this attempt's response; sequence metadata can describe a later attempt. */
-const getReturnedModel = (attempt: DecisionAttempt | undefined): string | null => {
-  const response = attempt?.response as Record<string, unknown> | null | undefined;
-  if (response && typeof response.model === 'string' && response.model) return response.model;
-  return null;
-};
-
-const DEFAULT_ACTION_TITLE =
-  'No valid model action was accepted, so the engine applied its deterministic default action. This is not a fallback model.';
-
-const getAttemptLabel = (attempt: DecisionAttempt | undefined) =>
-  attempt ? [formatAttemptLabel(attempt.attempt_index),
-    attempt.requested_model ? `requested ${attempt.requested_model}` : null,
-    getReturnedModel(attempt) ? `returned ${getReturnedModel(attempt)}` : null,
-    attempt.response_condition?.includes('without_private_thought') ? 'without private thoughts' : null,
-  ].filter(Boolean).join(' · ') : 'Unknown';
-
-const normalizeErrors = (errors: string[] | null | undefined): string | null => {
-  if (!errors || errors.length === 0) return null;
-  return errors.join('\n');
-};
-
-export const LlmIoPanel = ({ jobId, cursor = 0, revision = 0, onPageSize }: { jobId?: string; cursor?: number; revision?: number; onPageSize?: (size: number) => void } = {}) => {
-  const runId = useGameStore((state) => state.runStatus.runId);
-  const players = useGameStore((state) => state.runStatus.players ?? []);
-  const selectedDecisionId = useGameStore((state) => state.llmIoSelectedDecisionId);
-  const selectedAttempt = useGameStore((state) => state.llmIoSelectedAttempt);
-  const compareMode = useGameStore((state) => state.llmIoCompareMode);
-  const compareAttemptA = useGameStore((state) => state.llmIoCompareAttemptA);
-  const compareAttemptB = useGameStore((state) => state.llmIoCompareAttemptB);
-  const setSelectedDecisionId = useGameStore((state) => state.setLlmIoSelectedDecisionId);
-  const setSelectedAttempt = useGameStore((state) => state.setLlmIoSelectedAttempt);
-  const setCompareMode = useGameStore((state) => state.setLlmIoCompareMode);
-  const setCompareAttempts = useGameStore((state) => state.setLlmIoCompareAttempts);
-
-  const [decisions, setDecisions] = useState<DecisionSummary[]>([]);
-  const [bundle, setBundle] = useState<DecisionBundle | null>(null);
-  const [decisionError, setDecisionError] = useState<string | null>(null);
-  const [bundleError, setBundleError] = useState<string | null>(null);
-  const [loadingDecisions, setLoadingDecisions] = useState(false);
-  const [loadingBundle, setLoadingBundle] = useState(false);
-  const [search, setSearch] = useState('');
-  const [copyNotice, setCopyNotice] = useState<string | null>(null);
-  const noticeTimerRef = useRef<number | null>(null);
-  const selectedDecisionRef = useRef<string | null>(selectedDecisionId);
-  const activeBundle = selectedDecisionId ? bundle : null;
-
-  const playerNames = useMemo(() => {
-    const map = new Map<string, string>();
-    players.forEach((player) => {
-      map.set(player.player_id, player.name);
-    });
-    return map;
-  }, [players]);
-
-  useEffect(() => {
-    selectedDecisionRef.current = selectedDecisionId;
-  }, [selectedDecisionId]);
-
-  useEffect(() => {
-    if (!runId) return;
-    let active = true;
-    setLoadingDecisions(true);
-    setDecisionError(null);
-    fetchDecisionList(runId, 300, jobId, cursor)
-      .then((data) => {
-        if (!active) return;
-        setDecisions(data);
-        onPageSize?.(data.length);
-        if (!data.length) {
-          setSelectedDecisionId(null);
-          return;
-        }
-        const currentSelected = selectedDecisionRef.current;
-        if (!currentSelected || !data.some((item) => item.decision_id === currentSelected)) {
-          setSelectedDecisionId(data[data.length - 1].decision_id);
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        setDecisionError(err instanceof Error ? err.message : 'Failed to load decisions');
-        setDecisions([]);
-      })
-      .finally(() => {
-        if (!active) return;
-        setLoadingDecisions(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [runId, jobId, cursor, revision, onPageSize, setSelectedDecisionId]);
-
-  useEffect(() => {
-    if (!runId || !selectedDecisionId) return;
-    let active = true;
-    setLoadingBundle(true);
-    setBundleError(null);
-    fetchDecisionBundle(runId, selectedDecisionId, jobId)
-      .then((data) => {
-        if (!active) return;
-        setBundle(data);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setBundleError(err instanceof Error ? err.message : 'Failed to load decision bundle');
-        setBundle(null);
-      })
-      .finally(() => {
-        if (!active) return;
-        setLoadingBundle(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [runId, selectedDecisionId, jobId, revision]);
-
-  useEffect(() => {
-    if (!activeBundle) return;
-    const attemptIndices = activeBundle.attempts.map((attempt) => attempt.attempt_index);
-    if (!attemptIndices.length) return;
-    const latest = attemptIndices[attemptIndices.length - 1];
-    if (selectedAttempt === null || !attemptIndices.includes(selectedAttempt)) {
-      setSelectedAttempt(latest);
-    }
-    if (attemptIndices.length < 2 && compareMode) {
-      setCompareMode(false);
-      return;
-    }
-    if (!compareMode) return;
-    const nextA = compareAttemptA !== null && attemptIndices.includes(compareAttemptA) ? compareAttemptA : attemptIndices[0];
-    const nextB = compareAttemptB !== null && attemptIndices.includes(compareAttemptB) ? compareAttemptB : latest;
-    if (nextA !== compareAttemptA || nextB !== compareAttemptB) {
-      setCompareAttempts(nextA, nextB);
-    }
-  }, [
-    activeBundle,
-    selectedAttempt,
-    setSelectedAttempt,
-    compareMode,
-    compareAttemptA,
-    compareAttemptB,
-    setCompareMode,
-    setCompareAttempts,
-  ]);
-
-  useEffect(() => {
-    if (!copyNotice) return;
-    if (noticeTimerRef.current) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setCopyNotice(null);
-      noticeTimerRef.current = null;
-    }, COPY_RESET_MS);
-    return () => {
-      if (noticeTimerRef.current) {
-        window.clearTimeout(noticeTimerRef.current);
-        noticeTimerRef.current = null;
-      }
-    };
-  }, [copyNotice]);
-
-  const attemptMap = useMemo(() => buildAttemptMap(activeBundle?.attempts ?? []), [activeBundle]);
-  const attemptIndices = useMemo(
-    () => (activeBundle?.attempts ?? []).map((attempt) => attempt.attempt_index),
-    [activeBundle]
-  );
-  const latestAttempt = attemptIndices.length ? attemptIndices[attemptIndices.length - 1] : null;
-  const selectedAttemptItem = selectedAttempt !== null ? attemptMap.get(selectedAttempt) : undefined;
-
-  const searchLower = search.trim().toLowerCase();
-  const filteredDecisions = useMemo(() => {
-    if (!searchLower) return decisions;
-    return decisions.filter((entry) => {
-      const playerName = entry.player_id ? playerNames.get(entry.player_id) ?? entry.player_id : '';
-      const haystack = `${entry.decision_id} ${entry.decision_type ?? ''} ${playerName} ${entry.turn_index ?? ''}`.toLowerCase();
-      return haystack.includes(searchLower);
-    });
-  }, [decisions, searchLower, playerNames]);
-
-  const groupedDecisions = useMemo(() => {
-    const groups = new Map<number | null, DecisionSummary[]>();
-    filteredDecisions.forEach((entry) => {
-      const key = entry.turn_index ?? null;
-      const list = groups.get(key) ?? [];
-      list.push(entry);
-      groups.set(key, list);
-    });
-    const ordered = Array.from(groups.entries()).sort(([a], [b]) => {
-      if (a === null) return 1;
-      if (b === null) return -1;
-      return a - b;
-    });
-    return ordered.map(([turnIndex, entries]) => ({ turnIndex, entries }));
-  }, [filteredDecisions]);
-
-  const renderDecisionItem = (entry: DecisionSummary) => {
-    const isSelected = entry.decision_id === selectedDecisionId;
-    const playerId = entry.player_id ?? 'unknown';
-    const playerName = playerNames.get(playerId) ?? playerId;
-    const decisionType = entry.decision_type ?? 'UNKNOWN';
-    const suffix = entry.decision_id.slice(-6);
-    return (
-      <button
-        key={entry.decision_id}
-        type="button"
-        onClick={() => setSelectedDecisionId(entry.decision_id)}
-        className={cn(
-          'border border-black/15 rounded-[2px] p-2 text-left bg-white transition-all hover:border-black/30',
-          isSelected && 'bg-neo-yellow/20 border-neo-yellow/50'
-        )}
-      >
-        <div className="flex items-center gap-2">
-          <span
-            className="w-2.5 h-2.5 rounded-sm border border-black"
-            style={{ backgroundColor: getPlayerColor(playerId) }}
-          />
-          <span className="text-[10px] font-bold uppercase">{playerName}</span>
-          <span className="text-[9px] font-mono text-gray-500">#{suffix}</span>
-        </div>
-        <div className="text-[10px] uppercase font-black mt-1">{decisionType}</div>
-        <div className="flex flex-wrap gap-1 mt-1">
-          {entry.retry_used && (
-            <NeoBadge variant="warning" className="text-[8px] py-0 px-1">
-              RETRY
-            </NeoBadge>
-          )}
-          {isDecisionResolved(entry) && entry.fallback_used && (
-            <NeoBadge variant="error" className="text-[8px] py-0 px-1" title={DEFAULT_ACTION_TITLE}>
-              Default action applied
-            </NeoBadge>
-          )}
-        </div>
-      </button>
-    );
-  };
-
-  const leftPayload = formatJson(selectedAttemptItem?.user_payload);
-  const leftTools = formatJson(selectedAttemptItem?.tools);
-  const leftSystem = selectedAttemptItem?.system_prompt ?? null;
-  const rightResponse = formatJson(selectedAttemptItem?.response);
-  const rightParsed = formatJson(selectedAttemptItem?.parsed_tool_call);
-  const rightErrors = normalizeErrors(selectedAttemptItem?.validation_errors ?? null);
-  const rightToolAction = formatJson(selectedAttemptItem?.tool_action);
-  const finalAction = formatJson(activeBundle?.final_action ?? null);
-
-  const attemptA = compareAttemptA !== null ? attemptMap.get(compareAttemptA) : undefined;
-  const attemptB = compareAttemptB !== null ? attemptMap.get(compareAttemptB) : undefined;
-
-  if (!runId) {
-    return (
-      <div className="h-full flex items-center justify-center text-sm text-gray-500">
-        No active run. Start a run to inspect decisions.
-      </div>
-    );
-  }
-
-  return (
-    <div className="h-full flex flex-col min-h-0">
-      {copyNotice && (
-        <div className="absolute top-4 right-6 bg-black/90 text-white text-[10px] font-bold px-3 py-1 rounded-[2px] shadow-[3px_3px_0_0_rgba(0,0,0,0.3)]">
-          {copyNotice}
+  return <>
+    <label className="block p-2 border-b border-black/10 bg-neo-bg/60 text-[10px] font-black uppercase tracking-wide">
+      Decisions
+      <input value={search} aria-label="Search decisions" onChange={event => setSearch(event.target.value)}
+        placeholder="Search this page" className="mt-1 w-full border border-black/20 rounded-[2px] px-2 py-1 text-[11px] font-mono font-normal bg-white" />
+    </label>
+    <div className="flex-1 overflow-y-auto p-2 space-y-2 brutal-scroll">
+      {groups.size === 0 && <p className="text-xs text-gray-600">{query ? 'No matching decisions.' : 'No decisions here yet.'}</p>}
+      {[...groups.entries()].sort(([a], [b]) => (a ?? Infinity) - (b ?? Infinity)).map(([turn, entries]) =>
+        <div key={turn ?? 'unknown'} className="space-y-1">
+          <div className="text-[10px] font-bold uppercase text-gray-600">{turn === null ? 'Unknown turn' : `Turn ${turn}`}</div>
+          {entries.map(entry => {
+            const current = entry.decision_id === selected
+            const player = entry.player_id ?? 'unknown'
+            return <button type="button" key={entry.decision_id} ref={current ? selectedRow : undefined} aria-pressed={current}
+              onClick={() => onSelect(entry.decision_id)}
+              className={cn('w-full border rounded-[2px] p-2 text-left hover:border-black/60',
+                current ? 'bg-neo-yellow/20 border-yellow-600' : 'bg-white border-black/15')}>
+              <span className="flex items-center gap-2">
+                <span className="size-2.5 shrink-0 rounded-sm border border-black" style={{ backgroundColor: getPlayerColor(player) }} />
+                <span className="text-[10px] font-bold uppercase truncate">{playerName(player)}</span>
+                <span className="text-[10px] font-mono text-gray-600">#{entry.decision_id.slice(-6)}</span>
+              </span>
+              <span className="block text-[10px] uppercase font-black mt-1 break-all">{entry.decision_type ?? 'Unknown'}</span>
+              {entry.retry_used && <NeoBadge variant="warning">Retry</NeoBadge>}
+              {isDecisionResolved(entry) && entry.fallback_used && <NeoBadge variant="error">Default action</NeoBadge>}
+            </button>
+          })}
         </div>
       )}
-      <div className="grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)_minmax(0,1fr)] gap-3 h-full min-h-0">
-        <div className="border border-black/15 bg-white rounded-[2px] flex flex-col min-h-0">
-          <div className="px-2 py-2 border-b border-black/10 bg-neo-bg/60">
-            <div className="text-[10px] font-black uppercase tracking-wider">Decisions</div>
-            <input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search..."
-              className="mt-2 w-full border border-black/20 rounded-[2px] px-2 py-1 text-[11px] font-mono bg-white focus:outline-none focus:border-black/40"
-            />
-          </div>
-          <div className="flex-1 overflow-y-auto p-2 space-y-2 brutal-scroll">
-            {loadingDecisions && <div className="text-[11px] text-gray-500">Loading decisions...</div>}
-            {decisionError && <div className="text-[11px] text-neo-pink">{decisionError}</div>}
-            {!loadingDecisions && !decisionError && groupedDecisions.length === 0 && (
-              <div className="text-[11px] text-gray-400">No decisions yet.</div>
-            )}
-            {groupedDecisions.map((group) => (
-              <div key={`turn-${group.turnIndex ?? 'unknown'}`} className="space-y-2">
-                <div className="text-[9px] font-bold uppercase text-gray-500">
-                  {group.turnIndex === null ? 'Unknown Turn' : `Turn ${group.turnIndex}`}
-                </div>
-                <div className="space-y-2">{group.entries.map(renderDecisionItem)}</div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="col-span-1 lg:col-span-2 flex flex-col min-h-0 gap-3">
-          <div className="border border-black/15 bg-white rounded-[2px]">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-2 border-b border-black/10 bg-neo-bg/60">
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-black uppercase">LLM I/O</span>
-                {activeBundle?.summary?.decision_type && (
-                  <NeoBadge variant="neutral" className="text-[8px] py-0 px-1">
-                    {activeBundle.summary.decision_type}
-                  </NeoBadge>
-                )}
-                {activeBundle?.retry_used && (
-                  <NeoBadge variant="warning" className="text-[8px] py-0 px-1">
-                    RETRY
-                  </NeoBadge>
-                )}
-                {isDecisionResolved(activeBundle?.summary) && activeBundle?.fallback_used && (
-                  <NeoBadge
-                    variant="error"
-                    className="text-[8px] py-0 px-1"
-                    title={activeBundle.fallback_reason ? `${DEFAULT_ACTION_TITLE} Reason: ${activeBundle.fallback_reason}.` : DEFAULT_ACTION_TITLE}
-                  >
-                    Default action applied
-                  </NeoBadge>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                {attemptIndices.length > 1 && !compareMode && (
-                  <label className="text-[9px] font-bold uppercase flex items-center gap-1">
-                    Attempt
-                    <select
-                      className="border border-black/20 rounded-[2px] px-2 py-1 text-[10px] font-mono"
-                      value={selectedAttempt ?? latestAttempt ?? ''}
-                      onChange={(event) => setSelectedAttempt(Number(event.target.value))}
-                    >
-                      {attemptIndices.map((index) => (
-                        <option key={`attempt-${index}`} value={index}>
-                          {formatAttemptLabel(index)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setCompareMode(!compareMode)}
-                  disabled={attemptIndices.length < 2}
-                  className={cn(
-                    'brutal-btn text-[9px] py-1 px-2 border-black',
-                    compareMode ? 'bg-black text-white' : 'bg-white text-black',
-                    attemptIndices.length < 2 && 'opacity-50 cursor-not-allowed'
-                  )}
-                >
-                  Compare
-                </button>
-              </div>
-            </div>
-            {activeBundle && !compareMode && (selectedAttemptItem ?? attemptMap.get(latestAttempt ?? -1)) && (() => {
-              const attempt = selectedAttemptItem ?? attemptMap.get(latestAttempt ?? -1);
-              const returned = getReturnedModel(attempt);
-              return (
-                <dl className="px-2 py-1.5 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-[10px]">
-                  <dt className="font-bold uppercase text-gray-500">Attempt</dt>
-                  <dd className="font-mono">{formatAttemptLabel(attempt?.attempt_index ?? 0)}</dd>
-                  <dt className="font-bold uppercase text-gray-500">Requested model</dt>
-                  <dd className="font-mono break-all">{attempt?.requested_model ?? 'Not recorded'}</dd>
-                  <dt className="font-bold uppercase text-gray-500">Returned model</dt>
-                  <dd className="font-mono break-all">{returned ?? 'Not reported by the provider'}</dd>
-                  {isDecisionResolved(activeBundle.summary) && activeBundle.fallback_used && (
-                    <>
-                      <dt className="font-bold uppercase text-gray-500">Applied action</dt>
-                      <dd>Engine default action{activeBundle.fallback_reason ? ` (${activeBundle.fallback_reason})` : ''}, not a model choice</dd>
-                    </>
-                  )}
-                </dl>
-              );
-            })()}
-            {loadingBundle && <div className="p-3 text-[11px] text-gray-500">Loading decision...</div>}
-            {bundleError && <div className="p-3 text-[11px] text-neo-pink">{bundleError}</div>}
-          </div>
-
-          {!loadingBundle && !bundleError && !activeBundle && (
-            <div className="flex-1 flex items-center justify-center text-sm text-gray-500">
-              Select a decision to inspect.
-            </div>
-          )}
-
-          {activeBundle && !compareMode && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 flex-1 min-h-0">
-              <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1 brutal-scroll">
-                <ArtifactSection title="System Prompt" value={leftSystem} onCopied={setCopyNotice} />
-                <ArtifactSection title="Input Payload" value={leftPayload} onCopied={setCopyNotice} />
-                <ArtifactSection title="Tools Schema" value={leftTools} onCopied={setCopyNotice} />
-              </div>
-              <div className="flex flex-col gap-3 min-h-0 overflow-y-auto pr-1 brutal-scroll">
-                <ArtifactSection title="Raw Response" value={rightResponse} onCopied={setCopyNotice} />
-                <ArtifactSection title="Parsed Tool Call" value={rightParsed} onCopied={setCopyNotice} />
-                <ArtifactSection title="Validation Errors" value={rightErrors} onCopied={setCopyNotice} />
-                <ArtifactSection title="Tool Action" value={rightToolAction} onCopied={setCopyNotice} />
-                <ArtifactSection title="Final Action" value={finalAction} onCopied={setCopyNotice} />
-              </div>
-            </div>
-          )}
-
-          {activeBundle && compareMode && (
-            <div className="flex flex-col gap-3 flex-1 min-h-0 overflow-y-auto brutal-scroll pr-1">
-              <div className="border border-black/15 bg-white rounded-[2px]">
-                <div className="flex flex-wrap items-center gap-3 px-2 py-2 border-b border-black/10 bg-neo-bg/60">
-                  <label className="text-[9px] font-bold uppercase flex items-center gap-2">
-                    Attempt A
-                    <select
-                      className="border border-black/20 rounded-[2px] px-2 py-1 text-[10px] font-mono"
-                      value={compareAttemptA ?? ''}
-                      onChange={(event) => setCompareAttempts(Number(event.target.value), compareAttemptB)}
-                    >
-                      {attemptIndices.map((index) => (
-                        <option key={`compare-a-${index}`} value={index}>
-                          {formatAttemptLabel(index)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="text-[9px] font-bold uppercase flex items-center gap-2">
-                    Attempt B
-                    <select
-                      className="border border-black/20 rounded-[2px] px-2 py-1 text-[10px] font-mono"
-                      value={compareAttemptB ?? ''}
-                      onChange={(event) => setCompareAttempts(compareAttemptA, Number(event.target.value))}
-                    >
-                      {attemptIndices.map((index) => (
-                        <option key={`compare-b-${index}`} value={index}>
-                          {formatAttemptLabel(index)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="text-[9px] font-mono text-gray-500">
-                    {getAttemptLabel(attemptA)} vs {getAttemptLabel(attemptB)}
-                  </div>
-                </div>
-              </div>
-              <DiffSection
-                title="Input Payload Diff"
-                leftValue={formatJson(attemptA?.user_payload ?? null)}
-                rightValue={formatJson(attemptB?.user_payload ?? null)}
-              />
-              <DiffSection
-                title="Raw Response Diff"
-                leftValue={formatJson(attemptA?.response ?? null)}
-                rightValue={formatJson(attemptB?.response ?? null)}
-              />
-              <DiffSection
-                title="Parsed Tool Call Diff"
-                leftValue={formatJson(attemptA?.parsed_tool_call ?? null)}
-                rightValue={formatJson(attemptB?.parsed_tool_call ?? null)}
-              />
-              <DiffSection
-                title="Validation Errors Diff"
-                leftValue={normalizeErrors(attemptA?.validation_errors ?? null)}
-                rightValue={normalizeErrors(attemptB?.validation_errors ?? null)}
-              />
-            </div>
-          )}
-        </div>
-      </div>
     </div>
-  );
-};
+  </>
+}
+
+type PanelProps = { jobId?: string; revision?: number }
+
+function DecisionBrowser({ runId, jobId, revision = 0 }: PanelProps & { runId: string }) {
+  const [cursor, setCursor] = useState(0)
+  const [result, setResult] = useState<{ cursor: number; page?: DecisionPage; error?: string }>()
+  const [reload, setReload] = useState(0)
+  const selected = useGameStore(state => state.llmIoSelectedDecisionId)
+  const linked = useGameStore(state => state.inspectorFocus?.decisionId)
+  const select = useGameStore(state => state.setLlmIoSelectedDecisionId)
+  const current = result?.cursor === cursor ? result : null
+  const page = current?.page
+  const decisionId = linked ?? (page ? selected : null)
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    fetchDecisionList(runId, cursor, jobId, signal).then(page => {
+      if (signal.aborted) return
+      useGameStore.getState().selectDecisionPage(page.decisions)
+      setResult({ cursor, page })
+    }).catch(error => {
+      if (signal.aborted) return
+      setResult(previous => ({ cursor, page: previous?.cursor === cursor ? previous.page : undefined,
+        error: error instanceof Error ? error.message : 'Could not load decisions.' }))
+    })
+    return () => controller.abort()
+  }, [runId, jobId, cursor, revision, reload])
+
+  const goTo = (offset: number) => {
+    select(null)
+    setCursor(offset)
+  }
+  const button = 'border border-black/50 rounded-[2px] px-2 min-h-7 text-[11px] font-bold disabled:opacity-40'
+  return <div className="grid grid-cols-1 grid-rows-[minmax(9rem,35%)_minmax(0,1fr)] lg:grid-rows-1 lg:grid-cols-[15rem_minmax(0,1fr)] gap-2 h-full min-h-0">
+    <div className="flex flex-col min-h-0 min-w-0 border border-black/15 bg-white rounded-[2px]">
+      {!current && <p className="p-2 text-xs text-gray-600" role="status">Loading decisions…</p>}
+      {current?.error && <p className="p-2 text-xs text-red-800 break-words" role="alert">
+        {current.error} <button type="button" className="underline" onClick={() => setReload(n => n + 1)}>Try again</button>
+      </p>}
+      {page && <DecisionList page={page} selected={decisionId} onSelect={select} />}
+      {(cursor > 0 || page?.next_cursor != null) && <nav className="flex gap-1 p-1 border-t border-black/15 justify-between" aria-label="Decision pages">
+        <button type="button" className={button} aria-label="Previous decisions" disabled={!cursor}
+          onClick={() => goTo(Math.max(0, cursor - (jobId ? 50 : 300)))}>Previous</button>
+        <button type="button" className={button} aria-label="Next decisions" disabled={page?.next_cursor == null}
+          onClick={() => goTo(page?.next_cursor ?? cursor)}>Next</button>
+      </nav>}
+    </div>
+    {decisionId ? <DecisionPanel key={decisionId} runId={runId} jobId={jobId} decisionId={decisionId} revision={revision} />
+      : page && <p className="m-auto text-sm text-gray-600">Select a decision to inspect.</p>}
+  </div>
+}
+
+export function LlmIoPanel({ jobId, revision }: PanelProps) {
+  const runId = useGameStore(state => state.runStatus.runId)
+  if (!runId) return <p className="p-3 text-sm text-gray-600">Start a run to inspect decisions.</p>
+  return <DecisionBrowser key={runId} jobId={jobId} runId={runId} revision={revision} />
+}

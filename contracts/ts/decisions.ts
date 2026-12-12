@@ -1,3 +1,4 @@
+import type { ActionName } from "./actions";
 import type { SchemaVersion, StateSnapshot } from "./state";
 
 export type DecisionType =
@@ -115,7 +116,8 @@ export interface CounterTradeArgsSchema {
 
 export interface BuildPlanItemSchema {
   type: "object";
-  additionalProperties: false;
+  /** The engine sets false. Frozen v1 fixtures omit this field. */
+  additionalProperties?: false;
   required: ["space_key", "kind", "count"];
   properties: {
     space_key: {
@@ -162,100 +164,30 @@ export interface BaseLegalAction {
   ui_hints?: UiHints;
 }
 
-export interface RollDiceLegalAction extends BaseLegalAction {
-  action: "ROLL_DICE";
-  args_schema: EmptyArgsSchema;
+interface MenuItem<Name extends ActionName, Arguments> extends BaseLegalAction {
+  action: Name;
+  args_schema: Arguments;
 }
 
-export interface BuyPropertyLegalAction extends BaseLegalAction {
-  action: "buy_property";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface StartAuctionLegalAction extends BaseLegalAction {
-  action: "start_auction";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface BidAuctionLegalAction extends BaseLegalAction {
-  action: "bid_auction";
-  args_schema: BidAmountArgsSchema;
-}
-
-export interface DropOutLegalAction extends BaseLegalAction {
-  action: "drop_out";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface ProposeTradeLegalAction extends BaseLegalAction {
-  action: "propose_trade";
-  args_schema: ProposeTradeArgsSchema;
-}
-
-export interface AcceptTradeLegalAction extends BaseLegalAction {
-  action: "accept_trade";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface RejectTradeLegalAction extends BaseLegalAction {
-  action: "reject_trade";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface CounterTradeLegalAction extends BaseLegalAction {
-  action: "counter_trade";
-  args_schema: CounterTradeArgsSchema;
-}
-
-export interface PayJailFineLegalAction extends BaseLegalAction {
-  action: "pay_jail_fine";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface UseJailCardLegalAction extends BaseLegalAction {
-  action: "use_get_out_of_jail_card";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface RollForDoublesLegalAction extends BaseLegalAction {
-  action: "roll_for_doubles";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface EndTurnLegalAction extends BaseLegalAction {
-  action: "end_turn";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface MortgagePropertyLegalAction extends BaseLegalAction {
-  action: "mortgage_property";
-  args_schema: SpaceKeyArgsSchema;
-}
-
-export interface UnmortgagePropertyLegalAction extends BaseLegalAction {
-  action: "unmortgage_property";
-  args_schema: SpaceKeyArgsSchema;
-}
-
-export interface BuildHousesOrHotelLegalAction extends BaseLegalAction {
-  action: "build_houses_or_hotel";
-  args_schema: BuildPlanArgsSchema;
-}
-
-export interface SellHousesOrHotelLegalAction extends BaseLegalAction {
-  action: "sell_houses_or_hotel";
-  args_schema: SellPlanArgsSchema;
-}
-
-export interface DeclareBankruptcyLegalAction extends BaseLegalAction {
-  action: "declare_bankruptcy";
-  args_schema: EmptyArgsSchema;
-}
-
-export interface NoopLegalAction extends BaseLegalAction {
-  action: "NOOP";
-  args_schema: NoopArgsSchema;
-}
+export type RollDiceLegalAction = MenuItem<"ROLL_DICE", EmptyArgsSchema>;
+export type BuyPropertyLegalAction = MenuItem<"buy_property", EmptyArgsSchema>;
+export type StartAuctionLegalAction = MenuItem<"start_auction", EmptyArgsSchema>;
+export type BidAuctionLegalAction = MenuItem<"bid_auction", BidAmountArgsSchema>;
+export type DropOutLegalAction = MenuItem<"drop_out", EmptyArgsSchema>;
+export type ProposeTradeLegalAction = MenuItem<"propose_trade", ProposeTradeArgsSchema>;
+export type AcceptTradeLegalAction = MenuItem<"accept_trade", EmptyArgsSchema>;
+export type RejectTradeLegalAction = MenuItem<"reject_trade", EmptyArgsSchema>;
+export type CounterTradeLegalAction = MenuItem<"counter_trade", CounterTradeArgsSchema>;
+export type PayJailFineLegalAction = MenuItem<"pay_jail_fine", EmptyArgsSchema>;
+export type UseJailCardLegalAction = MenuItem<"use_get_out_of_jail_card", EmptyArgsSchema>;
+export type RollForDoublesLegalAction = MenuItem<"roll_for_doubles", EmptyArgsSchema>;
+export type EndTurnLegalAction = MenuItem<"end_turn", EmptyArgsSchema>;
+export type MortgagePropertyLegalAction = MenuItem<"mortgage_property", SpaceKeyArgsSchema>;
+export type UnmortgagePropertyLegalAction = MenuItem<"unmortgage_property", SpaceKeyArgsSchema>;
+export type BuildHousesOrHotelLegalAction = MenuItem<"build_houses_or_hotel", BuildPlanArgsSchema>;
+export type SellHousesOrHotelLegalAction = MenuItem<"sell_houses_or_hotel", SellPlanArgsSchema>;
+export type DeclareBankruptcyLegalAction = MenuItem<"declare_bankruptcy", EmptyArgsSchema>;
+export type NoopLegalAction = MenuItem<"NOOP", NoopArgsSchema>;
 
 export type LegalAction =
   | RollDiceLegalAction

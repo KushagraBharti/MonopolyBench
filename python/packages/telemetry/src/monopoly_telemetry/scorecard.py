@@ -1,26 +1,29 @@
 from __future__ import annotations
 
-import json
-import re
+from collections import Counter
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from .run_files import RunFiles
+from .board import Holdings, load_board_spec
+from .execution_cost import reported_amount, token_count
+from .run_files import RunFiles, read_json_object
+from .summary import DEFAULT_STARTING_CASH, log_player_ids, turn_owners
+from .writer_jsonl import read_jsonl_strict, write_jsonl
 
 
-SCORECARD_VERSION = "scorecard_v3"
-DEFAULT_STARTING_CASH = 1500
+SCORECARD_VERSION = "scorecard_v4"
 
 
 def build_scorecard(run_files: RunFiles) -> dict[str, Any]:
-    events = _read_jsonl(run_files.events_path)
-    decisions = _read_jsonl(run_files.decisions_path)
-    actions = _read_jsonl(run_files.actions_path)
-    summary = _read_json(run_files.summary_path)
-    usage = _read_json(run_files.usage_path)
-    players_payload = _read_json(run_files.players_path)
-    seat_assignment = _read_json(run_files.seat_assignment_path)
-    board_spec = _load_board_spec()
+    events = read_jsonl_strict(run_files.events_path)
+    decisions = read_jsonl_strict(run_files.decisions_path)
+    actions = read_jsonl_strict(run_files.actions_path)
+    summary = read_json_object(run_files.summary_path)
+    usage = read_json_object(run_files.usage_path)
+    players_payload = read_json_object(run_files.players_path)
+    seat_assignment = read_json_object(run_files.seat_assignment_path)
+    board_spec = load_board_spec()
     snapshots = _read_snapshots(run_files.snapshots_dir)
     return _build_scorecard_from_logs(
         run_id=run_files.run_id,
@@ -40,8 +43,8 @@ def write_scorecard_artifacts(run_files: RunFiles) -> dict[str, Any]:
     scorecard = build_scorecard(run_files)
     run_files.write_json_artifact(run_files.scorecard_path, scorecard)
     run_files.write_json_artifact(run_files.scorecard_players_path, scorecard["players"])
-    _write_jsonl(run_files.scorecard_decisions_path, scorecard["decision_rows"])
-    _write_jsonl(run_files.scorecard_events_path, scorecard["event_rows"])
+    write_jsonl(run_files.scorecard_decisions_path, scorecard["decision_rows"])
+    write_jsonl(run_files.scorecard_events_path, scorecard["event_rows"])
     return scorecard
 
 
@@ -56,31 +59,41 @@ def _build_scorecard_from_logs(
     players_payload: dict[str, Any],
     seat_assignment: dict[str, Any],
     board_spec: dict[str, Any],
-    snapshots: list[dict[str, Any]],
+    snapshots: Iterable[dict[str, Any]],
 ) -> dict[str, Any]:
-    board = _build_board_maps(board_spec)
+    holdings = Holdings(board_spec)
     players = _collect_players(summary, players_payload, seat_assignment, events, decisions, actions)
     by_player = {player["player_id"]: _empty_player_score(player) for player in players}
     run_metrics = _empty_run_metrics(run_id, summary, events, decisions, actions)
     event_rows: list[dict[str, Any]] = []
 
-    owner_by_index: dict[int, str | None] = {}
-    mortgaged_by_index: dict[int, bool] = {}
-    buildings_by_index: dict[int, dict[str, int]] = {}
-    cash_history_by_player: dict[str, list[int]] = {player_id: [DEFAULT_STARTING_CASH] for player_id in by_player}
-    pending_purchase_by_player: dict[str, list[int]] = {}
+    cash_history_by_player = {player_id: [DEFAULT_STARTING_CASH] for player_id in by_player}
     bankruptcy_creditor_by_turn: dict[int, str] = {}
-    bankruptcy_asset_bank_by_turn: set[int] = set()
+    owners = turn_owners(events)
 
     for event in events:
         event_type = str(event.get("type") or "")
         payload = _dict(event.get("payload"))
+        holdings.observe(event_type, payload)
         event_rows.append(_event_row(event))
         _increment(run_metrics["event_counts"], event_type)
 
         if event_type == "GAME_ENDED":
             run_metrics["winner_player_id"] = payload.get("winner_player_id")
             run_metrics["game_end_reason"] = payload.get("reason")
+            continue
+
+        if event_type == "LLM_DECISION_REQUESTED":
+            if payload.get("decision_type") == "JAIL_DECISION":
+                _add_player_metric(by_player, payload.get("player_id"), "jail_turns", 1)
+            continue
+
+        if event_type == "TURN_ENDED":
+            # The engine emits a turn end once. Other seats may have responded to
+            # trades or auctions during that turn, each creating more snapshots.
+            owner = owners.get(_int(event.get("turn_index")))
+            if owner is not None and not by_player[owner]["bankrupt"] and cash_history_by_player[owner][-1] < 100:
+                by_player[owner]["ended_turn_low_cash_count"] += 1
             continue
 
         if event_type == "LLM_PUBLIC_MESSAGE":
@@ -111,119 +124,64 @@ def _build_scorecard_from_logs(
             reason = str(payload.get("reason") or "")
             _add_player_metric(by_player, player_id, "cash_delta_total", delta)
             if isinstance(player_id, str) and player_id in by_player:
-                previous_cash = cash_history_by_player.setdefault(player_id, [DEFAULT_STARTING_CASH])[-1]
+                previous_cash = cash_history_by_player[player_id][-1]
                 cash_history_by_player[player_id].append(previous_cash + delta)
             if reason.startswith("TAX"):
                 amount = abs(delta)
                 run_metrics["total_tax_paid"] += amount
                 _add_player_metric(by_player, player_id, "taxes_paid", amount)
-            if reason == "buy_property" and isinstance(player_id, str):
-                if pending_purchase_by_player.get(player_id):
-                    pending_purchase_by_player[player_id].pop(0)
+            if reason == "buy_property":
                 _add_player_metric(by_player, player_id, "properties_bought_directly", 1)
-            if reason == "auction_bid" and isinstance(player_id, str):
-                if pending_purchase_by_player.get(player_id):
-                    pending_purchase_by_player[player_id].pop(0)
+            elif reason == "auction_bid":
                 _add_player_metric(by_player, player_id, "properties_won_by_auction", 1)
-            if reason.startswith("BANKRUPTCY"):
-                if reason == "BANKRUPTCY_ASSETS_TO_BANK":
-                    bankruptcy_asset_bank_by_turn.add(_int(event.get("turn_index")))
-                    for index, owner in list(owner_by_index.items()):
-                        if owner == player_id:
-                            owner_by_index[index] = None
-                            mortgaged_by_index[index] = False
-                            buildings_by_index[index] = {"houses": 0, "hotels": 0}
-                run_metrics["total_bankruptcies"] += 1 if reason == "BANKRUPTCY" else 0
-                turn_index = _optional_int(event.get("turn_index"))
-                if reason == "BANKRUPTCY_CASH" and delta > 0 and isinstance(player_id, str) and turn_index is not None:
-                    bankruptcy_creditor_by_turn[turn_index] = player_id
-                if reason == "BANKRUPTCY":
-                    _set_player_metric(by_player, player_id, "bankrupt", True)
-                    _set_player_metric(by_player, player_id, "bankruptcy_turn", event.get("turn_index"))
-                    turn_index = _optional_int(event.get("turn_index"))
-                    if turn_index is not None:
-                        creditor = bankruptcy_creditor_by_turn.get(turn_index)
-                        if creditor and creditor != player_id:
-                            _set_player_metric(by_player, player_id, "bankruptcy_creditor_type", "player")
-                            _set_player_metric(by_player, player_id, "bankruptcy_creditor_player_id", creditor)
-                        elif turn_index in bankruptcy_asset_bank_by_turn:
-                            _set_player_metric(by_player, player_id, "bankruptcy_creditor_type", "bank")
+            elif reason == "BANKRUPTCY_CASH" and delta > 0 and isinstance(player_id, str):
+                bankruptcy_creditor_by_turn[_int(event.get("turn_index"))] = player_id
+            elif reason == "BANKRUPTCY":
+                run_metrics["total_bankruptcies"] += 1
+                _set_player_metric(by_player, player_id, "bankrupt", True)
+                _set_player_metric(by_player, player_id, "bankruptcy_turn", event.get("turn_index"))
+                # Several birthday debtors can declare bankruptcy in one turn.
+                creditor = bankruptcy_creditor_by_turn.pop(_int(event.get("turn_index")), None)
+                if creditor and creditor != player_id:
+                    _set_player_metric(by_player, player_id, "bankruptcy_creditor_player_id", creditor)
+            elif reason == "BANKRUPTCY_ASSETS_TO_BANK":
+                _set_player_metric(by_player, player_id, "bankruptcy_creditor_type", "bank")
             continue
 
         if event_type == "PROPERTY_PURCHASED":
-            player_id = payload.get("player_id")
-            space_index = _optional_int(payload.get("space_index"))
             price = _int(payload.get("price"))
-            if space_index is not None:
-                owner_by_index[space_index] = str(player_id) if isinstance(player_id, str) else None
-                mortgaged_by_index.setdefault(space_index, False)
-            run_metrics["total_property_purchase_count"] += 1
-            run_metrics["strategic_descriptive_metrics"]["property_purchase_count"] += 1
             if price > 0:
+                run_metrics["total_property_purchase_count"] += 1
+                run_metrics["strategic_descriptive_metrics"]["property_purchase_count"] += 1
                 run_metrics["total_property_purchase_volume"] += price
-                if isinstance(player_id, str) and space_index is not None:
-                    pending_purchase_by_player.setdefault(player_id, []).append(space_index)
             continue
 
         if event_type == "PROPERTY_TRANSFERRED":
             from_player_id = payload.get("from_player_id")
             to_player_id = payload.get("to_player_id")
-            space_index = _optional_int(payload.get("space_index"))
-            if space_index is not None:
-                owner_by_index[space_index] = str(to_player_id) if isinstance(to_player_id, str) else None
-                mortgaged_by_index[space_index] = bool(payload.get("mortgaged", False))
             run_metrics["total_property_transfer_count"] += 1
             _add_player_metric(by_player, from_player_id, "properties_lost_by_transfer", 1)
             _add_player_metric(by_player, to_player_id, "properties_acquired_by_transfer", 1)
-            if event_type == "PROPERTY_TRANSFERRED" and str(payload.get("reason") or "").startswith("TRADE"):
+            # This engine emits PROPERTY_TRANSFERRED only on trade settlement.
+            # Older logs can supply a more specific reason.
+            reason = str(payload.get("reason") or "TRADE")
+            if reason.startswith("TRADE"):
                 _add_player_metric(by_player, from_player_id, "properties_lost_by_trade", 1)
                 _add_player_metric(by_player, to_player_id, "properties_acquired_by_trade", 1)
-            if str(payload.get("reason") or "").startswith("BANKRUPTCY"):
+            elif reason.startswith("BANKRUPTCY"):
                 _add_player_metric(by_player, from_player_id, "properties_lost_by_bankruptcy", 1)
             continue
 
-        if event_type == "BANKRUPTCY_ASSETS_TO_BANK":
-            turn_index = _optional_int(event.get("turn_index"))
-            if turn_index is not None:
-                bankruptcy_asset_bank_by_turn.add(turn_index)
-            continue
-
-        if event_type == "PROPERTY_MORTGAGED":
-            player_id = payload.get("player_id")
-            space_index = _optional_int(payload.get("space_index"))
-            if space_index is not None:
-                mortgaged_by_index[space_index] = True
-            run_metrics["total_mortgages"] += 1
+        if event_type in {"PROPERTY_MORTGAGED", "PROPERTY_UNMORTGAGED"}:
+            metric = "mortgages" if event_type == "PROPERTY_MORTGAGED" else "unmortgages"
+            run_metrics[f"total_{metric}"] += 1
             run_metrics["strategic_descriptive_metrics"]["mortgage_event_count"] += 1
-            _add_player_metric(by_player, player_id, "mortgages", 1)
-            continue
-
-        if event_type == "PROPERTY_UNMORTGAGED":
-            player_id = payload.get("player_id")
-            space_index = _optional_int(payload.get("space_index"))
-            if space_index is not None:
-                mortgaged_by_index[space_index] = False
-            run_metrics["total_unmortgages"] += 1
-            run_metrics["strategic_descriptive_metrics"]["mortgage_event_count"] += 1
-            _add_player_metric(by_player, player_id, "unmortgages", 1)
+            _add_player_metric(by_player, payload.get("player_id"), metric, 1)
             continue
 
         if event_type in {"HOUSE_BUILT", "HOTEL_BUILT", "HOUSE_SOLD", "HOTEL_SOLD"}:
             player_id = payload.get("player_id")
             count = _int(payload.get("count"))
-            space_index = _optional_int(payload.get("space_index"))
-            if space_index is not None:
-                current = buildings_by_index.setdefault(space_index, {"houses": 0, "hotels": 0})
-                if event_type == "HOUSE_BUILT":
-                    current["houses"] = max(0, current["houses"] + count)
-                elif event_type == "HOUSE_SOLD":
-                    current["houses"] = max(0, current["houses"] - count)
-                elif event_type == "HOTEL_BUILT":
-                    current["hotels"] = max(0, current["hotels"] + count)
-                    current["houses"] = 0
-                elif event_type == "HOTEL_SOLD":
-                    current["hotels"] = max(0, current["hotels"] - count)
-                    current["houses"] = min(4, current["houses"] + (4 * count))
             metric = {
                 "HOUSE_BUILT": "houses_built",
                 "HOTEL_BUILT": "hotels_built",
@@ -232,7 +190,7 @@ def _build_scorecard_from_logs(
             }[event_type]
             run_metric = f"total_{metric}"
             run_metrics[run_metric] += count
-            run_metrics["strategic_descriptive_metrics"]["development_event_count"] += count
+            run_metrics["strategic_descriptive_metrics"]["development_event_count"] += 1
             _add_player_metric(by_player, player_id, metric, count)
             continue
 
@@ -265,7 +223,7 @@ def _build_scorecard_from_logs(
             continue
 
         if event_type.startswith("TRADE_"):
-            _apply_trade_event_metrics(by_player, run_metrics, event_type, payload)
+            _apply_trade_event_metrics(by_player, run_metrics, event_type, payload, _dict(event.get("actor")))
 
     for action_row in actions:
         actor_player_id = action_row.get("actor_player_id")
@@ -277,18 +235,17 @@ def _build_scorecard_from_logs(
     decision_rows = [_decision_row(entry) for entry in decisions if entry.get("phase") == "decision_resolved"]
     _apply_decision_metrics(by_player, run_metrics, decision_rows)
     _apply_usage_metrics(by_player, run_metrics, usage)
-    _apply_snapshot_cash_metrics(by_player, cash_history_by_player, snapshots)
-    _apply_final_summary_metrics(by_player, summary, owner_by_index, mortgaged_by_index, buildings_by_index, board)
+    terminal = _apply_snapshot_cash_metrics(by_player, cash_history_by_player, snapshots)
+    _apply_final_summary_metrics(by_player, summary, holdings, terminal, run_metrics["winner_player_id"])
     _rank_players(by_player, run_metrics)
     _apply_score_matrix(by_player, run_metrics)
     run_metrics["score_matrix"]["interpretation"] = "legacy_descriptive_composite_not_validated_for_ranking"
     run_metrics["rank_definition"] = "terminal_net_worth_competition_rank_with_ties_not_elimination_order"
-    terminal = next((snapshot for snapshot in reversed(snapshots) if snapshot.get("phase") == "GAME_OVER"), None)
     if terminal is not None and events:
-        for player_id, metrics in by_player.items():
-            holdings = [space for space in terminal["board"] if space.get("owner_id") == player_id]
-            if metrics["final_property_count"] != len(holdings):
-                raise ValueError(f"Derived holdings disagree with terminal state for {player_id}")
+        recorded = {deed.index: deed.owner_id for deed in holdings.deeds.values() if deed.owner_id is not None}
+        actual = {space["index"]: space["owner_id"] for space in terminal["board"] if space.get("owner_id") is not None}
+        if recorded != actual:
+            raise ValueError("Derived holdings disagree with terminal state")
         run_metrics["terminal_holdings_reconciled"] = True
 
     players_list = [by_player[player_id] for player_id in sorted(by_player)]
@@ -518,33 +475,9 @@ def _collect_players(
         if isinstance(player_id, str) and isinstance(entry, dict):
             current = by_id.setdefault(player_id, {"player_id": player_id})
             current.setdefault("name", entry.get("name"))
-    for entry in [*events, *decisions, *actions]:
-        _collect_player_ids_from_object(entry, by_id)
+    for player_id in log_player_ids(events, decisions, actions):
+        by_id.setdefault(player_id, {"player_id": player_id})
     return list(by_id.values())
-
-
-def _collect_player_ids_from_object(entry: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> None:
-    for key in ("player_id", "actor_player_id", "from_player_id", "to_player_id"):
-        value = entry.get(key)
-        if isinstance(value, str):
-            by_id.setdefault(value, {"player_id": value})
-    actor = entry.get("actor")
-    if isinstance(actor, dict) and isinstance(actor.get("player_id"), str):
-        by_id.setdefault(actor["player_id"], {"player_id": actor["player_id"]})
-    payload = entry.get("payload")
-    if isinstance(payload, dict):
-        for key in (
-            "player_id",
-            "from_player_id",
-            "to_player_id",
-            "winner_player_id",
-            "initiator_player_id",
-            "counterparty_player_id",
-            "bidder_player_id",
-        ):
-            value = payload.get(key)
-            if isinstance(value, str):
-                by_id.setdefault(value, {"player_id": value})
 
 
 def _apply_trade_event_metrics(
@@ -552,9 +485,11 @@ def _apply_trade_event_metrics(
     run_metrics: dict[str, Any],
     event_type: str,
     payload: dict[str, Any],
+    actor: dict[str, Any],
 ) -> None:
     initiator = payload.get("initiator_player_id")
     counterparty = payload.get("counterparty_player_id")
+    responder = actor.get("player_id") or counterparty
     if event_type == "TRADE_PROPOSED":
         run_metrics["total_trade_proposed"] += 1
         _add_player_metric(by_player, initiator, "trades_proposed", 1)
@@ -566,10 +501,10 @@ def _apply_trade_event_metrics(
         _add_player_metric(by_player, counterparty, "trades_accepted", 1)
     elif event_type == "TRADE_REJECTED":
         run_metrics["total_trade_rejected"] += 1
-        _add_player_metric(by_player, counterparty, "trades_rejected", 1)
+        _add_player_metric(by_player, responder, "trades_rejected", 1)
     elif event_type == "TRADE_COUNTERED":
         run_metrics["total_trade_countered"] += 1
-        _add_player_metric(by_player, counterparty, "counters_made", 1)
+        _add_player_metric(by_player, responder, "counters_made", 1)
     elif event_type == "TRADE_EXPIRED":
         run_metrics["total_trade_expired"] += 1
 
@@ -580,6 +515,7 @@ def _apply_decision_metrics(
     decision_rows: list[dict[str, Any]],
 ) -> None:
     latencies_by_player: dict[str, list[int]] = {}
+    response_counts: Counter[str] = Counter()
     stats = run_metrics["decision_stats"]
     for row in decision_rows:
         stats["total_resolved"] += 1
@@ -594,7 +530,9 @@ def _apply_decision_metrics(
         stats["retries"] += retries
         stats["fallbacks"] += fallbacks
         _add_player_metric(by_player, player_id, "decision_count", 1)
-        _add_player_metric(by_player, player_id, "valid_first_response_count", 0 if invalid_attempts else 1)
+        if attempt_count and isinstance(player_id, str):
+            response_counts[player_id] += 1
+            _add_player_metric(by_player, player_id, "valid_first_response_count", int(row["valid_first_response"]))
         _add_player_metric(by_player, player_id, "attempt_count", attempt_count)
         _add_player_metric(by_player, player_id, "invalid_attempts", invalid_attempts)
         _add_player_metric(by_player, player_id, "retries_used", retries)
@@ -622,10 +560,27 @@ def _apply_decision_metrics(
         decision_count = _int(player.get("decision_count"))
         if _int(player.get("attempt_count")):
             player["invalid_attempt_rate"] = player["invalid_attempts"] / player["attempt_count"]
+        responses = response_counts[player["player_id"]]
+        if responses:
+            player["valid_first_response_rate"] = player["valid_first_response_count"] / responses
         if decision_count:
-            player["valid_first_response_rate"] = player["valid_first_response_count"] / decision_count
             player["retry_rate"] = player["retries_used"] / decision_count
             player["fallback_rate"] = player["fallbacks_used"] / decision_count
+
+
+def _usage_metrics(row: dict[str, Any]) -> dict[str, Any]:
+    prompt = token_count(row.get("prompt_tokens"), row.get("input_tokens")) or 0
+    completion = token_count(row.get("completion_tokens"), row.get("output_tokens")) or 0
+    total = token_count(row.get("total_tokens"))
+    cost = reported_amount(row.get("cost"))
+    return {
+        "total_input_tokens": prompt,
+        "total_output_tokens": completion,
+        "total_reasoning_tokens": token_count(row.get("reasoning_tokens")) or 0,
+        "total_cached_tokens": token_count(row.get("cached_tokens")) or 0,
+        "total_tokens": prompt + completion if total is None else total,
+        "total_cost": float(cost) if cost is not None else None,
+    }
 
 
 def _apply_usage_metrics(
@@ -633,17 +588,8 @@ def _apply_usage_metrics(
     run_metrics: dict[str, Any],
     usage: dict[str, Any],
 ) -> None:
-    totals = _dict(usage.get("totals"))
     usage_metrics = run_metrics["usage_metrics"]
-    usage_metrics["total_input_tokens"] = _int(totals.get("prompt_tokens") or totals.get("input_tokens"))
-    usage_metrics["total_output_tokens"] = _int(totals.get("completion_tokens") or totals.get("output_tokens"))
-    usage_metrics["total_reasoning_tokens"] = _int(totals.get("reasoning_tokens"))
-    usage_metrics["total_cached_tokens"] = _int(totals.get("cached_tokens"))
-    usage_metrics["total_tokens"] = _int(totals.get("total_tokens")) or (
-        usage_metrics["total_input_tokens"] + usage_metrics["total_output_tokens"]
-    )
-    total_cost = totals.get("cost")
-    usage_metrics["total_cost"] = float(total_cost) if isinstance(total_cost, (int, float)) else None
+    usage_metrics.update(_usage_metrics(_dict(usage.get("totals"))))
     total_decisions = _int(run_metrics["decision_stats"].get("total_resolved"))
     final_turn = _int(run_metrics.get("final_turn_index"))
     if total_decisions and usage_metrics["total_cost"] is not None:
@@ -656,15 +602,7 @@ def _apply_usage_metrics(
     usage_by_player = _dict(usage.get("by_player"))
     for player_id, player in by_player.items():
         row = _dict(usage_by_player.get(player_id))
-        prompt_tokens = _int(row.get("prompt_tokens") or row.get("input_tokens"))
-        completion_tokens = _int(row.get("completion_tokens") or row.get("output_tokens"))
-        player["total_input_tokens"] = prompt_tokens
-        player["total_output_tokens"] = completion_tokens
-        player["total_reasoning_tokens"] = _int(row.get("reasoning_tokens"))
-        player["total_cached_tokens"] = _int(row.get("cached_tokens"))
-        player["total_tokens"] = _int(row.get("total_tokens")) or prompt_tokens + completion_tokens
-        cost = row.get("cost")
-        player["total_cost"] = float(cost) if isinstance(cost, (int, float)) else None
+        player.update(_usage_metrics(row))
         decision_count = _int(player.get("decision_count")) or _int(row.get("decision_count"))
         if decision_count and player["total_cost"] is not None:
             player["cost_per_decision"] = round(player["total_cost"] / decision_count, 10)
@@ -673,91 +611,85 @@ def _apply_usage_metrics(
 def _apply_snapshot_cash_metrics(
     by_player: dict[str, dict[str, Any]],
     cash_history_by_player: dict[str, list[int]],
-    snapshots: list[dict[str, Any]],
-) -> None:
-    low_cash_counts: dict[str, int] = {player_id: 0 for player_id in by_player}
+    snapshots: Iterable[dict[str, Any]],
+) -> dict[str, Any] | None:
+    terminal = None
     for snapshot in snapshots:
+        if snapshot.get("phase") == "GAME_OVER":
+            terminal = snapshot
         for player in _list(snapshot.get("players")):
             if not isinstance(player, dict):
                 continue
             player_id = player.get("player_id")
-            cash = player.get("cash")
-            if isinstance(player_id, str) and isinstance(cash, (int, float)):
-                cash_history_by_player.setdefault(player_id, []).append(int(cash))
-                if cash < 100:
-                    low_cash_counts[player_id] = low_cash_counts.get(player_id, 0) + 1
+            cash = _optional_int(player.get("cash"))
+            if isinstance(player_id, str) and player_id in by_player and cash is not None:
+                cash_history_by_player[player_id].append(cash)
     for player_id, history in cash_history_by_player.items():
-        if player_id not in by_player or not history:
-            continue
         by_player[player_id]["lowest_cash_reached"] = min(history)
         by_player[player_id]["average_cash_observed"] = round(sum(history) / len(history), 2)
-        by_player[player_id]["ended_turn_low_cash_count"] = low_cash_counts.get(player_id, 0)
+    return terminal
 
 
 def _apply_final_summary_metrics(
     by_player: dict[str, dict[str, Any]],
     summary: dict[str, Any],
-    owner_by_index: dict[int, str | None],
-    mortgaged_by_index: dict[int, bool],
-    buildings_by_index: dict[int, dict[str, int]],
-    board: dict[str, Any],
+    holdings: Holdings,
+    terminal: dict[str, Any] | None,
+    winner_id: str | None,
 ) -> None:
-    winner_id = summary.get("winner_player_id")
+    # Zero-cash debtors may transfer only deeds or nothing at all. The final
+    # snapshot records the creditor even if no asset transfer could identify it.
+    creditors = dict(holdings.creditors)
+    for row in _list(_dict(terminal).get("players")):
+        if isinstance(row, dict) and isinstance(row.get("bankrupt_to"), str):
+            creditors[row["player_id"]] = row["bankrupt_to"]
+    developed = {deed.group for deed in holdings.deeds.values() if deed.houses or deed.hotel}
     for player_id, player in by_player.items():
         summary_player = _dict(_dict(summary.get("players")).get(player_id))
         if summary_player:
             player["final_cash"] = summary_player.get("cash")
             player["final_net_worth_estimate"] = summary_player.get("net_worth_estimate")
             player["primary_score"] = summary_player.get("net_worth_estimate")
-            player["bankrupt"] = bool(summary_player.get("bankrupt", player.get("bankrupt", False)))
+            player["bankrupt"] = bool(summary_player.get("bankrupt", player["bankrupt"]))
             player["turns_played"] = _int(summary_player.get("turns_played"))
-            player["turns_survived"] = (player.get("bankruptcy_turn")
-                                         if player.get("bankruptcy_turn") is not None
+            player["turns_survived"] = (player["bankruptcy_turn"] if player["bankruptcy_turn"] is not None
                                          else _int(summary.get("turn_count")))
-            player["survival_censored"] = not player["bankrupt"]
         player["winner"] = player_id == winner_id
         if player["winner"]:
             player["bankrupt"] = False
-        owned = [space_index for space_index, owner_id in owner_by_index.items() if owner_id == player_id]
+        if summary_player:
+            player["survival_censored"] = not player["bankrupt"]
+        player["properties_lost_by_bankruptcy"] += holdings.bankruptcy_losses[player_id]
+        creditor = creditors.get(player_id) or player["bankruptcy_creditor_player_id"]
+        if player["bankrupt"] and creditor and creditor != player_id:
+            player["bankruptcy_creditor_type"] = "player"
+            player["bankruptcy_creditor_player_id"] = creditor
+            _add_player_metric(by_player, creditor, "opponents_bankrupted", 1)
+
+        owned = holdings.owned(player_id)
         player["final_property_count"] = len(owned)
-        player["final_mortgage_count"] = sum(1 for space_index in owned if mortgaged_by_index.get(space_index, False))
-        player["final_unmortgaged_property_count"] = player["final_property_count"] - player["final_mortgage_count"]
-        player["final_property_face_value"] = sum(board["price_by_index"].get(space_index, 0) for space_index in owned)
-        player["final_railroad_count"] = sum(1 for space_index in owned if board["kind_by_index"].get(space_index) == "RAILROAD")
-        player["final_utility_count"] = sum(1 for space_index in owned if board["kind_by_index"].get(space_index) == "UTILITY")
-        player["houses_owned"] = sum(_dict(buildings_by_index.get(space_index)).get("houses", 0) for space_index in owned)
-        player["hotels_owned"] = sum(_dict(buildings_by_index.get(space_index)).get("hotels", 0) for space_index in owned)
-        player["final_building_value_estimate"] = _building_value_estimate(
-            player_id,
-            owner_by_index,
-            buildings_by_index,
-            board,
-        )
-        player["final_mortgage_liability_estimate"] = sum(
-            board["price_by_index"].get(space_index, 0) // 2
-            for space_index in owned
-            if mortgaged_by_index.get(space_index, False)
-        )
+        player["final_mortgage_count"] = sum(deed.mortgaged for deed in owned)
+        player["final_unmortgaged_property_count"] = len(owned) - player["final_mortgage_count"]
+        player["final_property_face_value"] = sum(deed.price for deed in owned)
+        player["final_railroad_count"] = sum(deed.kind == "RAILROAD" for deed in owned)
+        player["final_utility_count"] = sum(deed.kind == "UTILITY" for deed in owned)
+        player["houses_owned"] = sum(deed.houses for deed in owned)
+        player["hotels_owned"] = sum(deed.hotel for deed in owned)
+        player["final_building_value_estimate"] = sum(deed.building_value for deed in owned)
+        player["final_mortgage_liability_estimate"] = sum(deed.mortgage_liability for deed in owned)
         player["final_liquid_net_worth_estimate"] = (
             None
             if player["final_cash"] is None
             else player["final_cash"] - player["final_mortgage_liability_estimate"]
         )
         player["final_liquid_net_worth_definition"] = "cash_minus_mortgage_principal_not_liquidation_capacity"
-        developed_groups = {board["color_group_by_index"].get(index) for index, buildings in buildings_by_index.items()
-                            if buildings.get("houses", 0) or buildings.get("hotels", 0)}
         player["immediate_mortgage_capacity"] = sum(
-            board["price_by_index"].get(index, 0) // 2 for index in owned
-            if not mortgaged_by_index.get(index, False)
-            and board["color_group_by_index"].get(index) not in developed_groups
+            deed.price // 2 for deed in owned if not deed.mortgaged and deed.group not in developed
         )
-        player["final_complete_color_group_count"] = _complete_color_group_count(player_id, owner_by_index, board)
-        player["final_developed_monopoly_count"] = _developed_monopoly_count(
-            player_id,
-            owner_by_index,
-            buildings_by_index,
-            board,
-        )
+        complete = {group for group, deeds in holdings.color_groups.items()
+                    if all(deed.owner_id == player_id for deed in deeds)}
+        player["final_complete_color_group_count"] = len(complete)
+        player["final_developed_monopoly_count"] = len(complete & developed)
         player["net_rent_flow"] = player["rent_collected"] - player["rent_paid"]
         turns_survived = _int(player.get("turns_survived"))
         if turns_survived and isinstance(player.get("total_cost"), (int, float)):
@@ -806,10 +738,10 @@ def _apply_score_matrix(by_player: dict[str, dict[str, Any]], run_metrics: dict[
     for player in players:
         net_worth = _number_or_zero(player.get("final_net_worth_estimate"))
         turns_survived = _number_or_zero(player.get("turns_survived"))
-        decision_count = _int(player.get("decision_count"))
+        first_rate = player.get("valid_first_response_rate")
         fallback_rate = float(player.get("fallback_rate") or 0.0)
         retry_rate = float(player.get("retry_rate") or 0.0)
-        invalid_rate = 1.0 - float(player.get("valid_first_response_rate") or 0.0) if decision_count else 0.0
+        invalid_rate = 1.0 - first_rate if first_rate is not None else 0.0
         net_worth_score = net_worth / max_net_worth if max_net_worth > 0 else 0.0
         winner_score = 1.0 if player.get("winner") else 0.0
         speed_score = (
@@ -881,6 +813,7 @@ def _decision_row(entry: dict[str, Any]) -> dict[str, Any]:
         "fallback_used": bool(entry.get("fallback_used")),
         "fallback_reason": entry.get("fallback_reason"),
         "attempt_count": len(attempts),
+        "valid_first_response": not attempts[0].get("validation_errors") if attempts else None,
         "invalid_attempts": invalid_attempts,
         "latency_ms": entry.get("latency_ms"),
         "emitted_event_seq_start": entry.get("emitted_event_seq_start"),
@@ -895,8 +828,8 @@ def _event_row(event: dict[str, Any]) -> dict[str, Any]:
         payload.get("player_id")
         or payload.get("from_player_id")
         or payload.get("bidder_player_id")
-        or payload.get("initiator_player_id")
         or actor.get("player_id")
+        or payload.get("initiator_player_id")
     )
     return {
         "schema_version": "v1",
@@ -907,95 +840,6 @@ def _event_row(event: dict[str, Any]) -> dict[str, Any]:
         "type": event.get("type"),
         "player_id": player_id,
     }
-
-
-def _build_board_maps(board_spec: dict[str, Any]) -> dict[str, Any]:
-    price_by_index: dict[int, int] = {}
-    color_group_by_index: dict[int, str] = {}
-    spaces_by_color_group: dict[str, set[int]] = {}
-    kind_by_index: dict[int, str] = {}
-    house_cost_by_group: dict[str, int] = {
-        str(key): _int(value)
-        for key, value in _dict(board_spec.get("house_cost_by_group")).items()
-    }
-    for space in _list(board_spec.get("spaces")):
-        if not isinstance(space, dict):
-            continue
-        index = _optional_int(space.get("index"))
-        if index is None:
-            continue
-        price_by_index[index] = _int(space.get("price"))
-        kind = space.get("kind")
-        if isinstance(kind, str):
-            kind_by_index[index] = kind
-        color_group = space.get("color_group") or space.get("group")
-        if isinstance(color_group, str) and color_group:
-            color_group_by_index[index] = color_group
-            if color_group not in {"RAILROAD", "UTILITY"}:
-                spaces_by_color_group.setdefault(color_group, set()).add(index)
-    return {
-        "price_by_index": price_by_index,
-        "color_group_by_index": color_group_by_index,
-        "spaces_by_color_group": spaces_by_color_group,
-        "kind_by_index": kind_by_index,
-        "house_cost_by_group": house_cost_by_group,
-    }
-
-
-def _complete_color_group_count(
-    player_id: str,
-    owner_by_index: dict[int, str | None],
-    board: dict[str, Any],
-) -> int:
-    count = 0
-    for value in _dict(board.get("spaces_by_color_group")).values():
-        if not isinstance(value, (set, list, tuple)):
-            continue
-        space_indices = [space_index for space_index in value if isinstance(space_index, int)]
-        if space_indices and all(owner_by_index.get(space_index) == player_id for space_index in space_indices):
-            count += 1
-    return count
-
-
-def _developed_monopoly_count(
-    player_id: str,
-    owner_by_index: dict[int, str | None],
-    buildings_by_index: dict[int, dict[str, int]],
-    board: dict[str, Any],
-) -> int:
-    count = 0
-    for value in _dict(board.get("spaces_by_color_group")).values():
-        if not isinstance(value, (set, list, tuple)):
-            continue
-        space_indices = [space_index for space_index in value if isinstance(space_index, int)]
-        if not space_indices or not all(owner_by_index.get(space_index) == player_id for space_index in space_indices):
-            continue
-        if any(
-            _int(_dict(buildings_by_index.get(space_index)).get("houses"))
-            or _int(_dict(buildings_by_index.get(space_index)).get("hotels"))
-            for space_index in space_indices
-        ):
-            count += 1
-    return count
-
-
-def _building_value_estimate(
-    player_id: str,
-    owner_by_index: dict[int, str | None],
-    buildings_by_index: dict[int, dict[str, int]],
-    board: dict[str, Any],
-) -> int:
-    total = 0
-    for space_index, buildings in buildings_by_index.items():
-        if owner_by_index.get(space_index) != player_id:
-            continue
-        group = board["color_group_by_index"].get(space_index)
-        if not isinstance(group, str):
-            continue
-        house_cost = _int(board["house_cost_by_group"].get(group))
-        total += _int(buildings.get("houses")) * house_cost
-        total += _int(buildings.get("hotels")) * house_cost * 5
-    return total
 
 
 def _add_player_metric(by_player: dict[str, dict[str, Any]], player_id: Any, metric: str, amount: int | float) -> None:
@@ -1014,61 +858,11 @@ def _increment(mapping: dict[str, int], key: str) -> None:
     mapping[key] = mapping.get(key, 0) + 1
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            entries.append(parsed)
-    return entries
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _read_snapshots(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    snapshots: list[dict[str, Any]] = []
+def _read_snapshots(path: Path) -> Iterator[dict[str, Any]]:
     for child in sorted(path.glob("turn_*.json")):
-        parsed = _read_json(child)
+        parsed = read_json_object(child)
         if parsed:
-            snapshots.append(parsed)
-    return snapshots
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
-    path.write_text(text, encoding="utf-8")
-
-
-def _resolve_repo_root() -> Path:
-    start = Path(__file__).resolve()
-    current = start if start.is_dir() else start.parent
-    for parent in [current, *current.parents]:
-        if (parent / "contracts").is_dir():
-            return parent
-    raise RuntimeError("Repo root not found (expected contracts/).")
-
-
-def _load_board_spec() -> dict[str, Any]:
-    board_path = _resolve_repo_root() / "contracts" / "data" / "board.json"
-    return json.loads(board_path.read_text(encoding="utf-8"))
+            yield parsed
 
 
 def _int(value: Any) -> int:
@@ -1093,8 +887,3 @@ def _number_or_min(value: Any) -> float:
 
 def _number_or_zero(value: Any) -> float:
     return float(value) if isinstance(value, (int, float)) else 0.0
-
-
-def _normalize_space_key(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", name.strip())
-    return cleaned.strip("_").upper()

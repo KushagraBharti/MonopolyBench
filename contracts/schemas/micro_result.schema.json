@@ -2,6 +2,40 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "micro_result.schema.json",
   "title": "MicroResult",
+  "$defs": {
+    "categoryScores": {
+      "type": "object",
+      "propertyNames": { "$ref": "micro_scenario.schema.json#/properties/category" },
+      "additionalProperties": { "type": "number" }
+    },
+    "leaderboard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rows", "category_breakdown"],
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["model", "scenario_count", "average_score", "fallback_rate", "retry_rate", "invalid_rate", "average_latency_ms", "category_scores"],
+            "properties": {
+              "model": { "type": "string" },
+              "scenario_count": { "type": "integer", "minimum": 1 },
+              "average_score": { "type": "number" },
+              "fallback_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "retry_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "invalid_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "average_latency_ms": { "type": "number", "minimum": 0 },
+              "category_scores": { "$ref": "#/$defs/categoryScores" }
+            }
+          }
+        },
+        "category_breakdown": { "type": "object", "additionalProperties": { "$ref": "#/$defs/categoryScores" } },
+        "failed_by_model": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } }
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -20,7 +54,7 @@
     "run_id": { "type": "string" },
     "suite_id": { "type": "string" },
     "scenario_id": { "type": "string" },
-    "category": { "type": "string" },
+    "category": { "$ref": "micro_scenario.schema.json#/properties/category" },
     "model": {
       "type": "object",
       "additionalProperties": true,
@@ -28,10 +62,11 @@
       "properties": {
         "openrouter_model_id": { "type": "string" },
         "model_display_name": { "type": "string" },
+        "provider": { "type": ["object", "null"], "additionalProperties": true },
         "reasoning": { "type": ["object", "null"], "additionalProperties": true }
       }
     },
-    "prompt_condition": { "type": "string" },
+    "prompt_condition": { "$ref": "micro_suite.schema.json#/properties/prompt_conditions/items" },
     "outcome": {
       "type": "object",
       "additionalProperties": false,
@@ -48,8 +83,28 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["total", "label", "breakdown"],
+      "if": { "required": ["scoring_version"], "properties": { "scoring_version": { "const": "action_only_v2" } } },
+      "then": {
+        "required": ["communication", "interpretation"],
+        "properties": {
+          "total": { "type": "number", "maximum": 1 },
+          "interpretation": { "const": "single_fixture_action_quality_not_realized_game_outcome" }
+        }
+      },
       "properties": {
         "total": { "type": "number", "minimum": 0 },
+        "scoring_version": { "type": "string" },
+        "interpretation": { "type": "string" },
+        "legality_errors": { "type": "array", "items": { "type": "string" } },
+        "communication": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["criterion_id", "passed"],
+            "properties": { "criterion_id": { "type": "string" }, "passed": { "type": "boolean" } }
+          }
+        },
         "label": {
           "type": "string",
           "enum": ["preferred", "acceptable", "bad", "invalid"]

@@ -8,13 +8,19 @@ import json
 import math
 import random
 import re
+import sys
 from pathlib import Path
 from statistics import mean, median, stdev
 from typing import Any
 
 from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, usage_calls_jsonl
+from monopoly_telemetry.execution_cost import first_number, token_count
+from monopoly_telemetry.inventory import file_fingerprint
+from monopoly_telemetry.run_files import read_json_object
+from monopoly_telemetry.writer_jsonl import atomic_write_text, read_jsonl_lenient, read_jsonl_strict, write_jsonl
 from monopoly_telemetry.analysis import FAILURE_TAXONOMY_VERSION
 
+from .paths import artifact_id
 from .player_config import PlayerConfig
 
 
@@ -47,6 +53,7 @@ def build_batch_run_specs(
 ) -> list[BatchRunSpec]:
     if not seeds:
         raise ValueError("Batch config must include a non-empty seeds list.")
+    seat_mode = _seat_mode(seat_mode)
     specs: list[BatchRunSpec] = []
     for index in range(matches):
         seed = seeds[index % len(seeds)]
@@ -122,11 +129,11 @@ def generate_run_id(
         sort_keys=True,
     )
     digest = hashlib.sha1(seed_blob.encode("utf-8")).hexdigest()[:8]
-    return f"{batch_id}-{index:03d}-{seed}-{digest}"
+    return artifact_id(f"{batch_id}-{index:03d}-{seed}-{digest}")
 
 
 def batch_paths(runs_root: Path, batch_id: str) -> dict[str, Path]:
-    batch_dir = runs_root / "batches" / batch_id
+    batch_dir = runs_root / "batches" / artifact_id(batch_id)
     return {
         "batch_dir": batch_dir,
         "batch_config": batch_dir / "batch_config.json",
@@ -163,29 +170,84 @@ def batch_paths(runs_root: Path, batch_id: str) -> dict[str, Path]:
     }
 
 
+def nonnegative_amount(value: Any) -> float | None:
+    """Only finite, nonnegative provider amounts can establish available credit or spend."""
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
+def batch_type_for(config: dict[str, Any]) -> str:
+    value = config.get("batch_type", "full_game")
+    if not isinstance(value, str) or value not in {"full_game", "micro_suite", "mixed"}:
+        raise ValueError("Unknown batch_type")
+    return value
+
+
+def token_limit(config: dict[str, Any]) -> int | None:
+    value = config.get("token_budget")
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError("token_budget must be a nonnegative integer or null")
+    return value
+
+
+def _seat_mode(mode: Any) -> str:
+    normalized = mode.lower().strip() if isinstance(mode, str) else ""
+    if normalized == "none":
+        return "configured_order"
+    if normalized not in {"configured_order", "latin_square", "full", "seeded_random"}:
+        raise ValueError(f"Unsupported seat_permutation mode: {mode}")
+    return normalized
+
+
+def positive_integer(config: dict[str, Any], key: str, default: int) -> int:
+    value = config.get(key, default)
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{key} must be a positive integer")
+    return value
+
+
 def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root: Path) -> dict[str, Any]:
-    cost_budget = config.get("cost_budget", DEFAULT_BATCH_BUDGET)
-    concurrency = config.get("concurrency", DEFAULT_BATCH_CONCURRENCY)
+    batch_type = batch_type_for(config)
+    seeds = config.get("seeds", [])
+    if not isinstance(seeds, list) or any(type(seed) is not int for seed in seeds):
+        raise ValueError("Batch seeds must be a list of integers.")
+    if batch_type == "full_game" and not seeds:
+        raise ValueError("Batch config must include a non-empty seeds list.")
+    batch_seed = config.get("batch_seed")
+    if batch_seed is None:
+        batch_seed = seeds[0] if seeds and batch_type != "micro_suite" else 0
+    if type(batch_seed) is not int:
+        raise ValueError("batch_seed must be an integer")
+    cost_budget = nonnegative_amount(config.get("cost_budget", DEFAULT_BATCH_BUDGET))
+    if cost_budget is None:
+        raise ValueError("cost_budget must be a finite nonnegative number")
+    policy = str(config.get("budget_policy") or "stop_immediately")
+    if policy not in {"stop_immediately", "report_only"}:
+        raise ValueError("Unknown batch budget_policy")
+    for key in ("resume", "continue_on_failure"):
+        if key in config and not isinstance(config[key], bool):
+            raise ValueError(f"{key} must be a boolean")
     return {
         "schema_version": "v1",
         "batch_protocol_version": BATCH_PROTOCOL_VERSION,
-        "batch_id": batch_id,
-        "batch_type": str(config.get("batch_type") or "full_game"),
-        "seeds": [int(seed) for seed in config.get("seeds", []) if isinstance(seed, (int, float))],
-        "matches": int(config.get("matches", 0)),
+        "batch_id": artifact_id(batch_id),
+        "batch_type": batch_type,
+        "seeds": list(seeds),
+        "matches": positive_integer(config, "matches", len(seeds) or 1),
         "players": config.get("players"),
-        "seat_permutation": str(config.get("seat_permutation") or DEFAULT_SEAT_MODE),
-        "batch_seed": int(config.get("batch_seed") or 0),
-        "max_turns": int(config.get("max_turns") or 200),
+        "seat_permutation": _seat_mode(config.get("seat_permutation", DEFAULT_SEAT_MODE)),
+        "batch_seed": batch_seed,
+        "max_turns": positive_integer(config, "max_turns", 200),
         "batch_artifact_dir": str(runs_root / "batches" / batch_id),
         "run_artifact_root": str(runs_root),
-        "cost_budget": float(cost_budget) if isinstance(cost_budget, (int, float)) else DEFAULT_BATCH_BUDGET,
+        "cost_budget": cost_budget,
         "cost_budget_unit": str(config.get("cost_budget_unit") or "usd_openrouter_reported"),
-        "budget_policy": str(config.get("budget_policy") or "stop_immediately"),
-        "token_budget": config.get("token_budget"),
-        "concurrency": int(concurrency) if isinstance(concurrency, (int, float)) else DEFAULT_BATCH_CONCURRENCY,
-        "resume": bool(config.get("resume", True)),
-        "continue_on_failure": bool(config.get("continue_on_failure", False)),
+        "budget_policy": policy,
+        "token_budget": token_limit(config),
+        "concurrency": positive_integer(config, "concurrency", DEFAULT_BATCH_CONCURRENCY),
+        "resume": config.get("resume", True),
+        "continue_on_failure": config.get("continue_on_failure", False),
         "replay_after_run": bool(config.get("replay_after_run", True)),
         "build_scorecard_after_run": bool(config.get("build_scorecard_after_run", True)),
         "build_trace_after_run": bool(config.get("build_trace_after_run", True)),
@@ -225,7 +287,8 @@ def write_batch_static_artifacts(
     _write_json(paths["seed_manifest"], _seed_manifest(config, specs))
     _write_json(paths["seat_manifest"], _seat_manifest(config, specs))
     _write_json(paths["model_pricing_snapshot"], pricing_snapshot)
-    _write_json(paths["budget_report"], _budget_report(config, [], credits_before=credits_before))
+    if not paths["budget_report"].exists():
+        _write_json(paths["budget_report"], _budget_report(config, [], credits_before=credits_before))
 
 
 def write_batch_dynamic_artifacts(
@@ -239,34 +302,41 @@ def write_batch_dynamic_artifacts(
 ) -> None:
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
-    _write_json(paths["run_index"], {"schema_version": "v1", "runs": run_entries})
-    _write_jsonl(paths["run_index_jsonl"], run_entries)
+    atomic_write_text(paths["run_index"], json.dumps({"schema_version": "v1", "runs": run_entries}, separators=(",", ":")))
+    write_jsonl(paths["run_index_jsonl"], run_entries)
     results = [_result_entry(entry) for entry in run_entries]
-    _write_jsonl(paths["results"], results)
+    write_jsonl(paths["results"], results)
     leaderboard = _leaderboard(run_entries)
-    model_cards = _write_model_cards(paths["model_cards_dir"], run_entries, leaderboard)
+    failures, traces, top_findings = _batch_findings(run_entries)
+    model_cards = _write_model_cards(paths["model_cards_dir"], run_entries, leaderboard, failures["models"])
     _write_json(paths["leaderboard"], leaderboard)
     _write_json(paths["scorecard_summary"], _scorecard_summary(run_entries, leaderboard))
     _write_json(paths["category_breakdown"], _category_breakdown(run_entries))
     _write_json(paths["statistical_summary"], _statistical_summary(run_entries))
     _write_json(paths["replay_report"], _batch_replay_report(run_entries))
-    _write_json(paths["trace_summary"], _batch_trace_summary(run_entries))
-    _write_json(paths["failure_summary"], _batch_failure_summary(run_entries))
-    _write_json(paths["cost_report"], _batch_cost_report(run_entries))
-    _write_json(paths["token_report"], _batch_token_report(run_entries))
-    _write_json(paths["usage_summary"], _batch_usage_summary(run_entries))
+    for name in ("trace_summary", "failure_summary"):
+        _write_json(paths[name], _batch_finding_summary(run_entries, name))
+    usage = _batch_usage_summary(run_entries)
+    _write_json(paths["cost_report"], usage["cost_report"])
+    _write_json(paths["token_report"], usage["token_report"])
+    _write_json(paths["usage_summary"], usage)
     review_cost_aggregate = build_review_cost_aggregate(
         batch_id=str(config.get("batch_id") or "batch"),
         batch_type=str(config.get("batch_type") or "full_game"),
         entries=run_entries,
     )
     _write_json(paths["review_cost_aggregate"], review_cost_aggregate)
-    _write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
-    _write_json(paths["model_failure_breakdown"], _model_failure_breakdown(run_entries))
-    _write_json(paths["failure_leaderboard"], _failure_leaderboard(run_entries))
-    _write_jsonl(paths["top_findings"], _top_findings(run_entries))
-    _write_json(paths["model_trace_breakdown"], _model_trace_breakdown(run_entries))
-    _write_json(paths["failure_trace_breakdown"], _failure_trace_breakdown(run_entries))
+    write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
+    _write_json(paths["model_failure_breakdown"], failures)
+    _write_json(paths["failure_leaderboard"], _failure_leaderboard(failures["models"]))
+    write_jsonl(paths["top_findings"], top_findings)
+    _write_json(paths["model_trace_breakdown"], traces)
+    _write_json(paths["failure_trace_breakdown"], {
+        "schema_version": "v1",
+        "trace_analyzer_version": "batch_failure_trace_breakdown_v1",
+        "failure_breakdown": failures,
+        "trace_breakdown": traces,
+    })
     _write_json(
         paths["budget_report"],
         _budget_report(
@@ -277,9 +347,9 @@ def write_batch_dynamic_artifacts(
             stop_reason=budget_stop_reason,
         ),
     )
-    _write_jsonl(paths["review_queue"], _batch_review_queue(run_entries))
+    write_jsonl(paths["review_queue"], _batch_review_queue(run_entries))
     _write_json(paths["batch_manifest"], _batch_manifest(config, run_entries, paths, model_cards))
-    _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
+    _write_json(paths["artifact_manifest"], batch_artifact_manifest(paths))
 
 
 def build_run_entry(
@@ -289,16 +359,26 @@ def build_run_entry(
     status: str,
     error: str | None = None,
 ) -> dict[str, Any]:
-    summary = _read_json(run_dir / "summary.json")
-    scorecard = _read_json(run_dir / "scorecard.json")
-    usage = _read_json(run_dir / "usage.json")
-    cost_report = _read_json(run_dir / "cost_report.json")
-    replay_report = _read_json(run_dir / "replay_report.json")
-    state_replay_report = _read_json(run_dir / "state_replay_report.json")
-    artifact_replay_report = _read_json(run_dir / "artifact_replay_report.json")
-    trace_summary = _read_json(run_dir / "trace_summary.json")
-    failure_summary = _read_json(run_dir / "failure_summary.json")
-    seat_assignment = _read_json(run_dir / "seat_assignment.json")
+    summary = read_json_object(run_dir / "summary.json")
+    scorecard = read_json_object(run_dir / "scorecard.json")
+    usage = read_json_object(run_dir / "usage.json")
+    # Older reports expose only a sum of known tokens. Reconcile against their
+    # per-call evidence once on resume, never by re-reading it at each budget check.
+    attempts = usage.get("attempt_count")
+    if ("token_coverage" not in usage and type(attempts) is int and attempts > 1
+            and not usage.get("missing_usage_attempt_count")):
+        rows = read_jsonl_strict(run_dir / "usage_attempts.jsonl")
+        counts = [token_count(row.get("total_tokens")) for row in rows]
+        complete = (len(rows) == attempts and None not in counts
+                    and sum(count or 0 for count in counts) == _dict(usage.get("totals")).get("total_tokens"))
+        usage["token_coverage"] = "complete" if complete else "partial_or_missing"
+    cost_report = read_json_object(run_dir / "cost_report.json")
+    replay_report = read_json_object(run_dir / "replay_report.json")
+    state_replay_report = read_json_object(run_dir / "state_replay_report.json")
+    artifact_replay_report = read_json_object(run_dir / "artifact_replay_report.json")
+    trace_summary = read_json_object(run_dir / "trace_summary.json")
+    failure_summary = read_json_object(run_dir / "failure_summary.json")
+    seat_assignment = read_json_object(run_dir / "seat_assignment.json")
     return {
         "schema_version": "v1",
         "batch_protocol_version": BATCH_PROTOCOL_VERSION,
@@ -331,9 +411,9 @@ def batch_actual_cost(run_entries: list[dict[str, Any]]) -> float:
     for entry in run_entries:
         value = _run_actual_cost(entry)
         if value is None:
-            value = _dict(entry.get("cost_report")).get("known_cost_subtotal")
-        if isinstance(value, (int, float)):
-            total += float(value)
+            value = nonnegative_amount(_dict(entry.get("cost_report")).get("known_cost_subtotal"))
+        if value is not None:
+            total += value
     return round(total, 10)
 
 
@@ -342,67 +422,85 @@ def batch_cost_coverage(run_entries: list[dict[str, Any]]) -> str:
         if str(entry.get("status", "")).startswith("not_started"):
             continue
         report = _dict(entry.get("cost_report"))
-        if _run_actual_cost(entry) is None or report.get("cost_coverage") == "partial_or_missing":
+        if _run_actual_cost(entry) is None or report.get("cost_coverage", "complete") != "complete":
             return "partial_or_missing"
     return "complete"
 
 
-def batch_actual_tokens(run_entries: list[dict[str, Any]]) -> int:
-    total = 0
-    for entry in run_entries:
-        value = _run_actual_tokens(entry)
-        if isinstance(value, int):
-            total += value
-    return total
+def token_usage(usage: dict[str, Any]) -> tuple[int, bool]:
+    """Preserve known tokens even when another physical call has no count."""
+    total = token_count(_dict(usage.get("totals")).get("total_tokens"))
+    attempts = usage.get("attempt_count")
+    if type(attempts) is int and attempts == 0 and total is None:
+        total = 0
+    coverage = usage.get("token_coverage")
+    if "token_coverage" not in usage and (attempts is None or type(attempts) is int and attempts in (0, 1)):
+        coverage = "complete"  # Legacy single-call reports cannot hide a missing retry.
+    complete = (total is not None and coverage == "complete"
+                and not usage.get("missing_token_attempt_count") and not usage.get("missing_usage_attempt_count"))
+    return total or 0, complete
 
 
 def _run_actual_cost(entry: dict[str, Any]) -> float | None:
     cost_report = _dict(entry.get("cost_report"))
     value = cost_report.get("total_actual_cost")
-    if isinstance(value, (int, float)):
-        return float(value)
+    if value is not None:
+        return nonnegative_amount(value)
     # Historical baseline reports used null for the sum of an empty attempt list.
     usage = _dict(entry.get("usage"))
     attempt_count = cost_report.get("attempt_count", usage.get("attempt_count"))
     coverage = cost_report.get("cost_coverage", usage.get("cost_coverage"))
-    if attempt_count == 0 and coverage == "complete":
+    if type(attempt_count) is int and attempt_count == 0 and coverage == "complete":
         return 0.0
     return None
 
 
-def _run_actual_tokens(entry: dict[str, Any]) -> int | None:
-    usage = _dict(entry.get("usage"))
-    totals = _dict(usage.get("totals"))
-    value = totals.get("total_tokens")
-    if isinstance(value, (int, float)):
-        return int(value)
-    token_report = _dict(entry.get("token_report"))
-    token_totals = _dict(token_report.get("totals"))
-    value = token_totals.get("total_tokens")
-    return int(value) if isinstance(value, (int, float)) else None
+def _run_token_usage(entry: dict[str, Any]) -> tuple[int, bool]:
+    return token_usage(_dict(entry.get("usage")) or _dict(entry.get("token_report")))
+
+
+def recorded_token_stop(budget: int | None, known: int, *, complete: bool) -> str | None:
+    if budget is None:
+        return None
+    if not complete:
+        return "incomplete_token_coverage_cannot_verify_remaining_budget"
+    if known >= budget:
+        return f"actual_tokens_{known}_meets_or_exceeds_budget_{budget}"
+    return None
+
+
+def recorded_cost_stop(budget: float, actual: float, *, complete: bool) -> str | None:
+    if actual >= budget:
+        return f"actual_cost_{actual}_meets_or_exceeds_budget_{budget}"
+    if not complete:
+        return "incomplete_cost_coverage_cannot_verify_remaining_budget"
+    return None
 
 
 def should_stop_for_budget(config: dict[str, Any], run_entries: list[dict[str, Any]]) -> str | None:
+    token_budget = token_limit(config)
     if str(config.get("budget_policy") or "stop_immediately") != "stop_immediately":
         return None
     budget = config.get("cost_budget")
-    if isinstance(budget, (int, float)):
-        actual = batch_actual_cost(run_entries)
-        if actual >= float(budget):
-            return f"actual_cost_{actual}_meets_or_exceeds_budget_{float(budget)}"
-        if batch_cost_coverage(run_entries) != "complete":
-            return "incomplete_cost_coverage_cannot_verify_remaining_budget"
+    if budget is not None:
+        amount = nonnegative_amount(budget)
+        if amount is None:
+            raise ValueError("cost_budget must be a finite nonnegative number")
+        stop = recorded_cost_stop(amount, batch_actual_cost(run_entries),
+                                  complete=batch_cost_coverage(run_entries) == "complete")
+        if stop:
+            return stop
         preflight = budget_preflight_estimate(config, run_entries)
         estimate = preflight.get("estimated_next_run_cost")
         remaining = preflight.get("remaining_budget")
         if isinstance(estimate, (int, float)) and isinstance(remaining, (int, float)) and estimate > remaining:
             return f"remaining_budget_{remaining}_less_than_historical_max_run_cost_{estimate}"
-    token_budget = config.get("token_budget")
-    if isinstance(token_budget, (int, float)):
-        actual_tokens = batch_actual_tokens(run_entries)
-        if actual_tokens >= int(token_budget):
-            return f"actual_tokens_{actual_tokens}_meets_or_exceeds_budget_{int(token_budget)}"
+    if token_budget is not None:
         token_preflight = token_budget_preflight_estimate(config, run_entries)
+        stop = recorded_token_stop(token_budget, token_preflight["known_token_subtotal"],
+                                   complete=token_preflight["token_coverage"] == "complete")
+        if stop:
+            return stop
         token_estimate = token_preflight.get("estimated_next_run_tokens")
         token_remaining = token_preflight.get("remaining_token_budget")
         if (
@@ -439,20 +537,20 @@ def budget_preflight_estimate(config: dict[str, Any], run_entries: list[dict[str
 
 
 def token_budget_preflight_estimate(config: dict[str, Any], run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    budget = config.get("token_budget")
-    actual = batch_actual_tokens(run_entries)
-    remaining = int(budget) - actual if isinstance(budget, (int, float)) else None
-    historical_tokens = [
-        int(tokens)
-        for tokens in (_run_actual_tokens(entry) for entry in run_entries)
-        if isinstance(tokens, int) and tokens > 0
-    ]
+    budget = token_limit(config)
+    counts = [_run_token_usage(entry) for entry in run_entries if not str(entry.get("status")).startswith("not_started")]
+    known = sum(count for count, _ in counts)
+    complete = all(valid for _, valid in counts)
+    remaining = budget - known if budget is not None and complete else None
+    historical_tokens = [count for count, valid in counts if valid and count > 0]
     estimate = max(historical_tokens) if historical_tokens else None
     return {
         "source": "historical_max_actual_openrouter_tokens" if estimate is not None else "unavailable_no_known_prior_token_usage",
         "estimated_next_run_tokens": estimate,
         "historical_run_tokens": historical_tokens,
-        "actual_tokens": actual,
+        "actual_tokens": known if complete else None,
+        "known_token_subtotal": known,
+        "token_coverage": "complete" if complete else "partial_or_missing",
         "remaining_token_budget": remaining,
         "would_exceed_remaining_token_budget": bool(
             estimate is not None and remaining is not None and estimate > remaining
@@ -479,33 +577,28 @@ def _players_for_seat_mode(
     max_trade_exchanges: int,
     max_auction_actions: int,
 ) -> tuple[list[PlayerConfig], str, dict[str, Any]]:
-    normalized = mode.lower().strip()
-    if normalized == "none":
-        normalized = "configured_order"
     seed_material = {
         "batch_id": batch_id,
         "batch_seed": batch_seed,
         "game_seed": game_seed,
         "run_index": run_index,
-        "mode": normalized,
+        "mode": mode,
         "model_ids": model_ids,
         "max_turns": max_turns,
         "max_trade_exchanges": max_trade_exchanges,
         "max_auction_actions": max_auction_actions,
     }
-    if normalized == "configured_order":
+    if mode == "configured_order":
         return list(players), "configured_order:0", seed_material
-    if normalized == "full":
+    if mode == "full":
         permutations = list(itertools.permutations(players))
         selected = list(permutations[run_index % len(permutations)])
         return selected, f"full:{run_index % len(permutations)}", seed_material
-    if normalized == "seeded_random":
+    if mode == "seeded_random":
         selected = list(players)
         seed_int = _deterministic_int(seed_material)
         random.Random(seed_int).shuffle(selected)
         return selected, f"seeded_random:{run_index}", seed_material
-    if normalized != "latin_square":
-        raise ValueError(f"Unsupported seat_permutation mode: {mode}")
     offset = run_index % len(players)
     selected = list(players[offset:]) + list(players[:offset])
     return selected, f"latin_square:{offset}", seed_material
@@ -527,6 +620,7 @@ def _model_config(players: list[PlayerConfig]) -> dict[str, Any]:
                 "openrouter_model_id": player.openrouter_model_id,
                 "model_display_name": player.model_display_name,
                 "reasoning": player.reasoning,
+                "provider": player.provider,
                 "system_prompt_logged": False,
             }
             for player in players
@@ -713,16 +807,15 @@ def _statistical_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
         turn_count = summary.get("turn_count")
         if isinstance(turn_count, int):
             turn_counts.append(turn_count)
-        cost_report = _dict(entry.get("cost_report"))
-        actual_cost = cost_report.get("total_actual_cost")
-        if isinstance(actual_cost, (int, float)):
-            costs.append(float(actual_cost))
+        actual_cost = _run_actual_cost(entry)
+        if actual_cost is not None:
+            costs.append(actual_cost)
     return {
         "schema_version": "v1",
         "statistical_summary_version": "statistical_summary_v1",
         "turn_count": _stats(turn_counts),
         "actual_cost": _stats(costs),
-        "total_tokens": _stats([tokens for tokens in (_run_actual_tokens(entry) for entry in run_entries) if isinstance(tokens, int)]),
+        "total_tokens": _stats([count for count, valid in map(_run_token_usage, run_entries) if valid]),
     }
 
 
@@ -756,34 +849,14 @@ def _batch_replay_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _batch_trace_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _batch_finding_summary(run_entries: list[dict[str, Any]], name: str) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for entry in run_entries:
-        summary = _dict(entry.get("trace_summary"))
-        by_type = _dict(summary.get("by_finding_type"))
+        by_type = _dict(_dict(entry.get(name)).get("by_finding_type"))
         for key, value in by_type.items():
             if isinstance(value, int):
                 counts[key] = counts.get(key, 0) + value
-    return {
-        "schema_version": "v1",
-        "trace_summary_version": "batch_trace_summary_v1",
-        "by_finding_type": counts,
-    }
-
-
-def _batch_failure_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    counts: dict[str, int] = {}
-    for entry in run_entries:
-        summary = _dict(entry.get("failure_summary"))
-        by_type = _dict(summary.get("by_finding_type"))
-        for key, value in by_type.items():
-            if isinstance(value, int):
-                counts[key] = counts.get(key, 0) + value
-    return {
-        "schema_version": "v1",
-        "failure_summary_version": "batch_failure_summary_v1",
-        "by_finding_type": counts,
-    }
+    return {"schema_version": "v1", f"{name}_version": f"batch_{name}_v1", "by_finding_type": counts}
 
 
 def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -795,9 +868,9 @@ def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
         totals = _dict(usage.get("totals"))
         run_id = str(entry.get("run_id"))
         by_run[run_id] = {
-            "total_actual_cost": report.get("total_actual_cost"),
-            "input_tokens": totals.get("input_tokens") or totals.get("prompt_tokens"),
-            "output_tokens": totals.get("output_tokens") or totals.get("completion_tokens"),
+            "total_actual_cost": _run_actual_cost(entry),
+            "input_tokens": first_number(totals.get("input_tokens"), totals.get("prompt_tokens")),
+            "output_tokens": first_number(totals.get("output_tokens"), totals.get("completion_tokens")),
             "total_tokens": totals.get("total_tokens"),
             "reasoning_tokens": totals.get("reasoning_tokens"),
             "missing_usage_attempt_count": report.get("missing_usage_attempt_count"),
@@ -818,18 +891,13 @@ def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
                 },
             )
             aggregate["decision_count"] += int(model_row.get("decision_count") or 0)
-            if model_row.get("cost") is None:
+            model_cost = nonnegative_amount(model_row.get("cost"))
+            if model_cost is None:
                 aggregate["cost"] = None
-            elif aggregate["cost"] is not None and isinstance(model_row.get("cost"), (int, float)):
-                aggregate["cost"] += float(model_row["cost"])
-            for field, source_field in (
-                ("input_tokens", "input_tokens"),
-                ("output_tokens", "output_tokens"),
-                ("total_tokens", "total_tokens"),
-                ("reasoning_tokens", "reasoning_tokens"),
-                ("latency_ms", "latency_ms"),
-            ):
-                value = model_row.get(source_field)
+            elif aggregate["cost"] is not None:
+                aggregate["cost"] += model_cost
+            for field in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "latency_ms"):
+                value = model_row.get(field)
                 if not isinstance(value, (int, float)) and field == "input_tokens":
                     value = model_row.get("prompt_tokens")
                 if not isinstance(value, (int, float)) and field == "output_tokens":
@@ -839,14 +907,16 @@ def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     for row in by_model.values():
         if row["cost"] is not None:
             row["cost"] = round(float(row["cost"]), 10)
+    actual = batch_actual_cost(run_entries)
+    coverage = batch_cost_coverage(run_entries)
     return {
         "schema_version": "v1",
         "usage_accounting_version": "batch_usage_accounting_v1",
         "source": "openrouter_actuals_only",
         "local_tokenizer_estimates_used": False,
-        "total_actual_cost": batch_actual_cost(run_entries) if batch_cost_coverage(run_entries) == "complete" else None,
-        "known_cost_subtotal": batch_actual_cost(run_entries),
-        "cost_coverage": batch_cost_coverage(run_entries),
+        "total_actual_cost": actual if coverage == "complete" else None,
+        "known_cost_subtotal": actual,
+        "cost_coverage": coverage,
         "by_run": by_run,
         "by_model": by_model,
     }
@@ -897,17 +967,25 @@ def _batch_token_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _batch_usage_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
+    cost = _batch_cost_report(run_entries)
+    tokens = token_budget_preflight_estimate({}, run_entries)
     return {
         "schema_version": "v1",
         "usage_accounting_version": "batch_usage_summary_v1",
         "source": "openrouter_actuals_only",
         "local_tokenizer_estimates_used": False,
-        "cost_report": _batch_cost_report(run_entries),
-        "token_report": _batch_token_report(run_entries),
-        "actual_cost": batch_actual_cost(run_entries) if batch_cost_coverage(run_entries) == "complete" else None,
-        "known_cost_subtotal": batch_actual_cost(run_entries),
-        "cost_coverage": batch_cost_coverage(run_entries),
-        "actual_tokens": batch_actual_tokens(run_entries),
+        "cost_report": cost,
+        "token_report": {
+            **_batch_token_report(run_entries),
+            "known_token_subtotal": tokens["known_token_subtotal"],
+            "token_coverage": tokens["token_coverage"],
+        },
+        "actual_cost": cost["total_actual_cost"],
+        "known_cost_subtotal": cost["known_cost_subtotal"],
+        "cost_coverage": cost["cost_coverage"],
+        "actual_tokens": tokens["actual_tokens"],
+        "known_token_subtotal": tokens["known_token_subtotal"],
+        "token_coverage": tokens["token_coverage"],
         "run_count": len(run_entries),
     }
 
@@ -948,25 +1026,46 @@ def _add_token_row(target: dict[str, Any], row: dict[str, Any]) -> None:
             target[key] = int(target.get(key) or 0) + int(value)
 
 
-def _model_failure_breakdown(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    by_model: dict[str, dict[str, Any]] = {}
+def _batch_findings(
+    run_entries: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    """Read each findings file once for the cards, rankings and review queue."""
+    failures: dict[str, dict[str, Any]] = {}
+    traces: dict[str, dict[str, Any]] = {}
+    rows = []
     for entry in run_entries:
         run_dir = Path(str(entry.get("run_dir")))
-        for finding in _read_jsonl(run_dir / "failure_findings.jsonl"):
-            model_id = str(finding.get("model_id") or "unknown")
-            row = by_model.setdefault(model_id, {"model_id": model_id, "total_failures": 0, "by_finding_type": {}, "by_severity": {}})
-            row["total_failures"] += 1
-            _increment(row["by_finding_type"], str(finding.get("finding_type") or "unknown"))
-            _increment(row["by_severity"], str(finding.get("severity") or "unknown"))
-    return {
+        for name, groups, total in (("failure", failures, "total_failures"), ("trace", traces, "total_findings")):
+            for finding in read_jsonl_lenient(run_dir / f"{name}_findings.jsonl"):
+                model_id = str(finding.get("model_id") or "unknown")
+                row = groups.setdefault(model_id, {
+                    "model_id": model_id, total: 0, "by_finding_type": {}, "by_severity": {},
+                })
+                row[total] += 1
+                _increment(row["by_finding_type"], str(finding.get("finding_type") or "unknown"))
+                _increment(row["by_severity"], str(finding.get("severity") or "unknown"))
+                finding.update(batch_run_id=entry.get("run_id"), batch_run_index=entry.get("run_index"))
+                rows.append(finding)
+    severity_order = {"high": 3, "medium": 2, "low": 1}
+    rows.sort(key=lambda row: (
+        severity_order.get(str(row.get("severity") or ""), 0),
+        bool(row.get("human_review_required")),
+        str(row.get("finding_type") or ""),
+    ), reverse=True)
+    failure_report = {
         "schema_version": "v1",
         "failure_taxonomy_version": "batch_model_failure_breakdown_v1",
-        "models": sorted(by_model.values(), key=lambda row: row["total_failures"], reverse=True),
+        "models": sorted(failures.values(), key=lambda row: row["total_failures"], reverse=True),
     }
+    trace_report = {
+        "schema_version": "v1",
+        "trace_analyzer_version": "batch_model_trace_breakdown_v1",
+        "models": sorted(traces.values(), key=lambda row: row["total_findings"], reverse=True),
+    }
+    return failure_report, trace_report, rows[:200]
 
 
-def _failure_leaderboard(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    rows = _model_failure_breakdown(run_entries)["models"]
+def _failure_leaderboard(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "schema_version": "v1",
         "failure_taxonomy_version": "failure_leaderboard_v1",
@@ -979,54 +1078,6 @@ def _failure_leaderboard(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
                 str(row.get("model_id")),
             ),
         ),
-    }
-
-
-def _top_findings(run_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    severity_order = {"high": 3, "medium": 2, "low": 1}
-    for entry in run_entries:
-        run_dir = Path(str(entry.get("run_dir")))
-        for path_name in ("failure_findings.jsonl", "trace_findings.jsonl"):
-            for finding in _read_jsonl(run_dir / path_name):
-                row = dict(finding)
-                row["batch_run_id"] = entry.get("run_id")
-                row["batch_run_index"] = entry.get("run_index")
-                rows.append(row)
-    rows.sort(
-        key=lambda row: (
-            severity_order.get(str(row.get("severity") or ""), 0),
-            1 if row.get("human_review_required") else 0,
-            str(row.get("finding_type") or ""),
-        ),
-        reverse=True,
-    )
-    return rows[:200]
-
-
-def _model_trace_breakdown(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    by_model: dict[str, dict[str, Any]] = {}
-    for entry in run_entries:
-        run_dir = Path(str(entry.get("run_dir")))
-        for finding in _read_jsonl(run_dir / "trace_findings.jsonl"):
-            model_id = str(finding.get("model_id") or "unknown")
-            row = by_model.setdefault(model_id, {"model_id": model_id, "total_findings": 0, "by_finding_type": {}, "by_severity": {}})
-            row["total_findings"] += 1
-            _increment(row["by_finding_type"], str(finding.get("finding_type") or "unknown"))
-            _increment(row["by_severity"], str(finding.get("severity") or "unknown"))
-    return {
-        "schema_version": "v1",
-        "trace_analyzer_version": "batch_model_trace_breakdown_v1",
-        "models": sorted(by_model.values(), key=lambda row: row["total_findings"], reverse=True),
-    }
-
-
-def _failure_trace_breakdown(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "trace_analyzer_version": "batch_failure_trace_breakdown_v1",
-        "failure_breakdown": _model_failure_breakdown(run_entries),
-        "trace_breakdown": _model_trace_breakdown(run_entries),
     }
 
 
@@ -1043,14 +1094,11 @@ def _budget_report(
     budget = float(budget_value) if isinstance(budget_value, (int, float)) else DEFAULT_BATCH_BUDGET
     preflight = budget_preflight_estimate(config, run_entries)
     token_preflight = token_budget_preflight_estimate(config, run_entries)
-    token_budget = config.get("token_budget")
-    token_budget_value = int(token_budget) if isinstance(token_budget, (int, float)) else None
-    total_actual_tokens = batch_actual_tokens(run_entries)
     return {
         "schema_version": "v1",
         "budget_report_version": "budget_report_v1",
         "budget": budget,
-        "token_budget": token_budget_value,
+        "token_budget": token_limit(config),
         "cost_budget_unit": config.get("cost_budget_unit"),
         "budget_policy": config.get("budget_policy"),
         "total_actual_cost": total_actual if batch_cost_coverage(run_entries) == "complete" else None,
@@ -1059,9 +1107,11 @@ def _budget_report(
         "remaining_budget_is_upper_bound": batch_cost_coverage(run_entries) != "complete",
         "total_estimated_cost": None,
         "total_unknown_cost": None,
-        "total_actual_tokens": total_actual_tokens,
+        "total_actual_tokens": token_preflight["actual_tokens"],
+        "known_token_subtotal": token_preflight["known_token_subtotal"],
+        "token_coverage": token_preflight["token_coverage"],
         "remaining_budget": round(budget - total_actual, 10),
-        "remaining_token_budget": token_budget_value - total_actual_tokens if token_budget_value is not None else None,
+        "remaining_token_budget": token_preflight["remaining_token_budget"],
         "preflight": preflight,
         "token_preflight": token_preflight,
         "stop_policy": "stop_when_cost_coverage_incomplete_or_actuals_meet_budget_or_preflight_exceeds_remaining_budget",
@@ -1076,7 +1126,7 @@ def _batch_review_queue(run_entries: list[dict[str, Any]]) -> list[dict[str, Any
     for entry in run_entries:
         run_dir = Path(str(entry.get("run_dir")))
         review_path = run_dir / "review_queue.jsonl"
-        for item in _read_jsonl(review_path):
+        for item in read_jsonl_lenient(review_path):
             item = dict(item)
             seat_assignment = _dict(entry.get("seat_assignment"))
             item["batch_id"] = item.get("batch_id") or seat_assignment.get("batch_id")
@@ -1089,9 +1139,12 @@ def _write_model_cards(
     model_cards_dir: Path,
     run_entries: list[dict[str, Any]],
     leaderboard: dict[str, Any],
+    failures: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     model_cards_dir.mkdir(parents=True, exist_ok=True)
-    cards = [_model_card(model_id, run_entries, leaderboard) for model_id in _model_ids(run_entries)]
+    counts = {row["model_id"]: row["by_finding_type"] for row in failures}
+    cards = [_model_card(model_id, run_entries, leaderboard, counts.get(model_id, {}))
+             for model_id in _model_ids(run_entries)]
     written: list[dict[str, Any]] = []
     for card in cards:
         safe_id = safe_model_card_id(str(card["model_id"]))
@@ -1109,7 +1162,9 @@ def _write_model_cards(
     return written
 
 
-def _model_card(model_id: str, run_entries: list[dict[str, Any]], leaderboard: dict[str, Any]) -> dict[str, Any]:
+def _model_card(
+    model_id: str, run_entries: list[dict[str, Any]], leaderboard: dict[str, Any], failure_counts: dict[str, int],
+) -> dict[str, Any]:
     player_rows: list[dict[str, Any]] = []
     model_run_entries: list[dict[str, Any]] = []
     for entry in run_entries:
@@ -1123,7 +1178,6 @@ def _model_card(model_id: str, run_entries: list[dict[str, Any]], leaderboard: d
             model_run_entries.append(entry)
             player_rows.extend(matched)
     usage_rows = _usage_for_model(run_entries, model_id)
-    failure_counts = _failure_counts_for_model(run_entries, model_id)
     latency_values = _numeric_values(player_rows, "average_decision_latency_ms")
     final_net_worth = _numeric_values(player_rows, "final_net_worth_estimate")
     ranks = _numeric_values(player_rows, "final_rank")
@@ -1139,7 +1193,7 @@ def _model_card(model_id: str, run_entries: list[dict[str, Any]], leaderboard: d
     total_decisions = sum(int(row.get("decision_count") or 0) for row in usage_rows)
     total_cost = (
         sum(float(row["cost"]) for row in usage_rows)
-        if usage_rows and all(isinstance(row.get("cost"), (int, float)) for row in usage_rows)
+        if usage_rows and all(nonnegative_amount(row.get("cost")) is not None for row in usage_rows)
         else None
     )
     total_tokens = _sum_usage_field(usage_rows, "total_tokens")
@@ -1149,10 +1203,12 @@ def _model_card(model_id: str, run_entries: list[dict[str, Any]], leaderboard: d
     cached_tokens = _sum_usage_field(usage_rows, "cached_tokens")
     wins = sum(1 for row in player_rows if row.get("winner"))
     bankruptcy_count = sum(1 for row in player_rows if row.get("bankrupt"))
-    valid_first_response_count = sum(
-        int(row.get("decision_count") or 0) - int(row.get("retry_count") or row.get("retries_used") or 0)
-        for row in player_rows
+    # Automatic actions and baseline decisions have no model response.
+    valid_first_response_count = (
+        sum(int(row["valid_first_response_count"]) for row in player_rows)
+        if all(type(row.get("valid_first_response_count")) is int for row in player_rows) else None
     )
+    versions = {entry["scorecard"].get("scorecard_version") for entry in model_run_entries}
     retry_count = sum(int(row.get("retry_count") or row.get("retries_used") or 0) for row in player_rows)
     fallback_count = sum(int(row.get("fallback_count") or row.get("fallbacks_used") or 0) for row in player_rows)
     return {
@@ -1166,7 +1222,7 @@ def _model_card(model_id: str, run_entries: list[dict[str, Any]], leaderboard: d
         "benchmark_version": "monopolybench_common_infra_v1",
         "engine_version": None,
         "contract_version": "v1",
-        "scoring_version": "scorecard_v1",
+        "scoring_version": next(iter(versions)) if len(versions) == 1 else "mixed",
         "failure_taxonomy_version": FAILURE_TAXONOMY_VERSION,
         "prompt_pipeline": {
             "status": "unchanged",
@@ -1186,7 +1242,8 @@ def _model_card(model_id: str, run_entries: list[dict[str, Any]], leaderboard: d
             "total_decisions": total_decisions,
             "valid_first_response_count": valid_first_response_count,
             "valid_first_response_rate": (
-                valid_first_response_count / total_decisions if total_decisions else None
+                valid_first_response_count / total_decisions
+                if total_decisions and valid_first_response_count is not None else None
             ),
             "retry_count": retry_count,
             "retry_rate": retry_count / total_decisions if total_decisions else None,
@@ -1332,18 +1389,6 @@ def _usage_for_model(run_entries: list[dict[str, Any]], model_id: str) -> list[d
     return rows
 
 
-def _failure_counts_for_model(run_entries: list[dict[str, Any]], model_id: str) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for entry in run_entries:
-        run_dir = Path(str(entry.get("run_dir")))
-        for finding in _read_jsonl(run_dir / "failure_findings.jsonl"):
-            if finding.get("model_id") != model_id:
-                continue
-            finding_type = str(finding.get("finding_type") or "unknown")
-            counts[finding_type] = counts.get(finding_type, 0) + 1
-    return counts
-
-
 def _sum_usage_field(rows: list[dict[str, Any]], field: str) -> int:
     return sum(int(row.get(field) or 0) for row in rows if isinstance(row.get(field), (int, float)))
 
@@ -1411,28 +1456,18 @@ def _batch_manifest(
     }
 
 
-def _artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
+def batch_artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
     artifacts = []
     batch_dir = paths["batch_dir"]
     for label, path in sorted(paths.items()):
-        if label == "batch_dir":
+        if label in {"batch_dir", "artifact_manifest"}:
             continue
-        if path.is_dir():
+        if label == "model_cards_dir" and path.is_dir():
             for child in sorted(path.rglob("*")):
                 if child.is_file():
                     artifacts.append(_artifact_manifest_entry(f"{label}:{child.name}", batch_dir, child))
             continue
-        entry: dict[str, Any] = {
-            "label": label,
-            "path": str(path),
-            "relative_path": _relative_path(batch_dir, path),
-            "exists": path.exists(),
-        }
-        if path.exists() and path.is_file():
-            data = path.read_bytes()
-            entry["bytes"] = len(data)
-            entry["sha256"] = hashlib.sha256(data).hexdigest()
-        artifacts.append(entry)
+        artifacts.append(_artifact_manifest_entry(label, batch_dir, path))
     return {
         "schema_version": "v1",
         "manifest_version": "batch_artifact_manifest_v1",
@@ -1447,12 +1482,10 @@ def _artifact_manifest_entry(label: str, batch_dir: Path, path: Path) -> dict[st
         "label": label,
         "path": str(path),
         "relative_path": _relative_path(batch_dir, path),
-        "exists": path.exists(),
+        "exists": path.is_file(),
     }
-    if path.exists() and path.is_file():
-        data = path.read_bytes()
-        entry["bytes"] = len(data)
-        entry["sha256"] = hashlib.sha256(data).hexdigest()
+    if entry["exists"]:
+        entry.update(file_fingerprint(path))
     return entry
 
 
@@ -1505,10 +1538,11 @@ def _add_cost_for_model(row: dict[str, Any], entry: dict[str, Any], model_id: st
     cost_report = _dict(entry.get("cost_report"))
     by_model = _dict(cost_report.get("by_model"))
     model_cost = _dict(by_model.get(model_id))
-    if not isinstance(model_cost.get("cost"), (int, float)):
+    amount = nonnegative_amount(model_cost.get("cost"))
+    if amount is None:
         row["total_cost"] = None
     elif row["total_cost"] is not None:
-        row["total_cost"] += float(model_cost["cost"])
+        row["total_cost"] += amount
 
 
 def _append_number(target: list[Any], value: Any) -> None:
@@ -1536,38 +1570,6 @@ def _list(value: Any) -> list[Any]:
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=True), encoding="utf-8")
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
-    path.write_text(text, encoding="utf-8")
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            rows.append(parsed)
-    return rows
 
 
 def _relative_path(root: Path, path: Path) -> str:

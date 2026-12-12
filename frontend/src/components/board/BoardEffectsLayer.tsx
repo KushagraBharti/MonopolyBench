@@ -1,404 +1,166 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useGameStore } from '@/state/store';
-import { CardModal } from '@/components/board/CardModal';
-import { PropertyToast } from '@/components/board/PropertyToast';
-import { getCardDetails } from '@/domain/monopoly/cardData';
-import type { Event } from '@/net/contracts';
-import { AnimatePresence, motion } from 'framer-motion';
+import { CardModal } from './CardModal';
+import { PropertyToast } from './PropertyToast';
 import { getCSSPosition } from './utils';
+import { getCardDetails } from '@/domain/monopoly/cardData';
 import { SPACE_INDEX_BY_KEY, normalizeSpaceKey } from '@/domain/monopoly/constants';
+import type { Event, Space } from '@/net/contracts';
+import './effects.css';
 
-const CASH_TOAST_DURATION_MS = 1600;
-const CASH_TOAST_COOLDOWN_MS = 800;
+type Point = { x: number; y: number };
+type Notice =
+    | { type: 'CARD'; id: string; card: Extract<Event, { type: 'CARD_DRAWN' }>['payload']; origin: Point }
+    | { type: 'PROPERTY'; id: string; space: Space; method: 'BOUGHT' | 'WON' | 'TRADED'; price?: number | null; start: Point; target: Point }
+    | { type: 'JAIL'; id: string; reason: string };
+type Cash = { id: string; amount: number; reason: string; origin: Point };
 
-const resolveSpaceIndex = (value: string, board: { index: number; name: string }[]): number | null => {
-    const normalized = normalizeSpaceKey(value);
-    if (SPACE_INDEX_BY_KEY[normalized] !== undefined) {
-        return SPACE_INDEX_BY_KEY[normalized];
-    }
-    const match = board.find((space) => normalizeSpaceKey(space.name) === normalized);
-    return match ? match.index : null;
-};
+const DURATION = { CARD: 2300, PROPERTY: 950, JAIL: 1800 };
 
-type PropertyMethod = 'BOUGHT' | 'WON' | 'TRADED';
+function boardPoint(spaceIndex?: number): Point {
+    const rect = document.querySelector('[data-board-root] > div')?.getBoundingClientRect();
+    if (!rect) return { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    const { x, y } = spaceIndex === undefined ? { x: 50, y: 50 } : getCSSPosition(spaceIndex);
+    return { x: rect.left + x * rect.width / 100, y: rect.top + y * rect.height / 100 };
+}
 
-type AnimationItem =
-    | { type: 'CARD'; event: Event & { type: 'CARD_DRAWN' }; originOffset: { x: number; y: number } }
-    | {
-          type: 'PROPERTY';
-          eventId: string;
-          spaceIndex: number;
-          method: PropertyMethod;
-          price?: number;
-          playerId?: string | null;
-          start: { x: number; y: number };
-          target?: { x: number; y: number } | null;
-      }
-    | { type: 'JAIL'; event: Event & { type: 'SENT_TO_JAIL' } };
+function playerAnchor(id: string, start: Point): Point {
+    const rect = document.querySelector(`[data-player-card-id="${CSS.escape(id)}"]`)?.getBoundingClientRect();
+    return rect
+        ? { x: rect.left + rect.width / 2, y: rect.top + rect.height * 0.45 }
+        : { x: start.x + 140, y: start.y - 80 };
+}
 
-type CashToast = {
-    key: string;
-    amount: number;
-    playerId: string;
-    reason?: string;
-    origin: { x: number; y: number };
-};
-
-export const BoardEffectsLayer = () => {
-    const events = useGameStore((state) => state.events);
-    const snapshot = useGameStore((state) => state.snapshot);
-    const runId = useGameStore((state) => state.runStatus.runId);
-    const runIsActive = useGameStore((state) => state.runStatus.running);
-    const logResetId = useGameStore((state) => state.logResetId);
-    const [queue, setQueue] = useState<AnimationItem[]>([]);
-    const [cashToasts, setCashToasts] = useState<CashToast[]>([]);
-    const [activeItem, setActiveItem] = useState<AnimationItem | null>(null);
-    const processedEventIds = useRef<Set<string>>(new Set());
-    const lastCashTsByPlayer = useRef<Map<string, number>>(new Map());
-    const hasHydrated = useRef(false);
-    const activeItemRef = useRef<AnimationItem | null>(null);
-    const lastTurnIndexRef = useRef<number | null>(null);
-
+function CashToast({ item, dismiss }: { item: Cash; dismiss: (id: string) => void }) {
     useEffect(() => {
-        processedEventIds.current.clear();
-        lastCashTsByPlayer.current.clear();
-        hasHydrated.current = false;
-        setQueue([]);
-        setCashToasts([]);
-        setActiveItem(null);
-    }, [logResetId, snapshot?.run_id, runId]);
-
-    useEffect(() => {
-        activeItemRef.current = activeItem;
-    }, [activeItem]);
-
-    useEffect(() => {
-        const currentTurn = snapshot?.turn_index ?? null;
-        if (
-            currentTurn !== null &&
-            lastTurnIndexRef.current !== null &&
-            currentTurn < lastTurnIndexRef.current
-        ) {
-            processedEventIds.current.clear();
-            lastCashTsByPlayer.current.clear();
-            hasHydrated.current = false;
-            setQueue([]);
-            setCashToasts([]);
-            setActiveItem(null);
-        }
-        lastTurnIndexRef.current = currentTurn;
-    }, [snapshot?.turn_index]);
-
-    useEffect(() => {
-        if (events.length === 0 && processedEventIds.current.size) {
-            processedEventIds.current.clear();
-            lastCashTsByPlayer.current.clear();
-            hasHydrated.current = false;
-            setQueue([]);
-            setCashToasts([]);
-            setActiveItem(null);
-        }
-    }, [events.length]);
-
-    const getBoardRect = useCallback(() => {
-        const el = document.querySelector('[data-board-root="true"]') as HTMLElement | null;
-        return el ? el.getBoundingClientRect() : null;
-    }, []);
-
-    const getBoardCenter = useCallback(() => {
-        const rect = getBoardRect();
-        if (!rect) {
-            return { x: window.innerWidth / 2, y: window.innerHeight / 2 };
-        }
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    }, [getBoardRect]);
-
-    const getBoardPoint = useCallback((spaceIndex: number): { x: number; y: number } => {
-        const boardRect = getBoardRect();
-        if (!boardRect) {
-            return { x: window.innerWidth / 2, y: window.innerHeight / 2 };
-        }
-        const { x, y } = getCSSPosition(spaceIndex);
-        return {
-            x: boardRect.left + (x / 100) * boardRect.width,
-            y: boardRect.top + (y / 100) * boardRect.height,
-        };
-    }, [getBoardRect]);
-
-    const getPlayerAnchor = useCallback((playerId: string | null | undefined): { x: number; y: number } | null => {
-        if (!playerId) return null;
-        const el = document.querySelector(`[data-player-card-id="${playerId}"]`) as HTMLElement | null;
-        if (!el) return null;
-        const rect = el.getBoundingClientRect();
-        return {
-            x: rect.left + rect.width * 0.5,
-            y: rect.top + rect.height * 0.45,
-        };
-    }, []);
-
-    const getPlayerPosition = useCallback((playerId: string | null | undefined): number | null => {
-        if (!playerId) return null;
-        const player = snapshot?.players.find((entry) => entry.player_id === playerId);
-        return player?.position ?? null;
-    }, [snapshot]);
-
-    const addCashToast = (payload: CashToast) => {
-        setCashToasts((prev) => [...prev, payload]);
-        window.setTimeout(() => {
-            setCashToasts((prev) => prev.filter((item) => item.key !== payload.key));
-        }, CASH_TOAST_DURATION_MS);
-    };
-
-    useEffect(() => {
-        if (!events.length) return;
-
-        const activeRunId = snapshot?.run_id ?? runId ?? null;
-        if (!activeRunId) {
-            return;
-        }
-        if (!hasHydrated.current) {
-            const containsGameStart = events.some((event) => event.type === 'GAME_STARTED');
-            const isFreshLiveBatch = runIsActive || containsGameStart;
-            hasHydrated.current = true;
-            if (!isFreshLiveBatch) {
-                for (const event of events) {
-                    if (event?.event_id) {
-                        processedEventIds.current.add(event.event_id);
-                    }
-                }
-                return;
-            }
-        }
-        const board = snapshot?.board ?? [];
-        const newItems: AnimationItem[] = [];
-
-        for (let i = events.length - 1; i >= 0; i -= 1) {
-            const event = events[i];
-            if (!event || processedEventIds.current.has(event.event_id)) continue;
-            if (activeRunId && event.run_id !== activeRunId) {
-                continue;
-            }
-            processedEventIds.current.add(event.event_id);
-
-            if (event.type === 'CARD_DRAWN') {
-                const origin = getBoardCenter();
-                const offset = { x: origin.x - window.innerWidth / 2, y: origin.y - window.innerHeight / 2 };
-                newItems.push({ type: 'CARD', event, originOffset: offset });
-                continue;
-            }
-
-            if (event.type === 'PROPERTY_PURCHASED') {
-                const start = getBoardCenter();
-                const target = getPlayerAnchor(event.payload.player_id);
-                newItems.push({
-                    type: 'PROPERTY',
-                    eventId: event.event_id,
-                    spaceIndex: event.payload.space_index,
-                    method: 'BOUGHT',
-                    price: event.payload.price,
-                    playerId: event.payload.player_id,
-                    start,
-                    target,
-                });
-                continue;
-            }
-
-            if (event.type === 'PROPERTY_TRANSFERRED' && event.payload.to_player_id) {
-                const start = getBoardCenter();
-                const target = getPlayerAnchor(event.payload.to_player_id);
-                newItems.push({
-                    type: 'PROPERTY',
-                    eventId: event.event_id,
-                    spaceIndex: event.payload.space_index,
-                    method: 'TRADED',
-                    playerId: event.payload.to_player_id,
-                    start,
-                    target,
-                });
-                continue;
-            }
-
-            if (event.type === 'AUCTION_ENDED' && event.payload.winner_player_id) {
-                const resolvedIndex = resolveSpaceIndex(event.payload.property_space, board);
-                if (resolvedIndex !== null) {
-                    const start = getBoardCenter();
-                    const target = getPlayerAnchor(event.payload.winner_player_id);
-                    newItems.push({
-                        type: 'PROPERTY',
-                        eventId: event.event_id,
-                        spaceIndex: resolvedIndex,
-                        method: 'WON',
-                        price: event.payload.winning_bid ?? 0,
-                        playerId: event.payload.winner_player_id,
-                        start,
-                        target,
-                    });
-                }
-                continue;
-            }
-
-            if (event.type === 'SENT_TO_JAIL') {
-                newItems.push({ type: 'JAIL', event });
-                continue;
-            }
-
-            if (event.type === 'RENT_PAID') {
-                const timestamp = event.ts_ms ?? Date.now();
-                const fromPos = getPlayerPosition(event.payload.from_player_id);
-                const toPos = getPlayerPosition(event.payload.to_player_id);
-                if (fromPos !== null) {
-                    addCashToast({
-                        key: `${event.event_id}-rent-out`,
-                        amount: -event.payload.amount,
-                        playerId: event.payload.from_player_id,
-                        reason: 'Rent Paid',
-                        origin: getBoardPoint(fromPos),
-                    });
-                    lastCashTsByPlayer.current.set(event.payload.from_player_id, timestamp);
-                }
-                if (toPos !== null) {
-                    addCashToast({
-                        key: `${event.event_id}-rent-in`,
-                        amount: event.payload.amount,
-                        playerId: event.payload.to_player_id,
-                        reason: 'Rent Received',
-                        origin: getBoardPoint(toPos),
-                    });
-                    lastCashTsByPlayer.current.set(event.payload.to_player_id, timestamp);
-                }
-                continue;
-            }
-
-            if (event.type === 'CASH_CHANGED') {
-                const timestamp = event.ts_ms ?? Date.now();
-                const lastTs = lastCashTsByPlayer.current.get(event.payload.player_id) ?? 0;
-                const delta = event.payload.delta;
-                const reason = event.payload.reason;
-                const shouldShow =
-                    Math.abs(delta) >= 20 || timestamp - lastTs >= CASH_TOAST_COOLDOWN_MS;
-                if (!shouldShow) continue;
-                if (reason.toLowerCase().includes('rent')) continue;
-                if (reason.toLowerCase().includes('buy')) continue;
-                const position = getPlayerPosition(event.payload.player_id);
-                if (position !== null) {
-                    addCashToast({
-                        key: `${event.event_id}-cash`,
-                        amount: delta,
-                        playerId: event.payload.player_id,
-                        reason,
-                        origin: getBoardPoint(position),
-                    });
-                    lastCashTsByPlayer.current.set(event.payload.player_id, timestamp);
-                }
-            }
-        }
-
-        if (newItems.length) {
-            setQueue((prev) => [...prev, ...newItems]);
-        }
-    }, [events, snapshot, runId, runIsActive, getBoardCenter, getBoardPoint, getPlayerPosition, getPlayerAnchor]);
-
-    useEffect(() => {
-        if (activeItem || queue.length === 0) return;
-        const next = queue[0];
-        setActiveItem(next);
-        setQueue((prev) => prev.slice(1));
-    }, [activeItem, queue]);
-
-    useEffect(() => {
-        if (!activeItem) return;
-        if (activeItem.type === 'PROPERTY') return;
-        let duration = 1900;
-        if (activeItem.type === 'CARD') duration = 2300;
-        if (activeItem.type === 'JAIL') duration = 1800;
-
-        const timer = window.setTimeout(() => {
-            setActiveItem(null);
-        }, duration);
-
+        const timer = window.setTimeout(() => dismiss(item.id), 1600);
         return () => window.clearTimeout(timer);
-    }, [activeItem]);
+    }, [item.id, dismiss]);
+    return (
+        <div className="mb-cash fixed z-[60] flex flex-col items-center" style={{ left: item.origin.x, top: item.origin.y }}>
+            <span className={`font-black text-[13px] ${item.amount > 0 ? 'text-neo-green' : 'text-neo-red'}`}>
+                {item.amount > 0 ? '+' : ''}{item.amount}
+            </span>
+            <span className="bg-black/85 text-white text-[7px] px-1.5 py-px rounded-[2px] uppercase font-bold mt-0.5">
+                {item.reason}
+            </span>
+        </div>
+    );
+}
 
-    const getSpace = (index: number) => snapshot?.board?.[index];
+// The parent keys this layer by log generation. A new run drops the queue,
+// timers and deduplication window together, even if event IDs repeat.
+export function BoardEffectsLayer() {
+    const events = useGameStore(state => state.events);
+    const snapshot = useGameStore(state => state.snapshot);
+    const running = useGameStore(state => state.runStatus.running);
+    const [queue, setQueue] = useState<Notice[]>([]);
+    const [cashToasts, setCashToasts] = useState<Cash[]>([]);
+    const seen = useRef<Set<string> | null>(null);
+    const lastCash = useRef(new Map<string, number>());
+
+    useEffect(() => {
+        if (!snapshot || !events.length) return;
+        const previous = seen.current ?? new Set<string>();
+        // Retain at most the currently visible IDs, rather than a full game's history.
+        seen.current = new Set(events.map(event => event.event_id));
+        if (!previous.size && !running && !events.some(event => event.type === 'GAME_STARTED')) return;
+
+        const notices: Notice[] = [];
+        const cash: Cash[] = [];
+        for (const event of events.slice().reverse()) {
+            const { event_id: id, ts_ms: time } = event;
+            if (event.run_id !== snapshot.run_id || previous.has(id)) continue;
+            previous.add(id);
+            const property = (index: number, player: string, method: 'BOUGHT' | 'WON' | 'TRADED', price?: number | null) => {
+                const space = snapshot.board.find(tile => tile.index === index);
+                if (!space) return;
+                const start = boardPoint();
+                notices.push({ type: 'PROPERTY', id, space, method, price, start, target: playerAnchor(player, start) });
+            };
+            const payment = (player: string, amount: number, reason: string) => {
+                const owner = snapshot.players.find(entry => entry.player_id === player);
+                if (!owner) return;
+                cash.push({ id: `${id}-${player}`, amount, reason, origin: boardPoint(owner.position) });
+                lastCash.current.set(player, time);
+            };
+
+            switch (event.type) {
+                case 'CARD_DRAWN':
+                    notices.push({ type: 'CARD', id, card: event.payload, origin: boardPoint() });
+                    break;
+                case 'SENT_TO_JAIL':
+                    notices.push({ type: 'JAIL', id, reason: event.payload.reason });
+                    break;
+                case 'PROPERTY_PURCHASED': {
+                    const { space_index, player_id, price } = event.payload;
+                    property(space_index, player_id, 'BOUGHT', price);
+                    break;
+                }
+                case 'PROPERTY_TRANSFERRED': {
+                    const { space_index, to_player_id } = event.payload;
+                    if (to_player_id) property(space_index, to_player_id, 'TRADED');
+                    break;
+                }
+                case 'AUCTION_ENDED': {
+                    const { winner_player_id, property_space, winning_bid } = event.payload;
+                    if (!winner_player_id) break;
+                    const key = normalizeSpaceKey(property_space);
+                    const index = SPACE_INDEX_BY_KEY[key] ?? snapshot.board.find(tile => normalizeSpaceKey(tile.name) === key)?.index;
+                    if (index != null) property(index, winner_player_id, 'WON', winning_bid);
+                    break;
+                }
+                case 'RENT_PAID': {
+                    const { amount, from_player_id, to_player_id } = event.payload;
+                    payment(from_player_id, -amount, 'Rent Paid');
+                    payment(to_player_id, amount, 'Rent Received');
+                    break;
+                }
+                case 'CASH_CHANGED': {
+                    const { player_id, delta, reason } = event.payload;
+                    if (/rent|buy/i.test(reason)) break;
+                    if (Math.abs(delta) < 20 && time - (lastCash.current.get(player_id) ?? 0) < 800) break;
+                    payment(player_id, delta, reason);
+                    break;
+                }
+            }
+        }
+        if (notices.length) setQueue(current => [...current, ...notices]);
+        if (cash.length) setCashToasts(current => [...current, ...cash]);
+    }, [events, snapshot, running]);
+
+    const active = queue[0];
+    const dismiss = useCallback(() => setQueue(items => items[0] === active ? items.slice(1) : items), [active]);
+    const dismissCash = useCallback((id: string) => setCashToasts(items => items.filter(item => item.id !== id)), []);
+    useEffect(() => {
+        if (!active) return;
+        // Completion does not depend on a CSS animation firing in reduced-motion mode.
+        const timer = window.setTimeout(dismiss, DURATION[active.type]);
+        return () => window.clearTimeout(timer);
+    }, [active, dismiss]);
 
     return (
         <div className="fixed inset-0 pointer-events-none z-50">
-            {activeItem?.type === 'CARD' && (
-                <div className="pointer-events-auto">
-                    <CardModal
-                        isOpen={true}
-                        deck={activeItem.event.payload.deck_type}
-                        card={getCardDetails(activeItem.event.payload.deck_type, activeItem.event.payload.card_id)}
-                        originOffset={activeItem.originOffset}
-                        onClose={() => setActiveItem(null)}
-                    />
-                </div>
-            )}
-
-            {activeItem?.type === 'PROPERTY' && getSpace(activeItem.spaceIndex) && (
-                <PropertyToast
-                    key={activeItem.eventId}
-                    isVisible={true}
-                    space={getSpace(activeItem.spaceIndex)!}
-                    method={activeItem.method}
-                    price={activeItem.price}
-                    start={activeItem.start}
-                    target={activeItem.target}
-                    onComplete={() => {
-                        const current = activeItemRef.current;
-                        if (current?.type === 'PROPERTY' && current.eventId === activeItem.eventId) {
-                            setActiveItem(null);
-                        }
-                    }}
+            {active?.type === 'CARD' && (
+                <CardModal
+                    key={active.id}
+                    deck={active.card.deck_type}
+                    card={getCardDetails(active.card.deck_type, active.card.card_id)}
+                    origin={active.origin}
+                    onClose={dismiss}
                 />
             )}
-
-            <AnimatePresence>
-                {activeItem?.type === 'JAIL' && (
-                    <motion.div
-                        initial={{ opacity: 0, scale: 0.8, y: 40 }}
-                        animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={{ opacity: 0, y: 40 }}
-                        transition={{ type: 'spring', stiffness: 140, damping: 18 }}
-                        className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-black/95 text-white border-2 border-neo-red rounded-[3px] p-4 shadow-[6px_6px_0_0_rgba(0,0,0,0.6)] z-[70]"
-                    >
-                        <div className="text-[16px] font-black uppercase text-neo-red tracking-normal text-center">Sent to Jail</div>
-                        <div className="text-center font-mono text-[10px] mt-1.5 text-white/70">
-                            {activeItem.event.payload.reason || 'Jail'}
-                        </div>
-                    </motion.div>
-                )}
-            </AnimatePresence>
-
-            <AnimatePresence>
-                {cashToasts.map((item) => {
-                    const isPositive = item.amount > 0;
-                    return (
-                        <motion.div
-                            key={item.key}
-                            initial={{ opacity: 0, y: 6, scale: 0.9 }}
-                            animate={{ opacity: 1, y: -24, scale: 1 }}
-                            exit={{ opacity: 0, y: -32 }}
-                            transition={{ duration: 1.2, ease: 'easeOut' }}
-                            className="fixed z-[60] flex flex-col items-center"
-                            style={{ left: item.origin.x, top: item.origin.y }}
-                        >
-                            <span
-                                className={`font-black text-[13px] ${isPositive ? 'text-neo-green' : 'text-neo-red'}`}
-                                style={{ textShadow: '1px 1px 0 rgba(255,255,255,0.9), -1px -1px 0 rgba(255,255,255,0.9)' }}
-                            >
-                                {isPositive ? '+' : ''}{item.amount}
-                            </span>
-                            {item.reason && (
-                                <span className="bg-black/85 text-white text-[7px] px-1.5 py-px rounded-[2px] uppercase font-bold mt-0.5">
-                                    {item.reason}
-                                </span>
-                            )}
-                        </motion.div>
-                    );
-                })}
-            </AnimatePresence>
+            {active?.type === 'PROPERTY' && (
+                <PropertyToast key={active.id} space={active.space} method={active.method} price={active.price} start={active.start} target={active.target} />
+            )}
+            {active?.type === 'JAIL' && (
+                <div key={active.id} className="mb-jail-notice fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-black/95 text-white border-2 border-neo-red rounded-[3px] p-4 shadow-[6px_6px_0_0_rgba(0,0,0,0.6)] z-[70]">
+                    <div className="text-[16px] font-black uppercase text-neo-red tracking-normal text-center">Sent to Jail</div>
+                    <div className="text-center font-mono text-[10px] mt-1.5 text-white/70">{active.reason || 'Jail'}</div>
+                </div>
+            )}
+            {cashToasts.map(item => <CashToast key={item.id} item={item} dismiss={dismissCash} />)}
         </div>
     );
-};
+}

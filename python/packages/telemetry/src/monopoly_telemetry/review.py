@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from .run_files import RunFiles
-from .writer_jsonl import append_jsonl
+from .writer_jsonl import append_jsonl, read_jsonl_strict
 
 
 REVIEW_LABEL_VERSION = "review_label_v1"
@@ -15,11 +15,25 @@ DEFAULT_REVIEWER_ID = "local_reviewer"
 
 
 def append_review_label(run_files: RunFiles, payload: dict[str, Any]) -> dict[str, Any]:
+    return save_review_label(run_files, payload)[0]
+
+
+def save_review_label(run_files: RunFiles, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    labels = read_review_labels(run_files)
     label = normalize_review_label(run_files, payload)
-    append_jsonl(run_files.review_labels_path, label)
-    summary = build_review_summary(run_files)
+    # A lost response or summary-write failure can follow an already durable
+    # append. Reuse that receipt, including the original review time.
+    prior = next((row for row in labels if row.get("label_id") == label["label_id"]), None)
+    if prior is None:
+        append_jsonl(run_files.review_labels_path, label)
+        labels.append(label)
+    else:
+        if prior != {**label, "reviewed_at": prior.get("reviewed_at")}:
+            raise ValueError("This label ID already belongs to a different review.")
+        label = prior
+    summary = build_review_summary(run_files, labels)
     run_files.write_json_artifact(run_files.review_summary_path, summary)
-    return label
+    return label, summary
 
 
 def normalize_review_label(run_files: RunFiles, payload: dict[str, Any]) -> dict[str, Any]:
@@ -52,8 +66,9 @@ def normalize_review_label(run_files: RunFiles, payload: dict[str, Any]) -> dict
     return label
 
 
-def build_review_summary(run_files: RunFiles) -> dict[str, Any]:
-    labels = read_review_labels(run_files)
+def build_review_summary(run_files: RunFiles, labels: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if labels is None:
+        labels = read_review_labels(run_files)
     by_label: dict[str, int] = {}
     by_reviewer: dict[str, int] = {}
     gold_label_count = 0
@@ -80,19 +95,7 @@ def build_review_summary(run_files: RunFiles) -> dict[str, Any]:
 
 
 def read_review_labels(run_files: RunFiles) -> list[dict[str, Any]]:
-    if not run_files.review_labels_path.exists():
-        return []
-    labels: list[dict[str, Any]] = []
-    for line in run_files.review_labels_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            labels.append(parsed)
-    return labels
+    return read_jsonl_strict(run_files.review_labels_path)
 
 
 def _label_id(run_id: str, payload: dict[str, Any], reviewed_at: str) -> str:

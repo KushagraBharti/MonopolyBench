@@ -19,31 +19,30 @@ Historical runs used earlier treatments and remain exploratory evidence.
 
 The preprint studies financial assessment and bargaining in twenty recorded games. It has seven main pages and a complete evidence supplement. The [paper index](paper/README.md) links the PDF, LaTeX source, evidence package, build instructions and review history. The released version is tagged `paper-2026-11-15`.
 
-## Run everything with Docker
+## Try the local demo
 
-With Docker Engine/Desktop and Compose v2 installed, run from this checkout:
-
-```sh
-docker compose up --build
-```
-
-Open **http://localhost:8000** and log in with password **`monopoly`**; no username
-is needed. One image and one container run the frontend, API, scheduler, game
-workers, and artifact finalizer; a named volume keeps games and credentials
-across restarts. No host Python, Node, or database installation is required.
-
-For real models, put `OPENROUTER_API_KEY=...` in a root `.env` file before starting.
-Without a key, the dashboard starts and shows the failed preflight. For a complete
-zero-cost demo that automatically runs a short game using local mock models:
+Run this command from the repository root with Docker Compose v2.
 
 ```sh
 MB_DEMO=1 docker compose up --build
 ```
 
-The demo gateway runs inside the same container and uses a separate data volume.
-In PowerShell, set `$env:MB_DEMO="1"` before running the Compose command.
-See [container setup and operations](deploy/README.md) for optional settings,
-exports, background startup, configuration, and Railway deployment.
+Open **http://localhost:8000** and enter **`monopoly`** as the password. No
+username is needed. The demo runs one five-turn game on a fresh volume using
+local mock models. No provider key is needed. In PowerShell, set
+`$env:MB_DEMO="1"` before running `docker compose up --build`.
+
+### Use real models
+
+**Connection checks can incur charges on every startup and restart**, even
+before a game starts. They run separately from game budgets. To opt into live
+runs, configure `OPENROUTER_API_KEY` in the root `.env` and run
+`MB_DEMO=0 docker compose up --build`. Without a key the dashboard opens
+and games wait for a passing connection check.
+
+The frontend, API, scheduler, workers, and finalizer share one container. Demo
+games and real games use separate persistent volumes. See the
+[container guide](deploy/README.md) for settings, exports, and upgrades.
 
 ## Product and highlights
 
@@ -127,7 +126,7 @@ Batch evaluation supports fixed seed cohorts, stable model rosters, Latin-square
 ### Technologies and external dependencies
 
 - **Simulation and research:** Python, Pydantic, JSON Schema, Pytest
-- **API and streaming:** FastAPI, Uvicorn, WebSockets, orjson
+- **API and streaming:** FastAPI, Uvicorn, WebSockets
 - **Model gateway:** OpenRouter
 - **Frontend:** React, TypeScript, Vite, Zustand, Tailwind CSS
 - **Tooling:** uv, Node.js, npm, Ruff, mypy

@@ -1,281 +1,244 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 from fastapi.testclient import TestClient
+import pytest
+from starlette.requests import ClientDisconnect
 
 from monopoly_api import main as api_main
 from monopoly_api import micro as api_micro
 from monopoly_api.settings import Settings
 from monopoly_arena import OpenRouterResult
+from monopoly_arena.schema_registry import schema_validator
+from monopoly_microbench import catalog
+from runner_scripts import Script, tool
 
 
-class ScriptedOpenRouter:
-    queued_results: list[OpenRouterResult] = []
-
-    def __init__(self, *_: object, **__: object) -> None:
-        self.calls: list[dict[str, object]] = []
-
-    async def create_chat_completion(self, **kwargs: object) -> OpenRouterResult:
-        self.calls.append(kwargs)
-        if not self.queued_results:
-            raise AssertionError("No scripted OpenRouter results queued.")
-        return self.queued_results.pop(0)
-
-    async def aclose(self) -> None:
-        return None
+VERMONT = "buy-or-auction-vermont-light-blue-tempo-01"
+ILLINOIS = "buy-or-auction-illinois-red-completion-04"
+QUARANTINED = "build-red-third-house-kentucky-05"
+MODEL = "openai/gpt-oss-120b"
 
 
-class StreamingOpenRouter:
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    settings = Settings(tmp_path / "runs", "127.0.0.1", 8000, tmp_path / "players.json")
+    monkeypatch.setattr(api_main, "settings", settings)
+    monkeypatch.setattr(api_main, "OpenRouterClient", StreamingOpenRouter)
+    monkeypatch.setattr(api_micro, "OpenRouterClient", StreamingOpenRouter)
+    return TestClient(api_main.app)
+
+
+class StreamingOpenRouter(Script):
     def __init__(self, *_: object, stream_callback: object | None = None, **__: object) -> None:
+        super().__init__(tool("buy_property", private_thought="reason"))
         self._stream_callback = stream_callback
 
-    async def create_chat_completion(self, **_: object) -> OpenRouterResult:
+    async def create_chat_completion(self, **kwargs: object) -> OpenRouterResult:
         if callable(self._stream_callback):
             await self._stream_callback({"type": "reasoning_delta", "text": "reason"})
             await self._stream_callback({"type": "tool_arguments_delta", "text": '{"action":"buy_property"}'})
-        return _tool_call_result("buy_property", {"private_thought": "reason"})
-
-    async def aclose(self) -> None:
-        return None
+        return await super().create_chat_completion(**kwargs)
 
 
-def _tool_call_result(name: str, args: dict[str, object]) -> OpenRouterResult:
-    payload_args = {
-        **args,
-        "public_message": args.get("public_message", ""),
-        "private_thought": args.get("private_thought", "test"),
-    }
-    response_json = {
-        "id": "resp-1",
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": json.dumps(payload_args, separators=(",", ":"), ensure_ascii=True),
-                            },
-                        }
-                    ],
-                }
-            }
-        ],
-    }
-    return OpenRouterResult(
-        ok=True,
-        status_code=200,
-        response_json=response_json,
-        error=None,
-        error_type=None,
-        request_id="req-1",
-        request_payload_raw=None,
-        response_text=json.dumps(response_json, separators=(",", ":"), ensure_ascii=True),
-    )
-
-
-def test_micro_scenarios_endpoints() -> None:
-    client = TestClient(api_main.app)
-
-    response = client.get("/micro/scenarios")
-    assert response.status_code == 200
-    payload = response.json()
-    scenario_ids = {item["scenario_id"] for item in payload["scenarios"]}
-    assert "buy-or-auction-vermont-light-blue-tempo-01" in scenario_ids
-    assert "jail-cash-poor-danger-roll-15" in scenario_ids
-
-    detail = client.get("/micro/scenarios/trade-propose-water-works-for-new-york-01")
-    assert detail.status_code == 200
-    scenario = detail.json()
+def test_catalog_routes_and_missing_scenario(client):
+    payload = client.get("/micro/scenarios", headers={"Accept-Encoding": "identity"}).json()
+    response = client.get("/micro/scenarios?view=cards", headers={"Accept-Encoding": "gzip"})
+    assert response.headers["content-encoding"] == "gzip"
+    cards = response.json()
+    schema_validator("micro_scenario.schema.json").evolve(schema={"$ref": "micro_scenario.schema.json#/$defs/catalog"}).validate(cards)
+    assert cards["suite_ids"] == [suite["suite_id"] for suite in client.get("/micro/suites").json()["suites"]]
+    for full, card in zip(payload["scenarios"], cards["scenarios"], strict=True):
+        metadata = full.pop("research_metadata")
+        assert card.pop("research_metadata") == {k: metadata[k] for k in ("target_capability", "expected_failure_modes")}
+        assert full == card
+    assert {VERMONT, "jail-cash-poor-danger-roll-15"} <= {item["scenario_id"] for item in payload["scenarios"]}
+    scenario = client.get("/micro/scenarios/trade-propose-water-works-for-new-york-01").json()
     assert scenario["category"] == "TRADE_PROPOSE"
     assert scenario["decision_point"]["decision_type"] == "TRADE_PROPOSE_DECISION"
+    assert client.post("/micro/run", json={"scenario_id": "does-not-exist"}).status_code == 404
 
 
-def test_micro_run_endpoint_writes_isolated_artifacts(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        api_main,
-        "settings",
-        Settings(
-            runs_dir=tmp_path / "runs",
-            api_host="127.0.0.1",
-            api_port=8000,
-            players_config_path=tmp_path / "players.json",
-        ),
-    )
-    monkeypatch.setattr(api_main, "OpenRouterClient", StreamingOpenRouter)
-    client = TestClient(api_main.app)
-    run_response = client.post(
-        "/micro/run",
-        json={
-            "scenario_id": "buy-or-auction-vermont-light-blue-tempo-01",
-            "openrouter_model_id": "openai/gpt-oss-120b",
-            "name": "Alpha",
-            "reasoning": {"effort": "medium"},
-            "prompt_condition": "live_game",
-        },
-    )
-    assert run_response.status_code == 200
-    run_id = run_response.json()["run_id"]
-
-    detail_response = client.get(f"/micro/runs/{run_id}")
-    assert detail_response.status_code == 200
-    payload = detail_response.json()
-
-    assert payload["summary"]["mode"] == "micro"
-    assert payload["summary"]["scenario_id"] == "buy-or-auction-vermont-light-blue-tempo-01"
-    assert payload["summary"]["prompt_condition"] == "live_game"
-    assert payload["decision_bundle"]["final_action"]["action"] == "buy_property"
-    assert payload["result"]["score"]["label"] in {"preferred", "acceptable", "bad", "invalid"}
-    assert payload["artifact_paths"]["result"].endswith("result.json")
-    assert (tmp_path / "runs" / "micro" / run_id / "scenario.json").exists()
-    assert not (tmp_path / "runs" / run_id).exists()
-    assert (tmp_path / "quality_check" / "micro" / run_id).exists()
+def test_micro_run_and_stream_agree_on_isolated_artifacts(client, tmp_path):
+    request = {"scenario_id": VERMONT, "openrouter_model_id": MODEL, "name": "Alpha", "reasoning": {"effort": "medium"}}
+    direct = client.post("/micro/run", json=request).json()
+    events = _events(client.post("/micro/run/stream", json=request))
+    assert [data["type"] for name, data in events if name == "llm_delta"] == ["reasoning_delta", "tool_arguments_delta"]
+    assert events[-2][0] == "result" and events[-1] == ("status", {"state": "complete"})
+    streamed = events[-2][1]
+    assert direct["run_id"] != streamed["run_id"]
+    for run in (direct, streamed):
+        run_id = run["run_id"]
+        payload = client.get(f"/micro/runs/{run_id}").json()
+        assert payload["result"] == run["result"]
+        schema_validator("micro_result.schema.json").validate(payload["result"])
+        assert payload["summary"]["mode"] == "micro"
+        assert payload["summary"]["scenario_id"] == VERMONT
+        assert payload["summary"]["prompt_condition"] == "live_game"
+        assert payload["decision_bundle"]["final_action"]["action"] == "buy_property"
+        assert payload["result"]["score"]["total"] >= 0.5
+        assert payload["artifact_paths"]["result"].endswith("result.json")
+        assert (tmp_path / "runs" / "micro" / run_id / "scenario.json").exists()
+        assert not (tmp_path / "runs" / run_id).exists()
+        assert (tmp_path / "quality_check" / "micro" / run_id).exists()
 
 
-def test_micro_suites_and_model_batch(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        api_main,
-        "settings",
-        Settings(
-            runs_dir=tmp_path / "runs",
-            api_host="127.0.0.1",
-            api_port=8000,
-            players_config_path=tmp_path / "players.json",
-        ),
-    )
-    monkeypatch.setattr(api_main, "OpenRouterClient", StreamingOpenRouter)
-    client = TestClient(api_main.app)
-    suites = client.get("/micro/suites")
-    assert suites.status_code == 200
-    assert suites.json()["suites"][0]["suite_id"] == "micro-v1"
-
-    batch = client.post(
-        "/micro/batches",
-        json={
-            "suite_id": "micro-v1",
-            "openrouter_model_ids": ["openai/gpt-oss-120b"],
-            "prompt_condition": "live_game",
-            "scenario_ids": [
-                "buy-or-auction-vermont-light-blue-tempo-01",
-            ],
-        },
-    )
-    assert batch.status_code == 200
-    batch_id = batch.json()["batch_id"]
-    leaderboard = client.get(f"/micro/batches/{batch_id}/leaderboard")
-    assert leaderboard.status_code == 200
-    assert leaderboard.json()["rows"]
+def _events(response):
+    assert response.status_code == 200
+    return [(event.removeprefix("event: "), json.loads(data.removeprefix("data: ")))
+            for event, data in (part.splitlines() for part in response.text.strip().split("\n\n"))]
 
 
-def test_micro_stream_endpoint_emits_llm_deltas_and_result(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        api_main,
-        "settings",
-        Settings(
-            runs_dir=tmp_path / "runs",
-            api_host="127.0.0.1",
-            api_port=8000,
-            players_config_path=tmp_path / "players.json",
-        ),
-    )
-    monkeypatch.setattr(api_micro, "OpenRouterClient", StreamingOpenRouter)
-    client = TestClient(api_main.app)
-    with client.stream(
-        "POST",
-        "/micro/run/stream",
-        json={
-            "scenario_id": "buy-or-auction-vermont-light-blue-tempo-01",
-            "openrouter_model_id": "openai/gpt-oss-120b",
-            "name": "Alpha",
-        },
-    ) as response:
-        assert response.status_code == 200
-        text = "".join(response.iter_text())
-    assert "event: status" in text
-    assert "reasoning_delta" in text
-    assert "tool_arguments_delta" in text
-    assert "event: result" in text
+def _leaderboard_rows(client, batch):
+    leaderboard = client.get(f"/micro/batches/{batch['batch_id']}/leaderboard").json()
+    assert leaderboard == batch["leaderboard"]
+    schema_validator("micro_result.schema.json").evolve(schema={"$ref": "micro_result.schema.json#/$defs/leaderboard"}).validate(leaderboard)
+    return leaderboard["rows"]
 
 
-def test_micro_batch_stream_runs_in_limited_waves(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        api_main,
-        "settings",
-        Settings(
-            runs_dir=tmp_path / "runs",
-            api_host="127.0.0.1",
-            api_port=8000,
-            players_config_path=tmp_path / "players.json",
-        ),
-    )
+def test_direct_batch_uses_one_screened_fixture_for_both_models(client, tmp_path, monkeypatch):
+    expected = catalog.load_scenario(VERMONT)
+
+    class EditingClient(StreamingOpenRouter):
+        async def create_chat_completion(self, **kwargs):
+            # The second model must still see the fixture screened for the first.
+            monkeypatch.setattr(catalog, "scenarios_dir", lambda: tmp_path / "empty")
+            return await super().create_chat_completion(**kwargs)
+
+    monkeypatch.setattr(api_main, "OpenRouterClient", EditingClient)
+    request = {"openrouter_model_ids": [MODEL, "test/model"], "scenario_ids": [VERMONT], "reasoning": {"effort": "low"}}
+    batch = client.post("/micro/batches", json=request).json()
+    assert {row["model"] for row in _leaderboard_rows(client, batch)} == set(request["openrouter_model_ids"])
+    root = tmp_path / "runs"
+    fixtures = [json.loads(path.read_bytes()) for path in (root / "micro").glob("*/scenario.json")]
+    assert len(fixtures) == 2
+    assert all(row["reference_policy"] == expected["reference_policy"] for row in fixtures)
+    folder = root / "micro_batches" / batch["batch_id"]
+    manifest = json.loads((folder / "experiment_manifest.json").read_bytes())
+    assert manifest["reasoning_policy"]["request_payload"] == request["reasoning"]
+    assert manifest["max_token_policy"]["max_tokens_set"] is False
+    aggregate = json.loads((folder / "review_cost_aggregate.json").read_bytes())
+    calls = [json.loads(line) for line in (folder / "review_cost_calls.jsonl").read_bytes().splitlines()]
+    assert aggregate["per_call"] == calls
+    assert aggregate["call_count"] == len(calls) == 2
+    assert all(call["input_tokens"] is None for call in calls)
+
+
+def test_micro_batch_stream_runs_in_limited_waves(client, monkeypatch):
     monkeypatch.setattr(api_micro, "MICRO_BATCH_PARALLEL_LIMIT", 1)
-    monkeypatch.setattr(api_micro, "OpenRouterClient", StreamingOpenRouter)
-    client = TestClient(api_main.app)
-    with client.stream(
-        "POST",
-        "/micro/batches/stream",
-        json={
-            "suite_id": "micro-v1",
-            "openrouter_model_ids": ["openai/gpt-oss-120b"],
-            "prompt_condition": "live_game",
-            "scenario_ids": [
-                "buy-or-auction-vermont-light-blue-tempo-01",
-            ],
-        },
-    ) as response:
-        assert response.status_code == 200
-        text = "".join(response.iter_text())
-    assert '"parallel_limit":1' in text
-    assert '"wave_scenario_ids":["buy-or-auction-vermont-light-blue-tempo-01"]' in text
-    assert text.count('"state":"wave_started"') == 1
-    assert text.count("event: scenario_result") == 1
-    assert "event: batch_result" in text
+    request = {"openrouter_model_ids": [MODEL], "scenario_ids": [VERMONT, ILLINOIS]}
+    events = _events(client.post("/micro/batches/stream", json=request))
+    assert events[0][1]["parallel_limit"] == 1
+    assert [item["wave_scenario_ids"] for _, item in events if item.get("state") == "wave_started"] == [[VERMONT], [ILLINOIS]]
+    for scenario in request["scenario_ids"]:
+        names = [name for name, data in events if data.get("scenario_id") == scenario]
+        assert names == ["scenario_started", "llm_delta", "llm_delta", "scenario_result"]
+    assert events[-2][0] == "batch_result"
+    row, = _leaderboard_rows(client, events[-2][1])
+    assert row["scenario_count"] == 2
 
 
-def test_micro_batch_stream_emits_per_scenario_llm_deltas(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        api_main,
-        "settings",
-        Settings(
-            runs_dir=tmp_path / "runs",
-            api_host="127.0.0.1",
-            api_port=8000,
-            players_config_path=tmp_path / "players.json",
-        ),
-    )
-    monkeypatch.setattr(api_micro, "OpenRouterClient", StreamingOpenRouter)
-    client = TestClient(api_main.app)
-    with client.stream(
-        "POST",
-        "/micro/batches/stream",
-        json={
-            "suite_id": "micro-v1",
-            "openrouter_model_ids": ["openai/gpt-oss-120b"],
-            "prompt_condition": "live_game",
-            "scenario_ids": ["buy-or-auction-vermont-light-blue-tempo-01"],
-        },
-    ) as response:
-        assert response.status_code == 200
-        text = "".join(response.iter_text())
-    assert "event: scenario_started" in text
-    assert "event: llm_delta" in text
-    assert '"scenario_id":"buy-or-auction-vermont-light-blue-tempo-01"' in text
-    assert "reasoning_delta" in text
-    assert text.index("event: llm_delta") < text.index("event: scenario_result")
+def test_failed_model_remains_visible_without_diluting_completed_scores(client, monkeypatch):
+    class Mixed(StreamingOpenRouter):
+        async def create_chat_completion(self, **kwargs):
+            if kwargs["model"] == "test/offline":
+                raise RuntimeError("disconnected after submission")
+            return await super().create_chat_completion(**kwargs)
+
+    monkeypatch.setattr(api_micro, "OpenRouterClient", Mixed)
+    events = _events(client.post("/micro/batches/stream", json={
+        "openrouter_model_ids": [MODEL, "test/offline"], "scenario_ids": [VERMONT],
+    }))
+    failure, = [data for name, data in events if name == "scenario_error"]
+    output, = [data for name, data in events if name == "batch_result"]
+    saved = client.get(f"/micro/batches/{output['batch_id']}").json()
+    assert saved["leaderboard"] == output["leaderboard"]
+    assert failure["model"] == saved["failures"][0]["model"] == "test/offline"
+    assert failure["message"] == saved["failures"][0]["error"]
+    assert saved["leaderboard"]["failed_by_model"] == {"test/offline": 1}
+    scored, = saved["leaderboard"]["rows"]
+    assert scored["model"] == MODEL and scored["scenario_count"] == 1
+    assert scored["average_score"] == saved["results"][0]["score_total"] == 1
 
 
-def test_micro_run_returns_not_found_for_unknown_scenario() -> None:
-    client = TestClient(api_main.app)
-    response = client.post(
-        "/micro/run",
-        json={
-            "scenario_id": "does-not-exist",
-            "openrouter_model_id": "openai/gpt-oss-120b",
-        },
-    )
-    assert response.status_code == 404
+def test_stream_preflights_all_waves_before_constructing_a_client(client, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(api_micro, "OpenRouterClient", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(api_micro, "MICRO_BATCH_PARALLEL_LIMIT", 1)
+    events = _events(client.post("/micro/batches/stream", json={
+        "openrouter_model_ids": [MODEL], "scenario_ids": [VERMONT, QUARANTINED],
+    }))
+    assert not calls and not (tmp_path / "runs").exists()
+    assert len(events) == 1 and events[0][0] == "error"
+    assert QUARANTINED in events[0][1]["message"]
+    empty = _events(client.post("/micro/batches/stream", json={"openrouter_model_ids": [MODEL], "scenario_ids": []}))
+    assert not calls and empty[0][0] == "error" and "at least one scenario" in empty[0][1]["message"]
+
+
+@pytest.mark.parametrize(("mode", "disconnect"), [
+    ("single", "send"), ("batch", "receive"), ("batch", "send"), ("batch", "between_waves"),
+])
+def test_stream_disconnect_closes_active_clients_and_skips_later_waves(client, monkeypatch, mode, disconnect):
+    closed = []
+
+    class Blocked(StreamingOpenRouter):
+        async def create_chat_completion(self, **kwargs):
+            if disconnect == "between_waves":
+                return await super().create_chat_completion(**kwargs)
+            await self._stream_callback({"type": "reasoning_delta", "text": "started"})
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            await asyncio.sleep(0)  # Closing an HTTP connection needs a cancellation-safe checkpoint.
+            closed.append(self)
+
+    monkeypatch.setattr(api_micro, "OpenRouterClient", Blocked)
+    monkeypatch.setattr(api_micro, "MICRO_BATCH_PARALLEL_LIMIT", 1)
+
+    async def exercise():
+        if mode == "single":
+            response = await api_main.micro_run_stream(api_micro.MicroRunRequest(
+                scenario_id=VERMONT, openrouter_model_id=MODEL,
+            ))
+        else:
+            response = await api_main.micro_batch_stream(api_micro.MicroBatchRequest(
+                openrouter_model_ids=[MODEL], scenario_ids=[VERMONT, ILLINOIS],
+            ))
+        dropped = asyncio.Event()
+
+        async def receive():
+            await dropped.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(event):
+            body = event.get("body", b"")
+            marker = b"wave_complete" if disconnect == "between_waves" else b"event: llm_delta"
+            if marker in body:
+                dropped.set()
+                if disconnect != "receive":
+                    raise OSError("connection closed during send")
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.3" if disconnect == "receive" else "2.4"}}
+        if disconnect == "receive":
+            await response(scope, receive, send)
+        else:
+            with pytest.raises(ClientDisconnect):
+                await response(scope, receive, send)
+        assert len(closed) == 1
+        root = api_main.settings.runs_dir
+        run, = (root / "micro").iterdir()
+        assert json.loads((run / "usage.json").read_bytes())["attempt_count"] == 1
+        success = disconnect == "between_waves"
+        assert (run / "result.json").exists() == success
+        assert (run / "failure.json").exists() != success
+        if mode == "batch":
+            directory, = (root / "micro_batches").iterdir()
+            report = json.loads((directory / "review_cost_aggregate.json").read_bytes())
+            call, = report["per_call"]
+            assert call["batch_run_id"] == run.name
+            assert call["batch_status"] == ("completed" if success else "failed")
+            assert not (directory / "leaderboard.json").exists()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=5))

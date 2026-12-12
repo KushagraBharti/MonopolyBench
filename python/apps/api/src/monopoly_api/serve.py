@@ -1,4 +1,5 @@
 """Run the complete container, draining games before stopping HTTP and mock IO."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import shutil
@@ -15,9 +16,7 @@ from .bootstrap import prepare_runtime
 from .paths import resolve_repo_root
 
 
-def stop_process(process: subprocess.Popen | None, timeout: float) -> None:
-    if process is None:
-        return
+def stop_process(process: subprocess.Popen, timeout: float) -> None:
     if process.poll() is None:
         process.terminate()
         try:
@@ -45,46 +44,53 @@ def remove_abandoned_staging(root: Path) -> None:
 def serve(root: Path, demo: bool) -> None:
     remove_abandoned_staging(root)
     store = JobStore(root)
-    supervisor = web = mock = None
+    children = ExitStack()
+    drain_timeout = max(1, int(os.getenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "180")) - 5)
+    mock = None
     stopping = False
 
     def stop(*_: object) -> None:
         nonlocal stopping
         stopping = True
-        store.set_state("drain", True)
-        if supervisor and supervisor.poll() is None:
-            supervisor.terminate()
+
+    def launch(*args: str, timeout: float) -> subprocess.Popen:
+        process = subprocess.Popen([sys.executable, *args], start_new_session=True)
+        children.callback(stop_process, process, timeout)
+        return process
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    try:
-        if demo:
-            mock = subprocess.Popen([sys.executable, str(resolve_repo_root() / "scripts/mock_openrouter_server.py")], start_new_session=True)
-            deadline = time.monotonic() + 30
+    with children:
+        try:
+            if demo:
+                mock = launch(str(resolve_repo_root() / "scripts/mock_openrouter_server.py"), timeout=1)
+                deadline = time.monotonic() + 30
+                while not stopping:
+                    if mock.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("Local demo gateway did not start")
+                    try:
+                        with urlopen("http://127.0.0.1:8765/api/v1/models", timeout=1):
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                if stopping:
+                    return
+                if not store.rows("SELECT job_id FROM jobs WHERE idempotency_key='builtin-demo'"):
+                    from monopoly_arena.cloud_campaign import run_config
+                    store.create_job(run_config(42, "demo-smoke", max_turns=5), kind="smoke", key="builtin-demo")
+            if stopping:
+                return
+            web = launch("-m", "uvicorn", "monopoly_api.main:app", "--host", "0.0.0.0", "--port",
+                         os.getenv("PORT", "8000"), "--workers", "1", timeout=4)
+            supervisor = launch("-m", "monopoly_arena.supervisor", timeout=drain_timeout)
             while not stopping:
-                if mock.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("Local demo gateway did not start")
-                try:
-                    with urlopen("http://127.0.0.1:8765/api/v1/models", timeout=1):
-                        break
-                except OSError:
-                    time.sleep(0.1)
-            if not store.rows("SELECT job_id FROM jobs WHERE idempotency_key='builtin-demo'"):
-                from monopoly_arena.cloud_campaign import run_config
-                store.create_job(run_config(42, "demo-smoke", max_turns=5), kind="smoke", key="builtin-demo")
-        if stopping:
-            return
-        web = subprocess.Popen([sys.executable, "-m", "uvicorn", "monopoly_api.main:app", "--host", "0.0.0.0", "--port", os.getenv("PORT", "8000"), "--workers", "1"], start_new_session=True)
-        supervisor = subprocess.Popen([sys.executable, "-m", "monopoly_arena.supervisor"], start_new_session=True)
-        while not stopping:
-            if any(p is not None and p.poll() is not None for p in (web, supervisor, mock)):
-                raise RuntimeError("A required container process exited; restarting the service")
-            time.sleep(0.5)
-    finally:
-        store.set_state("drain", True)
-        stop_process(supervisor, max(1, int(os.getenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "180"))-5))
-        stop_process(web, 4)
-        stop_process(mock, 1)
+                if any(p is not None and p.poll() is not None for p in (web, supervisor, mock)):
+                    raise RuntimeError("A required container process exited; restarting the service")
+                time.sleep(0.5)
+        finally:
+            # Reap every child in reverse launch order even if storage is full or
+            # an earlier child already exited. Keep HTTP and the mock up until drain.
+            store.set_state("drain", True)
 
 
 def main() -> None:

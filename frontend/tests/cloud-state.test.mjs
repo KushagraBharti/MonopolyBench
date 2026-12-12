@@ -1,53 +1,76 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mergeCloudView, useCloudStore } from '../src/state/cloud.ts'
+import { budgetLabel, parseBudget } from '../src/domain/spend.ts'
+import { liveQuery, mergeCloudView, useCloudStore } from '../src/state/cloud.ts'
+import { useGameStore } from '../src/state/store.ts'
 
-const event = (seq, run_id = 'run-a') => ({ seq, run_id, type: 'TURN_STARTED', payload: {} })
+const event = (seq, run_id = 'run-a') => ({ seq, run_id, event_id: `e${seq}`, type: 'TURN_STARTED', payload: {} })
 const message = (overrides = {}) => ({ job_id: 'job-a', run_id: 'run-a', commit_seq: 5, recovery_generation: 0, reset: false, snapshot: { run_id: 'run-a', turn_index: 2 }, events: [event(1)], ...overrides })
 
-test('duplicate commits, lower commits and older recovery generations cannot roll back the view', () => {
-  const current = mergeCloudView(undefined, message({ recovery_generation: 2 }))
-  for (const envelope of [message({ recovery_generation: 2 }), message({ commit_seq: 4, recovery_generation: 2 }), message({ commit_seq: 999, recovery_generation: 1, reset: true })]) {
-    assert.equal(mergeCloudView(current, envelope), current)
+test('only a blank spend pause opts out and review preserves sub-cent thresholds', () => {
+  assert.deepEqual(parseBudget('  '), { value: null, problem: '' })
+  for (const invalid of ['$', '0', '-2', '0x10', '1,200', '1e400']) assert.ok(parseBudget(invalid).problem, invalid)
+  for (const [text, amount] of [['$ 1.125', 1.125], ['.0005', 0.0005], ['2e-2', 0.02], ['1.50', 1.5]]) {
+    assert.deepEqual(parseBudget(text), { value: amount, problem: '' })
+    assert.equal(parseBudget(budgetLabel(amount)).value, amount)
   }
 })
 
-test('a recovery generation boundary preserves append-only history and snapshot', () => {
-  const old = mergeCloudView(undefined, message())
-  const recovered = mergeCloudView(old, message({ commit_seq: 6, recovery_generation: 1, reset: true, snapshot: null, events: [event(3)] }))
-  assert.equal(recovered.commit, 6)
-  assert.equal(recovered.generation, 1)
-  assert.deepEqual(recovered.events.map(e => e.seq), [1, 3])
-  assert.equal(recovered.snapshot, old.snapshot)
-  assert.equal(mergeCloudView(recovered, message({ commit_seq: 2, recovery_generation: 2 })), recovered)
+test('a new run clears stale highlights and inspector evidence, and Stop rejects late updates', () => {
+  const game = useGameStore.getState()
+  const snapshot = { run_id: 'run-b', turn_index: 0 }
+  game.setSnapshot(message().snapshot)
+  game.pushEvent(event(1))
+  game.setDeedHighlight(6)
+  game.setInspectorFocus({ decisionId: 'old' })
+  game.selectDecisionPage([{ decision_id: 'new' }])
+  assert.equal(useGameStore.getState().llmIoSelectedDecisionId, 'old')
+  game.setLlmIoSelectedDecisionId('new')
+  assert.equal(useGameStore.getState().inspectorFocus, null)
+  game.setSnapshot(snapshot)
+  const next = useGameStore.getState()
+  assert.equal(next.ui.deedHighlight, null)
+  assert.equal(next.llmIoSelectedDecisionId, null)
+  assert.equal(next.previousSnapshot, null)
+  assert.deepEqual(next.events, [])
+  game.pushEvent(event(1, 'run-b'))
+  game.pushEvent(event(1, 'run-b'))
+  game.pushEvent(event(2, 'run-a'))
+  assert.deepEqual(useGameStore.getState().events, [event(1, 'run-b')])
+  game.resetLogs()
+  game.setSnapshot(snapshot)
+  game.pushEvent(event(2, 'run-b'))
+  assert.equal(useGameStore.getState().snapshot, null)
+  assert.deepEqual(useGameStore.getState().events, [])
 })
 
-test('null incremental snapshots retain the last committed board, events are ordered and deduplicated', () => {
-  const old = mergeCloudView(undefined, message({ events: [event(1), event(2)] }))
-  const next = mergeCloudView(old, message({ commit_seq: 6, snapshot: null, events: [event(3), event(2)] }))
-  assert.equal(next.snapshot, old.snapshot)
-  assert.deepEqual(next.events.map(e => e.seq), [1, 2, 3])
+test('first visit bounds oversized history, then reconnect and recovery retain the board and every new event', () => {
+  assert.equal(new URLSearchParams(liveQuery()).get('tail'), '500')
+  const initial = mergeCloudView(undefined, message({ events: Array.from({ length: 600 }, (_, i) => event(599 - i)) }))
+  assert.deepEqual([initial.events.length, initial.events[0].seq, initial.events.at(-1).seq], [500, 100, 599])
+  const next = mergeCloudView(initial, message({ commit_seq: 6, snapshot: null, events: [event(601), event(599), event(600)] }))
+  const recovered = mergeCloudView(next, message({ commit_seq: 7, recovery_generation: 1, reset: true, snapshot: null, events: [event(602)] }))
+  assert.equal(recovered.snapshot, initial.snapshot)
+  assert.deepEqual(recovered.events.slice(-4).map(e => e.seq), [599, 600, 601, 602])
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(liveQuery(recovered))), { after: '7', generation: '1' })
 })
 
-test('foreign run snapshots, events and run reassignment are rejected', () => {
-  const old = mergeCloudView(undefined, message())
-  for (const change of [{ snapshot: { run_id: 'run-b' } }, { events: [event(2, 'run-b')] }, { run_id: 'run-b', snapshot: null, events: [] }]) {
-    assert.equal(mergeCloudView(old, message({ commit_seq: 6, ...change })), old)
-  }
-})
-
-test('accepted-envelope signal and separate job caches prevent cross-panel stale updates', () => {
+test('stale commits, older generations and foreign data never update either job panel', () => {
   useCloudStore.setState({ views: {} })
-  assert.equal(useCloudStore.getState().receive(message()), true)
-  assert.equal(useCloudStore.getState().receive(message()), false)
-  assert.equal(useCloudStore.getState().receive(message({ job_id: 'job-b', run_id: 'run-b', snapshot: { run_id: 'run-b' }, events: [] })), true)
-  assert.equal(useCloudStore.getState().views['job-a'].runId, 'run-a')
-  assert.equal(useCloudStore.getState().views['job-b'].runId, 'run-b')
-})
-
-test('event window stays bounded without using arrival time for ordering', () => {
-  const view = mergeCloudView(undefined, message({ events: Array.from({ length: 600 }, (_, i) => event(599 - i)) }))
-  assert.equal(view.events.length, 500)
-  assert.equal(view.events[0].seq, 100)
-  assert.equal(view.events.at(-1).seq, 599)
+  const { receive } = useCloudStore.getState()
+  const first = message({ recovery_generation: 2 })
+  assert.equal(receive(first), true)
+  assert.equal(receive(message({ job_id: 'job-b', run_id: 'run-b', snapshot: { run_id: 'run-b' }, events: [] })), true)
+  const { views } = useCloudStore.getState()
+  assert.equal(views['job-a'].runId, 'run-a')
+  assert.equal(views['job-b'].runId, 'run-b')
+  for (const change of [
+    { commit_seq: 5 }, { commit_seq: 4, recovery_generation: 3 },
+    { commit_seq: 999, recovery_generation: 1, reset: true },
+    { snapshot: { run_id: 'run-b' } }, { events: [event(2, 'run-b')] },
+    { run_id: 'run-b', snapshot: null, events: [] },
+  ]) {
+    assert.equal(receive({ ...first, commit_seq: 6, ...change }), false, JSON.stringify(change))
+    assert.equal(useCloudStore.getState().views, views)
+  }
 })

@@ -89,19 +89,22 @@ class AuctionState:
     action_count: int = 0
     history: list[dict[str, Any]] = field(default_factory=list)
 
+    @property
+    def current_bidder(self) -> str | None:
+        if not self.active_bidders_player_ids:
+            return None
+        index = self.current_bidder_index
+        if not 0 <= index < len(self.active_bidders_player_ids):
+            index = 0
+        return self.active_bidders_player_ids[index]
+
     def to_snapshot(self) -> dict[str, Any]:
-        current_bidder = None
-        if self.active_bidders_player_ids:
-            if 0 <= self.current_bidder_index < len(self.active_bidders_player_ids):
-                current_bidder = self.active_bidders_player_ids[self.current_bidder_index]
-            else:
-                current_bidder = self.active_bidders_player_ids[0]
         return {
             "property_space_key": self.property_space_key,
             "current_high_bid": self.current_high_bid,
             "current_leader_player_id": self.current_leader_player_id,
             "active_bidders_player_ids": list(self.active_bidders_player_ids),
-            "current_bidder_player_id": current_bidder,
+            "current_bidder_player_id": self.current_bidder,
             "initiator_player_id": self.initiator_player_id,
             "action_count": int(self.action_count),
             "history": [dict(entry) for entry in self.history],
@@ -156,11 +159,7 @@ class TradeThread:
             "exchange_index": self.exchange_index,
             "history": [entry.to_snapshot() for entry in self.history],
             "history_last_2": [entry.to_snapshot() for entry in history_slice],
-            "current_offer": {
-                "from_player_id": self.current_offer.from_player_id,
-                "offer": self.current_offer.offer.to_snapshot(),
-                "request": self.current_offer.request.to_snapshot(),
-            },
+            "current_offer": self.current_offer.to_snapshot(),
         }
 
 

@@ -2,27 +2,26 @@ from __future__ import annotations
 
 from typing import Any
 
-from monopoly_engine import Engine
+from .utils import action, choose_action, make_engine
 
 
-def _make_engine(seed: int = 7) -> Engine:
-    players = [
-        {"player_id": "p1", "name": "P1"},
-        {"player_id": "p2", "name": "P2"},
-    ]
-    return Engine(seed=seed, players=players, run_id=f"run-cards-{seed}", max_turns=5, ts_step_ms=1)
-
-
-def test_deck_shuffle_deterministic() -> None:
-    engine_a = _make_engine(seed=42)
-    engine_b = _make_engine(seed=42)
+def test_seed_reproduces_decks_and_serialized_steps() -> None:
+    engine_a = make_engine(seed=42, max_turns=3)
+    engine_b = make_engine(seed=42, max_turns=3)
 
     assert engine_a._chance_deck == engine_b._chance_deck
     assert engine_a._community_chest_deck == engine_b._community_chest_deck
+    while not engine_a.is_game_over():
+        _, events, decision, snapshot = engine_a.advance_until_decision()
+        assert engine_b.advance_until_decision()[1:] == (events, decision, snapshot)
+        if decision:
+            move = choose_action(decision)
+            assert engine_a.apply_action(move)[1:] == engine_b.apply_action(move)[1:]
+    assert engine_a.get_snapshot() == engine_b.get_snapshot()
 
 
 def test_get_out_of_jail_card_removed_and_returned() -> None:
-    engine = _make_engine(seed=1)
+    engine = make_engine(seed=1)
     player = engine.state.players[0]
     engine._chance_deck = ["GET_OUT_OF_JAIL_FREE", "ADVANCE_TO_GO"]
 
@@ -42,20 +41,14 @@ def test_get_out_of_jail_card_removed_and_returned() -> None:
     legal_actions = {entry["action"] for entry in decision["legal_actions"]}
     assert "use_get_out_of_jail_card" in legal_actions
 
-    action = {
-        "schema_version": "v1",
-        "decision_id": decision["decision_id"],
-        "action": "use_get_out_of_jail_card",
-        "args": {},
-    }
-    engine.apply_action(action)
+    engine.apply_action(action(decision, "use_get_out_of_jail_card"))
 
     assert player.get_out_of_jail_cards == 0
     assert engine._chance_deck[-1] == "GET_OUT_OF_JAIL_FREE"
 
 
 def test_card_go_to_jail() -> None:
-    engine = _make_engine(seed=2)
+    engine = make_engine(seed=2)
     player = engine.state.players[0]
     engine._chance_deck = ["GO_TO_JAIL"]
     player.position = 7
@@ -73,7 +66,7 @@ def test_card_go_to_jail() -> None:
 
 
 def test_go_back_three_spaces_resolves_tax() -> None:
-    engine = _make_engine(seed=3)
+    engine = make_engine(seed=3)
     player = engine.state.players[0]
     engine._chance_deck = ["GO_BACK_3_SPACES"]
     player.position = 7
@@ -91,7 +84,7 @@ def test_go_back_three_spaces_resolves_tax() -> None:
 
 
 def test_card_nearest_utility_rolls_and_pays() -> None:
-    engine = _make_engine(seed=4)
+    engine = make_engine(seed=4)
     player = engine.state.players[0]
     owner = engine.state.players[1]
     engine._chance_deck = ["GO_TO_NEAREST_UTILITY"]
@@ -116,8 +109,37 @@ def test_card_nearest_utility_rolls_and_pays() -> None:
     assert owner.cash == cash_p2 + 70
 
 
+def test_nearest_railroad_wraps_collects_go_and_doubles_rent_without_reroll() -> None:
+    engine = make_engine()
+    player, owner = engine.state.players
+    engine.state.board[5].owner_id = engine.state.board[15].owner_id = owner.player_id
+    player.position = 36
+    engine._chance_deck = ["GO_TO_NEAREST_RAILROAD_B"]
+    events = []
+    engine._draw_card("CHANCE", player, events, turn_index=0, rolled_double=False)
+    assert player.position == 5 and player.cash == 1600 and owner.cash == 1600
+    assert [e["type"] for e in events] == [
+        "CARD_DRAWN", "PLAYER_MOVED", "CASH_CHANGED", "CASH_CHANGED", "CASH_CHANGED", "RENT_PAID",
+    ]
+    assert events[-1]["payload"]["amount"] == 100
+
+
+def test_chairman_debt_finances_only_remaining_recipients() -> None:
+    engine = make_engine(seed=9, seats=4)
+    payer = engine.state.players[0]
+    payer.cash = 50
+    engine.state.board[5].owner_id = payer.player_id
+    engine._chance_deck = ["ELECTED_CHAIRMAN_PAY_EACH_PLAYER_50"]
+    engine._rng.roll_dice = lambda: (3, 4)
+    _, _, decision, _ = engine.advance_until_decision()
+    assert decision["liquidation"]["owed_to_player_id"] == "p3"
+    _, _, after, _ = engine.apply_action(action(decision, "mortgage_property", space_key="READING_RAILROAD"))
+    assert [player.cash for player in engine.state.players] == [0, 1550, 1550, 1550]
+    assert after["player_id"] == payer.player_id and after["decision_type"] == "POST_TURN_ACTION_DECISION"
+
+
 def test_repairs_card_costs_houses_and_hotels() -> None:
-    engine = _make_engine(seed=5)
+    engine = make_engine(seed=5)
     player = engine.state.players[0]
     engine._chance_deck = ["GENERAL_REPAIRS"]
 

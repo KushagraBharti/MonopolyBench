@@ -1,0 +1,31 @@
+.mb-cash { translate: -50% -100%; }
+.mb-cash span:first-child { text-shadow: 1px 1px #fff, -1px -1px #fff; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .mb-card-backdrop { animation: mb-fade .2s ease-out; }
+  .mb-card-draw { animation: mb-draw .46s cubic-bezier(.17,.88,.32,1.06); }
+  .mb-deed-toast { animation: mb-transfer .95s ease-out both; }
+  .mb-jail-notice { animation: mb-jail .4s cubic-bezier(.2,.9,.3,1.1); }
+  .mb-cash { animation: mb-cash 1.6s ease-out both; }
+}
+
+@keyframes mb-fade {
+  from { opacity: 0; }
+}
+@keyframes mb-draw {
+  from { transform: translate(var(--from-x), var(--from-y)) rotateY(90deg) scale(.75); }
+}
+@keyframes mb-transfer {
+  from { opacity: 0; transform: translate(var(--from-x), var(--from-y)) scale(.7); }
+  35% { opacity: 1; }
+  68%, 85% { opacity: 1; transform: scale(.95); }
+  to { opacity: 0; transform: scale(.85); }
+}
+@keyframes mb-jail {
+  from { opacity: 0; transform: translateY(40px) scale(.8); }
+}
+@keyframes mb-cash {
+  from { opacity: 0; transform: translateY(6px) scale(.9); }
+  20%, 80% { opacity: 1; }
+  to { opacity: 0; transform: translateY(-32px); }
+}

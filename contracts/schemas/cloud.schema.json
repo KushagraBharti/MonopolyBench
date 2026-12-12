@@ -24,6 +24,33 @@
       }
     },
     "workspaceCount": {"type": "integer", "minimum": 0},
+    "gameConfig": {
+      "type": "object", "required": ["seed", "players", "max_turns", "run_id", "git_sha"],
+      "properties": {
+        "seed": {"type": "integer"}, "run_id": {"type": "string"}, "git_sha": {"type": "string"},
+        "max_turns": {"type": ["integer", "null"], "minimum": 1},
+        "provider_mode": {"enum": ["demo", "test", "live"]},
+        "cost_budget": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "players": {"type": "array", "minItems": 4, "maxItems": 4, "items": {
+          "type": "object", "required": ["player_id", "name", "openrouter_model_id", "reasoning", "provider"],
+          "properties": {
+            "player_id": {"type": "string"}, "name": {"type": "string"}, "openrouter_model_id": {"type": "string"},
+            "reasoning": {"type": "object", "required": ["effort"], "properties": {"effort": {"enum": ["low", "medium", "high"]}}},
+            "provider": {"type": "object", "required": ["only"], "properties": {"only": {"type": "array", "items": {"type": "string"}}}}
+          }
+        }}
+      }
+    },
+    "executionCost": {
+      "type": "object",
+      "required": ["known_total", "openrouter_charge", "provider_charge", "calls", "unknown_calls", "missing_calls"],
+      "properties": {
+        "version": {"const": "execution_cost_v1"},
+        "known_total": {"type": "number"}, "openrouter_charge": {"type": "number"}, "provider_charge": {"type": "number"},
+        "calls": {"$ref": "#/$defs/workspaceCount"}, "unknown_calls": {"$ref": "#/$defs/workspaceCount"},
+        "missing_calls": {"$ref": "#/$defs/workspaceCount"}
+      }
+    },
     "exportEntry": {
       "type": "object",
       "required": ["export_id", "scope", "scope_id", "revision", "kind", "bytes", "created_at", "manifest_sha256", "display_name", "download_url", "source_url", "run_kind"],
@@ -31,6 +58,10 @@
         "export_id": {"type": "string"},
         "scope": {"enum": ["job", "campaign"]},
         "scope_id": {"type": "string"},
+        "job_kind": {"enum": ["single", "smoke", "campaign", null]},
+        "run_id": {"type": ["string", "null"]},
+        "campaign_id": {"type": ["string", "null"]},
+        "cell_index": {"type": ["integer", "null"], "minimum": 0},
         "revision": {"type": "integer", "minimum": 1},
         "kind": {"enum": ["completed", "diagnostic", "campaign"]},
         "bytes": {"$ref": "#/$defs/workspaceCount"},
@@ -41,6 +72,125 @@
         "source_url": {"type": "string", "pattern": "^/(games|campaigns)/"},
         "run_kind": {"enum": ["single", "smoke", "campaign", null]}
       }
+    },
+    "jobCard": {
+      "allOf": [{"$ref": "#/$defs/job"}, {
+        "type": "object",
+        "required": ["config", "snapshot", "snapshot_kind", "allowed_actions", "cost", "commit_seq",
+                     "campaign_id", "elapsed_seconds", "progress_age_seconds", "outcome", "pause_reason",
+                     "replay_status", "export_status", "recovered", "repaired", "slow", "cell_index",
+                     "created_at", "started_at", "last_progress_at", "ended_at", "rerun_of_job_id"],
+        "properties": {
+          "config": {"$ref": "#/$defs/gameConfig", "type": "object", "unevaluatedProperties": false},
+          "snapshot": {"anyOf": [{"type": "null"}, {"$ref": "state.schema.json"}]},
+          "snapshot_kind": {"enum": ["initial_preview", "committed"]},
+          "commit_seq": {"type": "integer", "minimum": 0},
+          "created_at": {"type": "number"}, "started_at": {"type": ["number", "null"]},
+          "last_progress_at": {"type": ["number", "null"]}, "ended_at": {"type": ["number", "null"]},
+          "elapsed_seconds": {"type": ["number", "null"], "minimum": 0},
+          "progress_age_seconds": {"type": ["number", "null"], "minimum": 0},
+          "campaign_id": {"type": ["string", "null"]}, "cell_index": {"type": ["integer", "null"], "minimum": 0},
+          "outcome": {"type": ["object", "null"]}, "rerun_of_job_id": {"type": ["string", "null"]},
+          "pause_reason": {"type": ["string", "null"]}, "replay_status": {"type": ["string", "null"]},
+          "export_status": {"type": ["string", "null"]},
+          "allowed_actions": {"type": "array", "items": {"enum": ["resume", "pause", "cancel", "archive"]}},
+          "cost": {"$ref": "#/$defs/executionCost"},
+          "slow": {"type": "boolean"}, "recovered": {"type": "boolean"}, "repaired": {"type": "boolean"}
+        }
+      }]
+    },
+    "jobCards": {
+      "type": "object", "required": ["jobs", "next_cursor", "workspace"],
+      "properties": {
+        "jobs": {"type": "array", "maxItems": 50, "items": {"$ref": "#/$defs/jobCard"}},
+        "next_cursor": {"type": ["integer", "null"], "minimum": 0},
+        "workspace": {"type": "object", "required": ["account_stop", "demo"], "properties": {
+          "account_stop": {"type": "boolean"}, "demo": {"type": "boolean"}
+        }}
+      }
+    },
+    "campaignDetailCards": {
+      "type": "object", "required": ["campaign_id", "display_name", "status", "cells", "config", "exports", "readiness"],
+      "properties": {
+        "campaign_id": {"type": "string"}, "display_name": {"type": "string"}, "status": {"type": "string"},
+        "config": {"type": "object", "properties": {
+          "cost_budget": {"$ref": "#/$defs/campaignPrepareRequest/properties/cost_budget"},
+          "research_freeze": {"type": "object", "additionalProperties": {
+            "type": "object", "required": ["path", "sha256"], "not": {"required": ["content"]},
+            "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+          }}
+        }},
+        "readiness": {"$ref": "#/$defs/campaignReadiness"},
+        "exports": {"type": "array", "items": {"$ref": "#/$defs/exportEntry"}},
+        "cells": {"type": "array", "items": {
+          "$ref": "#/$defs/campaignPreparation/properties/cells/items",
+          "type": "object", "required": ["job_id", "job_status", "rerun_count", "game", "allowed_actions"],
+          "properties": {
+            "job_id": {"type": ["string", "null"]},
+            "job_status": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/job/properties/status"}]},
+            "rerun_count": {"$ref": "#/$defs/workspaceCount"},
+            "game": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/jobCard"}]},
+            "allowed_actions": {"type": "array", "items": {"enum": ["start", "resume", "pause", "cancel", "archive"]}}
+          }
+        }}
+      }
+    },
+    "campaignCard": {
+      "type": "object", "additionalProperties": false,
+      "required": ["campaign_id", "display_name", "status", "cells"],
+      "properties": {
+        "campaign_id": {"type": "string"}, "display_name": {"type": "string"}, "status": {"type": "string"},
+        "readiness": {"$ref": "#/$defs/campaignReadiness"},
+        "cells": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["cell_index", "execution_rank", "job_id", "job_status", "status", "not_started_reason"],
+          "properties": {
+            "cell_index": {"type": "integer"}, "execution_rank": {"type": "integer"},
+            "job_id": {"type": ["string","null"]}, "job_status": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/job/properties/status"}]},
+            "status": {"type": "string"}, "not_started_reason": {"type": ["string","null"]}
+          }
+        }}
+      }
+    },
+    "campaignCards": {
+      "type": "object", "required": ["campaigns", "preflight"],
+      "properties": {
+        "campaigns": {"type": "array", "items": {"$ref": "#/$defs/campaignCard"}},
+        "preflight": {"$ref": "#/$defs/dashboard/properties/status/properties/preflight"}
+      }
+    },
+    "dashboardCards": {
+      "type": "object", "required": ["totals", "activity", "recent_jobs", "recent_campaigns", "recent_exports", "status"],
+      "properties": {
+        "totals": {"$ref": "#/$defs/dashboard/properties/totals"},
+        "activity": {"$ref": "#/$defs/dashboard/properties/activity"},
+        "status": {"allOf": [{"$ref": "#/$defs/dashboard/properties/status"}, {"type": "object", "required": ["demo"], "properties": {"demo": {"type": "boolean"}}}]},
+        "recent_exports": {"$ref": "#/$defs/dashboard/properties/recent_exports"},
+        "recent_campaigns": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/campaignCard"}},
+        "recent_jobs": {"type": "array", "maxItems": 6, "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["job_id","kind","status","created_at","export_status","cell_index","turn_index","models","campaign_name"],
+          "properties": {
+            "job_id": {"type": "string"}, "kind": {"$ref": "#/$defs/job/properties/kind"},
+            "status": {"$ref": "#/$defs/job/properties/status"}, "created_at": {"type": "number"},
+            "export_status": {"type": ["string","null"]}, "cell_index": {"type": ["integer","null"]},
+            "turn_index": {"type": ["integer","null"]}, "campaign_name": {"type": ["string","null"]},
+            "models": {"type": "array", "items": {"type": "string"}}
+          }
+        }}
+      }
+    },
+    "gameReview": {
+      "type": "object", "additionalProperties": false,
+      "required": ["preparation_id", "configs", "created_at", "demo"],
+      "properties": {
+        "preparation_id": {"type": "string"}, "created_at": {"type": "number"}, "demo": {"type": "boolean"},
+        "configs": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"$ref": "#/$defs/gameConfig"}}
+      }
+    },
+    "gameLinks": {
+      "type": "array", "minItems": 1,
+      "items": {"type": "object", "additionalProperties": false, "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}
     },
     "dashboard": {
       "type": "object",
@@ -76,7 +226,10 @@
         "name": {"type": "string", "minLength": 1, "maxLength": 80},
         "seed_blocks": {"type": "integer", "minimum": 1, "maximum": 20},
         "concurrency": {"type": "integer", "minimum": 1, "maximum": 8},
-        "cost_budget": {"type": ["number", "null"], "exclusiveMinimum": 0}
+        "cost_budget": {
+          "description": "Shared campaign spend limit in USD, across all games and reruns.",
+          "type": ["number", "null"], "exclusiveMinimum": 0
+        }
       }
     },
     "singleGamePrepareRequest": {
@@ -123,7 +276,19 @@
       "required": ["preparation_id", "config", "cells", "readiness", "git_sha", "image_digest"],
       "properties": {
         "preparation_id": {"type": "string"},
-        "config": {"$ref": "research_registry.schema.json#/$defs/campaignConfigV2"},
+        "config": {"anyOf": [
+          {"$ref": "research_registry.schema.json#/$defs/campaignConfigV2"},
+          {
+            "description": "A preparation summary retains immutable paths and digests without record content.",
+            "$ref": "#/$defs/campaignDetailCards/properties/config",
+            "type": "object", "required": ["schema_version", "campaign_id", "seeds", "research_freeze"],
+            "properties": {
+              "schema_version": {"const": "v2"},
+              "campaign_id": {"type": "string"},
+              "seeds": {"$ref": "research_registry.schema.json#/$defs/campaignConfigV2/properties/seeds"}
+            }
+          }
+        ]},
         "readiness": {"$ref": "#/$defs/campaignReadiness"},
         "git_sha": {"type": "string"},
         "image_digest": {"type": "string"},
@@ -181,6 +346,8 @@
     },
     "live": {
       "type": "object",
+      "if": {"properties": {"type": {"enum": ["SNAPSHOT", "EVENT"]}}},
+      "then": {"required": ["commit_seq", "recovery_generation", "events", "snapshot", "reset"]},
       "required": [
         "schema_version",
         "type",
@@ -212,18 +379,13 @@
           "type": "integer",
           "minimum": 0
         },
+        "reset": {"type": "boolean"},
+        "last_event_seq": {"type": ["integer", "null"]},
         "events": {
           "type": "array",
-          "items": {
-            "type": "object"
-          }
+          "items": {"$ref": "event.schema.json"}
         },
-        "snapshot": {
-          "type": [
-            "object",
-            "null"
-          ]
-        }
+        "snapshot": {"anyOf": [{"type": "null"}, {"$ref": "state.schema.json"}]}
       }
     },
     "call": {
@@ -243,12 +405,7 @@
         "decision_id": {
           "type": "string"
         },
-        "resolver_stage": {
-          "enum": [
-            0,
-            1
-          ]
-        },
+        "resolver_stage": {"enum": [0, 1, 2]},
         "payload": {
           "type": "object"
         },

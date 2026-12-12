@@ -1,6 +1,8 @@
-from pathlib import Path
 import os
+import shutil
 import zipfile
+from pathlib import Path
+from typing import Any
 
 from .inventory import verify_inventory, safe_path
 from .writer_jsonl import fsync_directory
@@ -20,20 +22,23 @@ def package_zip(staging: Path, destination: Path) -> None:
     fsync_directory(destination.parent)
 
 
-def unpack_verified(archive: Path, staging: Path) -> None:
+def unpack_verified(archive: Path, staging: Path) -> dict[str, Any]:
+    """Preflight all member names before writing and return the verified inventory."""
+    if staging.is_symlink() or (staging.exists() and any(staging.iterdir())):
+        raise ValueError("Restore requires an empty staging directory")
     with zipfile.ZipFile(archive) as handle:
-        names: set[str] = set()
+        members: dict[str, zipfile.ZipInfo] = {}
         for member in handle.infolist():
-            name = safe_path(member.filename.rstrip("/"))
-            if name in names or (member.external_attr >> 16) & 0o170000 == 0o120000:
+            name = safe_path(member.filename.removesuffix("/"))
+            if name in members or (member.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError("Duplicate path or symlink in archive")
-            names.add(name)
+            members[name] = member
+        for name, member in members.items():
             target = staging / name
             if member.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with handle.open(member) as source, target.open("xb") as dest:
-                    import shutil
                     shutil.copyfileobj(source, dest)
-    verify_inventory(staging)
+    return verify_inventory(staging)

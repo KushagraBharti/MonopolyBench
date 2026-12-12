@@ -1,8 +1,10 @@
 import { useRef, useState, type ReactNode } from 'react'
-import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob, type CloudStatus } from '@/net/jobs'
-import { Board } from '@/components/board/Board'
-import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill } from './CloudShell'
-import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, money, needsConnectionCheck, newestFirst, playerModels, settingsLine, usePoll, waitingText, when } from './cloudUi'
+import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob } from '@/net/jobs'
+import type { CampaignCards, CampaignDetailCards } from '@contracts/cloud'
+import { BoardThumbnail } from '@/components/board/BoardThumbnail'
+import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
+import { budgetLabel } from '@/domain/spend'
+import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, needsConnectionCheck, newestFirst, playerModels, recordedCost, settingsLine, usePoll, waitingText, when } from './cloudUi'
 
 export function CampaignsRoute() {
   const id = window.location.pathname.split('/')[2]
@@ -10,9 +12,9 @@ export function CampaignsRoute() {
 }
 
 function CampaignListPage() {
-  const { data, error } = usePoll<CloudCampaign[]>('/campaigns')
-  const { data: status, refresh: refreshStatus } = usePoll<CloudStatus>('/status')
-  const campaigns = (data ?? []).map(c => ({ ...c, cells: c.cells ?? [] }))
+  const { data, error, refresh } = usePoll<CampaignCards>('/campaigns?view=cards')
+  if (Array.isArray(data)) return <WorkspaceChanged />
+  const campaigns = data?.campaigns ?? []
   const saved = campaigns.filter(c => c.status !== 'draft')
   const drafts = campaigns.filter(c => c.status === 'draft')
   return <Shell>
@@ -21,7 +23,8 @@ function CampaignListPage() {
         <div><h1>Campaigns</h1><p>A campaign is a planned set of research games, saved before anything is played.</p></div>
         <a className="cb-btn cb-btn-primary" href="/campaigns/new">Create campaign</a>
       </header>
-      {status && !status.preflight?.passed ? <Notice tone="warn" title="Model connections need a check"><p>The latest model connection check hasn’t passed. Campaigns can’t be saved or started until a check passes on the current code.</p><CheckConnections onDone={() => refreshStatus()} /></Notice> : null}
+      {data && !data.preflight?.passed ? <Notice tone="warn" title="Model connections need a check"><p>The latest model connection check hasn’t passed. Campaigns can’t be saved or started until a check passes on the current code.</p><CheckConnections onDone={refresh} /></Notice> : null}
+      {!data && !error ? <p role="status">Loading campaigns…</p> : null}
       {error ? <p className="cb-error" role="alert">{error}</p> : null}
       {data && saved.length === 0 ? <div className="cb-empty"><h2>No saved campaigns yet</h2><p>Create one to choose how many games to play. You’ll review it before saving, and games only start when you say so.</p><a className="cb-btn cb-btn-primary" href="/campaigns/new">Create campaign</a></div> : null}
       <div className="cb-campaign-grid">
@@ -36,7 +39,7 @@ function CampaignListPage() {
   </Shell>
 }
 
-function CampaignCard({ campaign }: { campaign: CloudCampaign }) {
+function CampaignCard({ campaign }: { campaign: CampaignCards['campaigns'][number] }) {
   const [label, tone] = campaignStatus(campaign)
   const counts = cellCounts(campaign.cells)
   const href = `/campaigns/${encodeURIComponent(campaign.campaign_id)}`
@@ -53,7 +56,7 @@ function CampaignCard({ campaign }: { campaign: CloudCampaign }) {
 
 function CampaignDetailPage({ id }: { id: string }) {
   const path = `/campaigns/${encodeURIComponent(id)}`
-  const { data, error, refresh, replace } = usePoll<CloudCampaign>(path)
+  const { data, error, refresh, replace } = usePoll<CampaignDetailCards>(`${path}?view=cards`)
   const [actionError, setActionError] = useState('')
   const [busy, setBusy] = useState('')
   const [confirming, setConfirming] = useState<'' | 'run' | 'cancel'>('')
@@ -64,16 +67,20 @@ function CampaignDetailPage({ id }: { id: string }) {
   const justSaved = new URLSearchParams(window.location.search).get('saved') === '1'
 
   async function act(action: 'run' | 'pause' | 'cancel' | 'freeze' | 'export') {
-    if (lock.current) return
+    if (lock.current || (action === 'run' && !canStart)) return
     lock.current = true; setBusy(action)
     if (action === 'export') { setExportError(''); setExportId('') } else setActionError('')
     try {
-      const result = await cloudRequest<CloudCampaign & { export_id?: string }>(`${path}/${action}`, {})
+      const result = await cloudRequest<CloudCampaign & { export_id?: string }>(`${path}/${action}?view=cards`, {})
       if (action === 'export') {
         if (result?.export_id) setExportId(result.export_id)
         else setExportError('The server didn’t return a snapshot to download. Try again.')
-      } else if (Array.isArray(result?.cells)) replace(result)
-      refresh()
+        refresh()
+      } else if (Array.isArray(result?.cells)) {
+        replace(result)
+      } else {
+        refresh()
+      }
     } catch (e) {
       if (action === 'export') setExportError(errorText(e))
       else setActionError(errorText(e))
@@ -95,7 +102,7 @@ function CampaignDetailPage({ id }: { id: string }) {
   const counts = cellCounts(campaign.cells)
   const boards = boardNumbers(campaign.cells)
   const finished = campaign.status === 'done' || campaign.status === 'cancelled'
-  const readiness = campaign.readiness
+  const readiness = error ? undefined : campaign.readiness
   // Fail closed: starting or resuming stays disabled unless the server confirms games can start.
   const canStart = readiness?.can_start === true
   const resuming = campaign.status === 'paused'
@@ -115,7 +122,7 @@ function CampaignDetailPage({ id }: { id: string }) {
   return <Shell>
     <div className="cb-page">
       <a className="cb-back" href="/campaigns">Campaigns</a>
-      <header className="cb-page-head">
+      <header className="cb-page-head cb-campaign-head">
         <div><h1>{campaignName(campaign)}</h1><StatusPill label={label} tone={tone} /></div>
         {campaign.status !== 'draft' ? <section className="cb-export-bar" aria-labelledby="snapshot-title">
           <h2 id="snapshot-title" className="cb-sr">Campaign download</h2>
@@ -127,7 +134,7 @@ function CampaignDetailPage({ id }: { id: string }) {
           <p className="cb-meta" role="status" aria-live="polite">{busy === 'export' ? 'Packaging the finished games and the campaign manifest…'
             : freshId || (exportId && latest?.export_id === exportId) ? 'Snapshot ready to download.'
             : latest ? `Latest snapshot ${when(latest.created_at)} · ${fileSize(latest.bytes)}` : ''}</p>
-          <p className="cb-hint">A snapshot holds the finished games available when it’s prepared, plus the campaign manifest. Games still playing or not started aren’t included in full.</p>
+          <p className="cb-hint">Includes the campaign manifest and all games finished so far.</p>
           {exportError ? <p className="cb-error" role="alert">Couldn’t prepare the snapshot: {exportError}</p> : null}
         </section> : null}
       </header>
@@ -135,30 +142,24 @@ function CampaignDetailPage({ id }: { id: string }) {
         ? <Notice tone="done" title="Campaign saved" role="status"><p>No games have started. Start them all below, or start a single game from its card.</p></Notice> : null}
       {error ? <p className="cb-error" role="alert">{error}</p> : null}
 
-      <section className="cb-control" aria-labelledby="progress-title">
+      <section className={finished ? 'cb-card cb-campaign-result' : 'cb-control'} aria-labelledby="progress-title">
         <div className="cb-control-progress">
           <h2 id="progress-title" className="cb-count"><strong>{counts.finished}</strong> of {counts.total} games finished</h2>
-          <GameTiles cells={campaign.cells} />
+          {finished ? null : <GameTiles cells={campaign.cells} />}
           <Facts rows={[
-            ['Playing', counts.playing],
-            ['Waiting for a slot', counts.waiting],
+            ...(finished ? [['Boards', boards.size]] : [['Playing', counts.playing], ['Waiting for a slot', counts.waiting]]) as [string, number][],
             ...(counts.paused ? [['Paused', counts.paused] as [string, number]] : []),
-            ['Not started', counts.notStarted],
+            ...(!finished || counts.notStarted ? [['Not started', counts.notStarted] as [string, number]] : []),
             ...(counts.stopped ? [['Stopped (failed or cancelled)', counts.stopped] as [string, number]] : []),
-            ['At the same time', String(campaign.config?.concurrency ?? '—')],
-            ['Spend pause', budget == null ? 'None' : `${money(budget)} across campaign`],
+            ['Concurrency', String(campaign.config?.concurrency ?? '—')],
+            ['Campaign spend pause', budget == null ? 'None' : budgetLabel(budget)],
           ]} />
         </div>
-        <div className="cb-control-actions">
+        {!finished && <div className="cb-control-actions">
           {campaign.status === 'draft' ? <>
             <p>This campaign comes from a repository file. Freezing records it for running and needs a passing model connection check from the last 6 hours.</p>
             <button className="cb-btn cb-btn-secondary" disabled={Boolean(busy)} onClick={() => void act('freeze')}>{busy === 'freeze' ? 'Freezing…' : 'Freeze campaign'}</button>
-          </> : finished ? (campaign.status === 'cancelled'
-              ? <p>This campaign was cancelled. {counts.finished} {counts.finished === 1 ? 'game' : 'games'} finished before that.</p>
-              : counts.stopped
-                ? <p>No games are left to start. {counts.finished} finished and {counts.stopped} stopped (failed or cancelled).</p>
-                : <p className="cb-ok">All games have finished.</p>)
-            : <>
+          </> : <>
               {campaign.status === 'running' || (campaign.status === 'frozen' && counts.active > 0) ? <>
                 <p>The campaign is active. Pausing stops every game at its next safe point and keeps waiting games from launching. A model request already in flight may finish first.</p>
                 <button className="cb-btn cb-btn-secondary" disabled={Boolean(busy)} onClick={() => void act('pause')}>{busy === 'pause' ? 'Pausing…' : 'Pause campaign'}</button>
@@ -169,7 +170,7 @@ function CampaignDetailPage({ id }: { id: string }) {
                   ? <div className="cb-confirm" role="group" aria-label={resuming ? 'Confirm resume' : 'Confirm start'}>
                       <p>{resuming ? 'Resume the campaign?' : `Start ${startCount} ${counts.notStarted === 1 ? 'game' : 'games'}?`} {resuming ? '' : `Up to ${campaign.config?.concurrency ?? 'the set number of'} play at once; the rest wait for a slot. `}Games are paid from your existing provider funding (your OpenRouter balance, or your own provider accounts for connected keys). This app makes no purchases.</p>
                       <div className="cb-actions">
-                        <button className="cb-btn cb-btn-primary" autoFocus disabled={Boolean(busy)} onClick={() => void act('run')}>{busy === 'run' ? (resuming ? 'Resuming…' : 'Starting games…') : resuming ? 'Yes, resume campaign' : 'Yes, start games'}</button>
+                        <button className="cb-btn cb-btn-primary" autoFocus disabled={!canStart || Boolean(busy)} aria-describedby={!canStart ? 'start-blockers' : undefined} onClick={() => void act('run')}>{busy === 'run' ? (resuming ? 'Resuming…' : 'Starting games…') : resuming ? 'Yes, resume campaign' : 'Yes, start games'}</button>
                         <button className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} onClick={closeConfirm}>Not yet</button>
                       </div>
                     </div>
@@ -194,12 +195,27 @@ function CampaignDetailPage({ id }: { id: string }) {
             <p className="cb-error">{actionError}</p>
             {needsConnectionCheck(actionError) && !reasons.some(needsConnectionCheck) ? <CheckConnections onDone={() => refresh()} /> : null}
           </div> : null}
-        </div>
+        </div>}
       </section>
 
       {ordered.length ? <section className="cb-section cb-section-wide" aria-labelledby="games-title">
-        <h2 id="games-title">Games</h2>
-        <p className="cb-hint">Open any game to watch its board live. You can also start, pause, resume or cancel games one at a time.</p>
+        <div className="cb-game-finder">
+          <h2 id="games-title">Games</h2>
+          {ordered.length > 4 && <form onSubmit={event => {
+            event.preventDefault()
+            const target = new FormData(event.currentTarget).get('game')
+            const title = document.getElementById(`cell-${target}`)
+            title?.focus({ preventScroll: true })
+            title?.scrollIntoView({ block: 'start' })
+          }}>
+            <select className="cb-input" name="game" aria-label="Jump to game">
+              {ordered.map(cell => <option key={cell.cell_index} value={cell.cell_index}>
+                Game {cell.cell_index + 1} · {cellStatus(cell)[0]}
+              </option>)}
+            </select>
+            <button type="submit" className="cb-btn cb-btn-secondary">Go</button>
+          </form>}
+        </div>
         <div className="cb-cell-grid">
           {ordered.map(cell => <CellCard key={cell.cell_index} cell={cell} board={boards.get(cell.seed)} campaignPath={path} canStart={canStart} campaignBusy={Boolean(busy)} onCampaign={replace} onChanged={refresh} />)}
         </div>
@@ -248,20 +264,23 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
   const game = cell.game ?? null
   const actions = (cell.allowed_actions ?? game?.allowed_actions ?? []).filter(a => CELL_ACTIONS.includes(a))
   const number = cell.cell_index + 1
-  const watchHref = jobId ? `/games/${jobId}` : null
+  const watchHref = jobId ? `/games/${encodeURIComponent(jobId)}` : null
   const turn = game?.snapshot?.turn_index
 
   async function act(action: string) {
-    if (lock.current) return
+    if (lock.current || campaignBusy || (action === 'start' && !canStart)) return
     if (action === 'start' && !window.confirm(`Start game ${number} now? Only this game starts; the others stay as they are. It is paid from your existing provider funding.`)) return
     if (action === 'cancel' && !window.confirm(`Cancel game ${number}? It stops for good and can’t be resumed.`)) return
     lock.current = true; setBusy(action); setError('')
     try {
       if (action === 'start') {
-        const campaign = await cloudRequest<CloudCampaign>(`${campaignPath}/cells/${cell.cell_index}/start`, {})
-        if (Array.isArray(campaign?.cells)) onCampaign(campaign)
+        const campaign = await cloudRequest<CampaignDetailCards>(`${campaignPath}/cells/${cell.cell_index}/start?view=cards`, {})
+        if (Array.isArray(campaign?.cells)) {
+          onCampaign(campaign)
+          return
+        }
       } else if (jobId) {
-        await cloudRequest<CloudJob>(`/jobs/${jobId}/${action}`, {})
+        await cloudRequest<CloudJob>(`/jobs/${encodeURIComponent(jobId)}/${action}`, {})
       }
       onChanged()
     } catch (e) {
@@ -273,9 +292,9 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
   }
 
   return <article className="cb-card cb-cell" aria-labelledby={`cell-${cell.cell_index}`}>
-    <header><h3 id={`cell-${cell.cell_index}`}>Game {number}{board ? <small> · Board {board}</small> : null}</h3><StatusPill label={statusLabel} tone={statusTone} /></header>
+    <header><h3 id={`cell-${cell.cell_index}`} tabIndex={-1}>Game {number}{board ? <small> · Board {board}</small> : null}</h3><StatusPill label={statusLabel} tone={statusTone} /></header>
     {watchHref ? <a className="cb-job-board" href={watchHref} tabIndex={-1} aria-hidden="true">
-      {game?.snapshot ? <div className="cloud-thumbnail"><Board spaces={game.snapshot.board} players={game.snapshot.players} activePlayerId={game.status === 'running' || game.status === 'paused' ? game.snapshot.active_player_id : null} phase={game.snapshot.phase} playerModels={playerModels(game.config)} /></div>
+      {game?.snapshot ? <BoardThumbnail snapshot={game.snapshot} active={game.status === 'running' || game.status === 'paused'} playerModels={playerModels(game.config)} />
         : <div className="cloud-placeholder">{waitingText(game?.status ?? cell.job_status)}</div>}
     </a> : <div className="cloud-placeholder" aria-hidden="true">Not started</div>}
     {cell.models_by_seat ? <SeatTokens models={cell.models_by_seat} labelled /> : null}
@@ -283,14 +302,14 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
       turn != null ? `Turn ${turn}` : null,
       game.elapsed_seconds != null ? `${duration(game.elapsed_seconds)} elapsed` : null,
       game.progress_age_seconds != null && game.status === 'running' ? `last move ${duration(game.progress_age_seconds)} ago` : null,
-      `recorded cost ${money(game.cost.known_total)}`,
+      `recorded cost ${recordedCost(game.cost)}`,
     ].filter(Boolean).join(' · ')}</p> : null}
     {game ? <p className="cb-meta">{settingsLine(game.config)}</p> : null}
     {game?.pause_reason && game.status === 'paused' ? <p className="cb-flag" data-tone="warn">Paused: {game.pause_reason.replace(/_/g, ' ')}</p> : null}
     {cell.rerun_count ? <p className="cb-meta">Technical rerun {cell.rerun_count}×</p> : null}
     {!jobId && cell.not_started_reason && cell.not_started_reason !== 'code_identity_mismatch' ? <p className="cb-meta">{cell.not_started_reason.replace(/_/g, ' ')}</p> : null}
     <div className="cloud-actions">
-      {watchHref ? <a className="cb-btn cb-btn-secondary" href={watchHref}>Watch board</a> : null}
+      {watchHref ? <a className="cb-btn cb-btn-secondary" href={watchHref}>{game?.status === 'running' ? 'Watch board' : 'Open board'}</a> : null}
       {actions.map(action => {
         const blocked = action === 'start' && !canStart
         return <button key={action} className={`cb-btn ${action === 'cancel' ? 'cb-btn-danger' : action === 'start' ? 'cb-btn-secondary' : 'cb-btn-ghost'}`}

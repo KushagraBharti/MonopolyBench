@@ -1,12 +1,19 @@
 import { create } from 'zustand'
-import type { CloudLive } from '@contracts/cloud'
+import type { CloudCommit } from '@contracts/cloud'
 import type { StateSnapshot, Event } from '@/net/contracts'
 
 export type CloudView = { runId: string; snapshot: StateSnapshot | null; events: Event[]; commit: number; generation: number }
-type CloudState = { views: Record<string, CloudView>; receive: (message: CloudLive) => boolean }
+type CloudState = { views: Record<string, CloudView>; receive: (message: CloudCommit) => boolean }
+
+export const MAX_PANEL_EVENTS = 500
+
+/** First visit needs only the visible history. Reconnects resume every missing commit. */
+export function liveQuery(view?: CloudView) {
+  return view ? `after=${view.commit}&generation=${view.generation}` : `tail=${MAX_PANEL_EVENTS}`
+}
 
 /** A rejected envelope must not update any other panel's presentation state. */
-export function mergeCloudView(previous: CloudView | undefined, message: CloudLive): CloudView | undefined {
+export function mergeCloudView(previous: CloudView | undefined, message: CloudCommit): CloudView | undefined {
   if (message.snapshot && message.snapshot.run_id !== message.run_id) return previous
   if (message.events.some(event => event.run_id !== message.run_id)) return previous
   if (previous) {
@@ -20,7 +27,7 @@ export function mergeCloudView(previous: CloudView | undefined, message: CloudLi
   return {
     runId: message.run_id,
     snapshot: message.snapshot ?? previous?.snapshot ?? null,
-    events: [...events.values()].sort((a, b) => a.seq - b.seq).slice(-500),
+    events: [...events.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_PANEL_EVENTS),
     commit: message.commit_seq,
     generation: message.recovery_generation,
   }

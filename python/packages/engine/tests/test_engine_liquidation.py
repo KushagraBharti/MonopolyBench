@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-from monopoly_engine import Engine
 from monopoly_engine.board import SPACE_KEY_BY_INDEX
+
+from .utils import action, make_engine
 
 
 def test_liquidation_mortgage_then_pay_rent() -> None:
-    players = [
-        {"player_id": "p1", "name": "P1"},
-        {"player_id": "p2", "name": "P2"},
-    ]
-    engine = Engine(seed=31, players=players, run_id="run-liquidation", max_turns=3, ts_step_ms=1)
+    engine = make_engine(seed=31)
     payer = engine.state.players[0]
     owner = engine.state.players[1]
 
@@ -28,13 +25,8 @@ def test_liquidation_mortgage_then_pay_rent() -> None:
     legal_actions = {entry["action"] for entry in decision["legal_actions"]}
     assert "mortgage_property" in legal_actions
 
-    action = {
-        "schema_version": "v1",
-        "decision_id": decision["decision_id"],
-        "action": "mortgage_property",
-        "args": {"space_key": SPACE_KEY_BY_INDEX[1]},
-    }
-    _, action_events, next_decision, _ = engine.apply_action(action)
+    move = action(decision, "mortgage_property", space_key=SPACE_KEY_BY_INDEX[1])
+    _, action_events, next_decision, _ = engine.apply_action(move)
 
     assert engine.state.board[1].mortgaged is True
     assert payer.cash == 23

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "archive.schema.json",
+  "title": "Saved dashboard projections requested with compact=true",
+  "$defs": {
+    "run": {
+      "type": "object",
+      "required": ["schema_version", "run_id", "run_dir", "summary", "scorecard", "usage", "replay_report", "trace_summary", "failure_summary"],
+      "properties": {
+        "schema_version": {"const": "v1"},
+        "run_id": {"type": "string"}, "run_dir": {"type": "string"},
+        "summary": {"type": "object"}, "usage": {"type": "object"},
+        "scorecard": {"type": "object", "properties": {
+          "decision_rows": false, "event_rows": false, "players": {"type": "array"}
+        }},
+        "replay_report": {"type": "object"}, "trace_summary": {"type": "object"}, "failure_summary": {"type": "object"}
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": ["schema_version", "model_id", "game_count", "seat_count", "win_count", "win_rate", "total_cost", "known_cost_subtotal", "total_tokens", "runs"],
+      "properties": {
+        "schema_version": {"const": "v1"}, "model_id": {"type": "string"},
+        "game_count": {"type": "integer", "minimum": 1}, "seat_count": {"type": "integer", "minimum": 1},
+        "win_count": {"type": "integer", "minimum": 0}, "win_rate": {"type": "number", "minimum": 0, "maximum": 1},
+        "total_cost": {"type": ["number", "null"]}, "known_cost_subtotal": {"type": "number"},
+        "total_tokens": {"type": "integer", "minimum": 0},
+        "runs": {"type": "array", "minItems": 1, "items": {
+          "type": "object", "required": ["run_id", "players"],
+          "properties": {
+            "run_id": {"type": "string"},
+            "players": {"type": "array", "minItems": 1, "items": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "player_id": {"type": "string"}, "winner": {"type": ["boolean", "null"]},
+                "final_net_worth_estimate": {"type": ["number", "null"]},
+                "final_rank": {"type": ["integer", "null"]}, "fallbacks_used": {"type": ["integer", "null"]}
+              }
+            }}
+          }
+        }}
+      }
+    },
+    "batch": {
+      "type": "object",
+      "required": ["schema_version", "batch_id", "batch_dir", "manifest", "config", "leaderboard", "artifacts", "model_cards", "cost_report", "token_report", "replay_report", "trace_summary", "failure_summary"],
+      "properties": {
+        "schema_version": {"const": "v1"}, "batch_id": {"type": "string"}, "batch_dir": {"type": "string"},
+        "manifest": {"type": "object"}, "config": {"type": "object"}, "leaderboard": {"type": "object"},
+        "artifacts": {"type": "array"}, "model_cards": {"type": "array"},
+        "cost_report": {"$ref": "#/$defs/totals"}, "token_report": {"$ref": "#/$defs/totals"},
+        "replay_report": {"type": ["object", "null"]}, "trace_summary": {"type": ["object", "null"]},
+        "failure_summary": {"type": ["object", "null"]}
+      }
+    },
+    "totals": {"type": ["object", "null"], "properties": {"by_run": false, "by_model": false}}
+  }
+}

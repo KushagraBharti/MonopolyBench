@@ -3,39 +3,33 @@
 The cloud runtime uses one API, one supervisor, up to eight game processes, one
 finalizer, and SQLite WAL on a persistent volume. Local mode is unchanged.
 
-## One-command local startup
+## Start a local demo
 
-Install Docker Engine/Desktop with Compose v2, clone this repository, and run
-from the repository root:
-
-```sh
-docker compose up --build
-```
-
-Open **http://localhost:8000** and log in with password **`monopoly`**; no username
-is needed. Docker builds the React frontend and installs the locked Python runtime;
-the resulting single image runs all processes in one container. No host Python,
-Node, uv, Redis, or external database is needed. The health check waits for the API.
-Add `-d --wait` to start in the background and wait for a healthy container.
-
-For real-model runs, create a root `.env` file containing
-`OPENROUTER_API_KEY=your-key` before starting (or export that variable in your
-shell). `.env.example` documents optional settings. Without a key the dashboard
-remains usable, but preflight prevents games from starting. Configure OpenRouter
-routes, credits, and BYOK before paid games as described below.
-
-For a complete, zero-cost exercise, run:
+With Docker Engine or Docker Desktop and Compose v2 installed, run the following
+from the repository root. Add `-d --wait` for background startup.
 
 ```sh
 MB_DEMO=1 docker compose up --build
 ```
 
-In PowerShell, use `$env:MB_DEMO="1"; docker compose up --build`. Demo mode starts
-a loopback mock gateway in the same container and queues one five-turn smoke
-game automatically. Watch it complete, inspect decisions and replay reports, and
-download its verified package. The demo overrides any inherited provider key and
-route, cannot freeze research campaigns, and is visibly labeled in the dashboard.
-The automatic game is queued once per volume, including across container restarts.
+In PowerShell set `$env:MB_DEMO="1"` first, then run `docker compose up --build`.
+Open **http://localhost:8000** and enter the password **`monopoly`**. No username
+is needed. A fresh demo volume queues one five-turn game. Watch the decisions,
+inspect both replay reports, and download the verified package. Restarting the
+container preserves the game. Demo mode overrides inherited keys and routes,
+uses the in-container mock gateway, and prevents freezing research campaigns.
+
+### Real models and charges
+
+**A real provider key enables billable connection checks on every boot**, even
+on an idle volume. The current check exercises the four primary routes and the
+refusal fallback. The calls can incur costs outside game budgets and totals.
+Rechecking connections from the dashboard can also incur charges.
+
+To enable live games set `MB_DEMO=0` and `OPENROUTER_API_KEY` in the repository
+root `.env` or shell, then run `docker compose up --build`. Use the literal values
+`0` or `1` for `MB_DEMO`. Without a key, the dashboard stays available and new
+games wait for a passing connection check. See `.env.example` for optional settings.
 
 ### Credentials, storage, and lifecycle
 
@@ -121,11 +115,17 @@ do not leave this variable pointing to an earlier commit when deploying manually
    runs; do not reduce the reserve to bypass this admission check. Backup
    schedules also require a workspace plan that supports them.
 4. Enable OpenAI and Anthropic BYOK in OpenRouter, allow same-provider credit
-   fallback, and fund credits for the other seats. There is no application spend cap.
+   fallback, and fund credits for the other seats. A game or campaign budget
+   stops new requests at the recorded spend threshold. In-flight calls can
+   exceed it. Startup checks and manual preflights are billed separately.
 5. Generate the domain. Use HTTPS: remote session cookies are Secure.
-6. Set `MB_DEPLOY_URL`, then use `scripts/deploy_railway.sh --force-interrupt`
-   for the initial deployment. Subsequently export the same `MB_DASHBOARD_PASSWORD`
-   locally, then invoke the script without the override. The script refuses a dirty tree and active games.
+6. Set `MB_DEPLOY_URL` to the HTTPS service address. For the first deployment
+   with no previous service, use `bash scripts/deploy_railway.sh --force-interrupt`.
+   For updates, export the matching `MB_DASHBOARD_PASSWORD` locally and use
+   `bash scripts/deploy_railway.sh`. Keep the dashboard idle during rollout.
+   The script checks for unfinished games, open campaigns and draining after
+   verification. This is a point-in-time check. The override bypasses it and
+   can strand paid work on an incompatible build.
 7. Run the mock soak and redeploy/backup-restore exercises on Railway before
    paid smoke games. Run real 5–10-turn smoke games and inspect routes, costs,
    both replay reports, recovery, and a downloaded package.

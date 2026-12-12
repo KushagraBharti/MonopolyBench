@@ -24,6 +24,9 @@ export interface MicroScoreBreakdown {
 export interface MicroEvaluation {
   schema_version: "v1";
   scoring_mode: "rubric_v1";
+  preferred_actions?: Action[];
+  acceptable_actions?: Action[];
+  bad_actions?: Action[];
   rubric: Array<{
     criterion_id: string;
     description: string;
@@ -68,7 +71,7 @@ export interface MicroScenario {
   evaluation: MicroEvaluation;
   reference_policy: {
     name: string;
-    action: Record<string, unknown>;
+    action: Action;
     rationale: string;
   };
   research_metadata?: MicroResearchMetadata;
@@ -79,6 +82,19 @@ export interface MicroScenario {
     used_for: string;
   }>;
   notes?: Record<string, unknown>;
+}
+
+export type MicroScenarioCard = Pick<MicroScenario,
+  "scenario_id" | "suite_id" | "category" | "difficulty" | "title" | "description" | "tags" | "focal_player_id"
+> & {
+  decision_type: DecisionPoint["decision_type"];
+  scoring_mode: MicroEvaluation["scoring_mode"];
+  research_metadata: Pick<MicroResearchMetadata, "target_capability" | "expected_failure_modes"> | null;
+};
+
+export interface MicroCatalog {
+  scenarios: MicroScenarioCard[];
+  suite_ids: string[];
 }
 
 export interface MicroSuite {
@@ -204,7 +220,7 @@ export interface MicroExpertLabel {
   scenario_id?: string;
   counterfactual_pair_id?: string;
   campaign_id?: string;
-  selected_action: Action | null;
+  selected_action?: Record<string, unknown> | null;
   judgment: string;
   rationale: string;
   confidence: number;
@@ -223,6 +239,7 @@ export interface MicroResult {
   model: {
     openrouter_model_id: string;
     model_display_name: string;
+    provider?: Record<string, unknown> | null;
     reasoning?: Record<string, unknown> | null;
   };
   prompt_condition: MicroPromptCondition;
@@ -237,5 +254,24 @@ export interface MicroResult {
     total: number;
     label: "preferred" | "acceptable" | "bad" | "invalid";
     breakdown: MicroScoreBreakdown[];
+    legality_errors?: string[];
+    communication?: { criterion_id: string; passed: boolean }[];
+    scoring_version?: string;
+    interpretation?: string;
   };
+}
+
+export interface MicroLeaderboard {
+  rows: {
+    model: string;
+    scenario_count: number;
+    average_score: number;
+    fallback_rate: number;
+    retry_rate: number;
+    invalid_rate: number;
+    average_latency_ms: number;
+    category_scores: Partial<Record<MicroScenarioCategory, number>>;
+  }[];
+  category_breakdown: Record<string, Partial<Record<MicroScenarioCategory, number>>>;
+  failed_by_model?: Record<string, number>;
 }

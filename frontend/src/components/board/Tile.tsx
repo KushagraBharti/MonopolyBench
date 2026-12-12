@@ -1,20 +1,18 @@
 import { memo, type ReactNode } from 'react';
 import type { Space } from '@/net/contracts';
-import { cn } from '@/components/ui/cn';
 import { getGroupColor, getPlayerColor } from '@/domain/monopoly/colors';
 import { getBoardSide } from '@/components/board/utils';
 import './board.css';
 
 interface TileProps {
   space: Space;
-  className?: string;
   highlightSource?: 'deed' | 'event' | 'decision' | null;
   /** Display name for the owner, used in the accessible label. */
   ownerName?: string | null;
 }
 
-const icon = (paths: ReactNode, filled = false) => (
-  <svg viewBox="0 0 24 24" className="mb-tile-icon" aria-hidden="true" fill={filled ? 'currentColor' : 'none'} stroke={filled ? 'none' : 'currentColor'} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+const icon = (paths: ReactNode) => (
+  <svg viewBox="0 0 24 24" className="mb-tile-icon" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     {paths}
   </svg>
 );
@@ -81,7 +79,7 @@ const Corner = ({ space }: { space: Space }) => {
  * One board square. Renders only what the snapshot says: owner, houses, the hotel flag
  * and the mortgage flag. Color bands face the board center, like a printed board.
  */
-export const Tile = memo(({ space, className, highlightSource = null, ownerName }: TileProps) => {
+export const Tile = memo(({ space, highlightSource = null, ownerName }: TileProps) => {
   const { name, kind, price, group, owner_id, houses, hotel, mortgaged } = space;
   const side = getBoardSide(space.index);
   const groupColor = getGroupColor(group);
@@ -89,13 +87,14 @@ export const Tile = memo(({ space, className, highlightSource = null, ownerName 
 
   if (side === 'corner') {
     return (
-      <div className={cn('mb-tile', className)} data-side="corner" data-highlight={highlightSource ?? undefined} title={name} role="img" aria-label={name}>
+      <div className="mb-tile" data-side="corner" data-highlight={highlightSource ?? undefined} title={name} role="img" aria-label={name}>
         <Corner space={space} />
       </div>
     );
   }
 
   const upper = name.toUpperCase();
+  const label = ownerLabel(space, ownerName);
   const glyph = kind === 'RAILROAD' ? <TrainIcon />
     : kind === 'UTILITY' ? (upper.includes('WATER') ? <WaterIcon /> : <BulbIcon />)
     : kind === 'COMMUNITY_CHEST' ? <ChestIcon />
@@ -105,15 +104,15 @@ export const Tile = memo(({ space, className, highlightSource = null, ownerName 
 
   return (
     <div
-      className={cn('mb-tile', className)}
+      className="mb-tile"
       data-side={side}
       data-kind={kind}
       data-highlight={highlightSource ?? undefined}
       data-mortgaged={mortgaged || undefined}
       data-owned={Boolean(owner_id) || undefined}
-      title={ownerLabel(space, ownerName)}
+      title={label}
       role="img"
-      aria-label={ownerLabel(space, ownerName)}
+      aria-label={label}
     >
       {isStreet ? (
         <div className="mb-tile-band" style={{ backgroundColor: groupColor }}>

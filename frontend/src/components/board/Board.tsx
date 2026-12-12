@@ -2,10 +2,8 @@ import { useMemo } from 'react';
 import type { ReactNode } from 'react';
 import type { Player, Space } from '@/net/contracts';
 import { Tile } from '@/components/board/Tile';
-import { cn } from '@/components/ui/cn';
 import { TokenLayer } from '@/components/board/TokenLayer';
 import { BOARD_TRACKS, getGridPosition } from '@/components/board/utils';
-import { useGameStore, type StoreState } from '@/state/store';
 
 type BoardHighlightState = {
     deedHighlight?: number | null;
@@ -16,9 +14,8 @@ type BoardHighlightState = {
 interface BoardProps {
     spaces: Space[];
     className?: string;
-    showTokens?: boolean;
-    players?: Player[];
-    activePlayerId?: string | null;
+    players: Player[];
+    activePlayerId: string | null;
     highlightState?: BoardHighlightState;
     centerContent?: ReactNode;
     /** Model id per player_id from the run configuration; tokens show that model's lab logo. */
@@ -34,7 +31,6 @@ interface BoardProps {
 export const Board = ({
     spaces,
     className,
-    showTokens = true,
     players,
     activePlayerId,
     highlightState,
@@ -44,39 +40,11 @@ export const Board = ({
     playerLabels,
     phase,
 }: BoardProps) => {
-    const { deedHighlight, eventHighlight, decisionHighlight } = useGameStore(
-        (state: StoreState) => state.ui
-    );
-    const snapshot = useGameStore((state: StoreState) => state.snapshot);
-
-    // A board given explicit players renders only its own data: it never borrows the
-    // global live snapshot's highlights or turn holder. null means "none", undefined
-    // means "not specified".
-    const explicit = players !== undefined;
-    const pick = <T,>(key: keyof BoardHighlightState, global: T): T | null => {
-        if (highlightState && highlightState[key] !== undefined) return highlightState[key] as T | null;
-        return explicit ? null : global;
-    };
-    const resolvedDeedHighlight = pick('deedHighlight', deedHighlight);
-    const resolvedEventHighlight = pick('eventHighlight', eventHighlight);
-    const resolvedDecisionHighlight = pick('decisionHighlight', decisionHighlight);
-    const globalPlayers = snapshot?.players;
-    const resolvedPlayers = useMemo(() => players ?? globalPlayers ?? [], [players, globalPlayers]);
-    const resolvedPhase = phase !== undefined ? phase : explicit ? null : snapshot?.phase ?? null;
-    const requestedActive = activePlayerId !== undefined ? activePlayerId : explicit ? null : snapshot?.active_player_id ?? null;
-    const resolvedActivePlayerId = resolvedPhase === 'GAME_OVER' ? null : requestedActive;
-
+    const { deedHighlight, eventHighlight, decisionHighlight } = highlightState ?? {};
     const ownerNames = useMemo(
-        () => new Map(resolvedPlayers.map((player) => [player.player_id, playerLabels?.[player.player_id] ?? player.name])),
-        [resolvedPlayers, playerLabels]
+        () => Object.fromEntries(players.map(player => [player.player_id, playerLabels?.[player.player_id] ?? player.name])),
+        [players, playerLabels]
     );
-
-    const highlightSets = useMemo(() => {
-        return {
-            event: new Set(resolvedEventHighlight ?? []),
-            decision: new Set(resolvedDecisionHighlight ?? []),
-        };
-    }, [resolvedDecisionHighlight, resolvedEventHighlight]);
 
     // Ensure we have 40 spaces
     const safeSpaces = useMemo(() => {
@@ -95,7 +63,7 @@ export const Board = ({
     }, [spaces]);
 
     return (
-        <div className={cn('relative p-3', className)} data-board-root="true" role={label ? 'region' : undefined} aria-label={label}>
+        <div className={className} data-board-root="true" role={label ? 'region' : undefined} aria-label={label}>
             {/* Board Physical Base */}
             <div className="relative w-full h-full bg-[#e4f1e1] border-2 border-black shadow-[6px_6px_0px_0px_rgba(0,0,0,0.85)] overflow-hidden">
                 {/* The Grid */}
@@ -116,13 +84,13 @@ export const Board = ({
                             >
                                 <Tile
                                     space={space}
-                                    ownerName={space.owner_id ? ownerNames.get(space.owner_id) ?? null : null}
+                                    ownerName={space.owner_id ? ownerNames[space.owner_id] : null}
                                     highlightSource={
-                                        resolvedDeedHighlight === space.index
+                                        deedHighlight === space.index
                                             ? 'deed'
-                                            : highlightSets.decision.has(space.index)
+                                            : decisionHighlight?.includes(space.index)
                                                 ? 'decision'
-                                                : highlightSets.event.has(space.index)
+                                                : eventHighlight?.includes(space.index)
                                                     ? 'event'
                                                     : null
                                     }
@@ -136,7 +104,7 @@ export const Board = ({
                         {centerContent ?? (
                             <div className="z-10 flex h-full w-full max-w-full items-center justify-center">
                                 <img
-                                    src="/../logo2.png"
+                                    src={`${import.meta.env.BASE_URL}logo2.webp`}
                                     alt="Monopoly Bench"
                                     className="h-auto max-h-[60%] w-auto max-w-[70%] object-contain"
                                 />
@@ -146,7 +114,7 @@ export const Board = ({
                 </div>
 
                 {/* Token Overlay */}
-                {showTokens ? <TokenLayer players={resolvedPlayers} activePlayerId={resolvedActivePlayerId} playerModels={playerModels} playerLabels={Object.fromEntries(ownerNames)} /> : null}
+                <TokenLayer players={players} activePlayerId={phase === 'GAME_OVER' ? null : activePlayerId} playerModels={playerModels} playerLabels={ownerNames} />
             </div>
         </div>
     );

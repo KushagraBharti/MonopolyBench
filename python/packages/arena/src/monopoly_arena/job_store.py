@@ -116,34 +116,19 @@ class JobStore:
     def audit(self, action: str, detail: Any, actor: str = "system") -> None:
         self.execute("INSERT INTO audit VALUES(?,?,?,?)", (time.time(), actor, action, encode(detail)))
 
-    def create_job(self, config: dict[str, Any], *, kind: str, key: str,
-                   campaign_id: str | None = None, cell_index: int | None = None,
-                   rank: int = 0, rerun_of: str | None = None) -> dict[str, Any]:
-        raw = encode(config)
-        digest = hashlib.sha256(raw.encode()).hexdigest()
-        job_id = uuid.uuid4().hex
-        run_id = config["run_id"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id) or campaign_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", campaign_id):
-            raise ValueError("Unsafe run or campaign ID")
+    @contextmanager
+    def admission(self) -> Iterator[JobBatch]:
+        """Make a whole launch visible at once. Mirror the frozen rows after commit."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            old = db.execute("SELECT * FROM jobs WHERE idempotency_key=?", (key,)).fetchone()
-            if old:
-                if old["config_sha256"] != digest:
-                    raise ValueError("Idempotency key reused with different configuration")
-                return dict(old)
-            if campaign_id is not None:
-                campaign = db.execute("SELECT status FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
-                if campaign and campaign[0] in {"cancelled", "done"}:
-                    raise CampaignClosed("This campaign has finished or was cancelled.")
-            db.execute("""INSERT INTO jobs(job_id,run_id,kind,campaign_id,cell_index,execution_rank,
-                rerun_of_job_id,config_json,config_sha256,seed,git_sha,image_digest,idempotency_key,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (job_id, run_id, kind, campaign_id, cell_index, rank, rerun_of, raw, digest,
-                 config["seed"], config["git_sha"], config["image_digest"], key, time.time()))
-        job = self.job(job_id)
-        atomic_write(self.root / "jobs" / job_id / "job.json", encode(job).encode())
-        return job
+            batch = JobBatch(db)
+            yield batch
+        for job in batch.created:
+            atomic_write(self.root / "jobs" / job["job_id"] / "job.json", encode(job).encode())
+
+    def create_job(self, config: dict[str, Any], *, kind: str, key: str, **link: Any) -> dict[str, Any]:
+        with self.admission() as batch:
+            return batch.create_job(config, kind=kind, key=key, **link)
 
     def claim(self, job_id: str) -> str | None:
         with self.connect() as db:
@@ -176,29 +161,105 @@ class JobStore:
             retry_at = time.time() + OUTAGE_INTERVAL if reason in {"provider_unavailable", "credit_admission"} and retries < OUTAGE_RETRIES else None
             db.execute("INSERT OR REPLACE INTO pauses VALUES(?,?,?,?,?,?)", (job_id, reason, retries, retry_at, time.time(), encode({"detail": detail})))
             db.execute("UPDATE jobs SET status='paused',pause_reason=? WHERE job_id=? AND status NOT IN ('cancelled','failed','completed')", (reason, job_id))
-        if reason == "account_error":
-            self.set_state("account_stop", {"reason": reason, "detail": detail})
+            if reason == "operator":
+                db.execute("UPDATE account_state SET value_json='false', updated_at=? WHERE key=?",
+                           (time.time(), "individual_start:" + job_id))
+            elif reason == "account_error":
+                db.execute("INSERT OR REPLACE INTO account_state VALUES('account_stop',?,?)",
+                           (encode({"reason": reason, "detail": detail}), time.time()))
 
-    def resume(self, job_id: str) -> None:
-        # A paused status is a boundary request, not proof that the writer has
-        # exited. Keep its lock until the old execution records its final state.
+    @staticmethod
+    def allow_individual_start(db: sqlite3.Connection, job_id: str) -> None:
+        changed = db.execute("""INSERT OR REPLACE INTO account_state
+            SELECT 'individual_start:' || job_id, 'true', ? FROM jobs JOIN campaigns USING(campaign_id)
+            WHERE job_id=? AND jobs.status IN ('queued','recovering','running')
+            AND campaigns.status IN ('frozen','running','paused')""", (time.time(), job_id)).rowcount
+        if not changed:
+            raise ValueError("This game has finished or changed state. Refresh before retrying.")
+
+    def resume(self, job_id: str, *, individual: bool = False, expected_reason: str | None = None) -> None:
         from .worker import writer_lock
         job = self.job(job_id)
         try:
-            with writer_lock(self.root / "runs" / job["run_id"] / ".writer.lock"):
-                self._resume_unlocked(job_id)
+            with writer_lock(self.root / "runs" / job["run_id"] / ".writer.lock"), self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT status,pause_reason FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if not row or row["status"] != "paused":
+                    raise ValueError("Only paused jobs can be resumed")
+                if expected_reason is not None and row["pause_reason"] != expected_reason:
+                    raise ValueError("The pause reason changed. Refresh before retrying.")
+                self.resume_locked(db, job_id)
+                if individual:
+                    self.allow_individual_start(db, job_id)
         except BlockingIOError as exc:
             raise ValueError("Worker is finishing its current request; retry resume after it stops") from exc
 
-    def _resume_unlocked(self, job_id: str) -> None:
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-            if not row or row[0] != "paused":
-                raise ValueError("Only paused jobs can be resumed")
-            key = "resume_epoch:" + job_id
-            row = db.execute("SELECT value_json FROM account_state WHERE key=?", (key,)).fetchone()
-            epoch = json.loads(row[0]) + 1 if row else 1
-            db.execute("INSERT OR REPLACE INTO account_state VALUES(?,?,?)", (key, encode(epoch), time.time()))
-            db.execute("DELETE FROM pauses WHERE job_id=?", (job_id,))
-            db.execute("UPDATE jobs SET status='recovering',pause_reason=NULL WHERE job_id=? AND status='paused'", (job_id,))
+    @staticmethod
+    def resume_locked(db: sqlite3.Connection, job_id: str) -> None:
+        """Caller holds both the writer lock and the transaction admitting this paused job."""
+        key = "resume_epoch:" + job_id
+        row = db.execute("SELECT value_json FROM account_state WHERE key=?", (key,)).fetchone()
+        epoch = json.loads(row[0]) + 1 if row else 1
+        db.execute("INSERT OR REPLACE INTO account_state VALUES(?,?,?)", (key, encode(epoch), time.time()))
+        db.execute("DELETE FROM pauses WHERE job_id=?", (job_id,))
+        db.execute("UPDATE jobs SET status='recovering',pause_reason=NULL WHERE job_id=?", (job_id,))
+
+
+class JobBatch:
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        self.created: list[dict[str, Any]] = []
+
+    def create_job(self, config: dict[str, Any], *, kind: str, key: str,
+                   campaign_id: str | None = None, cell_index: int | None = None,
+                   rank: int = 0, rerun_of: str | None = None) -> dict[str, Any]:
+        raw = encode(config)
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        job_id = uuid.uuid4().hex
+        run_id = config["run_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id) or campaign_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", campaign_id):
+            raise ValueError("Unsafe run or campaign ID")
+        db = self.db
+        old = db.execute("SELECT * FROM jobs WHERE idempotency_key=?", (key,)).fetchone()
+        if old and old["config_sha256"] != digest:
+            raise ValueError("Idempotency key reused with different configuration")
+        if campaign_id is not None:
+            campaign = db.execute("SELECT status,git_sha,image_digest FROM campaigns WHERE campaign_id=?",
+                                  (campaign_id,)).fetchone()
+            if campaign and campaign["status"] in {"cancelled", "done"}:
+                if old:
+                    return dict(old)
+                raise CampaignClosed("This campaign has finished or was cancelled.")
+            if cell_index is not None and (not campaign or any(
+                campaign[k] != config[k] for k in ("git_sha", "image_digest")
+            )):
+                raise ValueError("The app version changed. Create a new campaign before starting games.")
+        if old:
+            job = dict(old)
+        else:
+            db.execute("""INSERT INTO jobs(job_id,run_id,kind,campaign_id,cell_index,execution_rank,
+                rerun_of_job_id,config_json,config_sha256,seed,git_sha,image_digest,idempotency_key,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (job_id, run_id, kind, campaign_id, cell_index, rank, rerun_of, raw, digest,
+                 config["seed"], config["git_sha"], config["image_digest"], key, time.time()))
+            job = dict(db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone())
+        if campaign_id is not None and cell_index is not None:
+            # Link both new jobs and interrupted admissions from older deployments.
+            # A stale request cannot replace the newer technical rerun.
+            if rerun_of:
+                changed = db.execute("""UPDATE cells SET rerun_count=1, job_id=?, status='queued'
+                    WHERE campaign_id=? AND cell_index=? AND job_id=? AND rerun_count=0""",
+                    (job["job_id"], campaign_id, cell_index, rerun_of)).rowcount
+                if changed:
+                    db.execute("""INSERT OR REPLACE INTO account_state
+                        SELECT ?, 'true', ? FROM account_state WHERE key=? AND value_json='true'""",
+                        ("individual_start:" + job["job_id"], time.time(), "individual_start:" + rerun_of))
+            else:
+                changed = db.execute("""UPDATE cells SET job_id=?, not_started_reason=NULL
+                    WHERE campaign_id=? AND cell_index=? AND job_id IS NULL AND run_id=?""",
+                    (job["job_id"], campaign_id, cell_index, run_id)).rowcount
+            if not changed and not old:
+                raise CampaignClosed("This game is no longer awaiting admission.")
+        if not old:
+            self.created.append(job)
+        return job

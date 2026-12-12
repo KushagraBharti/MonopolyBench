@@ -5,11 +5,49 @@ import json
 from typing import Any
 from urllib.parse import urlparse
 
-import anyio
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import WebSocket
 
 from monopoly_arena.job_store import JobStore
 from .auth import Auth, COOKIE
+from .ws_protocol import stream_until_disconnect
+
+
+def _batch(store: JobStore, job: dict[str, Any], commit: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
+    snapshot = json.loads((store.root / commit["snapshot_path"]).read_bytes()) if commit["snapshot_path"] else None
+    return {
+        "schema_version": "v2", "job_id": job["job_id"], "run_id": job["run_id"],
+        "commit_seq": commit["commit_seq"], "recovery_generation": commit["recovery_generation"],
+        "last_event_seq": commit["last_event_seq"], "snapshot": snapshot, "events": events,
+    }
+
+
+def _initial_view(store: JobStore, job: dict[str, Any], cutoff: int, limit: int) -> dict[str, Any]:
+    """One board and event window at the subscription boundary, even if the writer has advanced."""
+    rows = store.rows("SELECT * FROM commits WHERE job_id=? AND commit_seq=?", (job["job_id"], cutoff))
+    if not rows:
+        raise RuntimeError("Committed backfill has a gap")
+    commit = rows[0]
+    name = f"runs/{job['run_id']}/events.jsonl"
+    end = json.loads(commit["offsets_json"]).get(name, {}).get("bytes", 0)
+    if not end:
+        return _batch(store, job, commit, [])
+
+    # Read backwards from the committed byte count, never physical EOF. Find one
+    # extra newline so the first retained record is whole before decoding UTF-8.
+    chunks = []
+    newlines = 0
+    with (store.root / name).open("rb") as handle:
+        while end and newlines <= limit:
+            start = max(0, end - 64 * 1024)
+            handle.seek(start)
+            chunk = handle.read(end - start)
+            if len(chunk) != end - start:
+                raise ValueError("Incomplete committed event stream")
+            chunks.append(chunk)
+            newlines += chunk.count(b"\n")
+            end = start
+    lines = b"".join(reversed(chunks)).splitlines()
+    return _batch(store, job, commit, [json.loads(line) for line in lines[-limit:]])
 
 
 def committed_batches(store: JobStore, job: dict[str, Any], cursor: int, through: int | None = None) -> list[dict[str, Any]]:
@@ -27,8 +65,7 @@ def committed_batches(store: JobStore, job: dict[str, Any], cursor: int, through
             with (store.root / name).open("rb") as handle:
                 handle.seek(start)
                 events = [json.loads(line) for line in handle.read(end-start).splitlines()]
-        snapshot = json.loads((store.root / commit["snapshot_path"]).read_text()) if commit["snapshot_path"] else None
-        batches.append({"schema_version": "v2", "job_id": job["job_id"], "run_id": job["run_id"], "commit_seq": commit["commit_seq"], "recovery_generation": commit["recovery_generation"], "last_event_seq": commit["last_event_seq"], "snapshot": snapshot, "events": events})
+        batches.append(_batch(store, job, commit, events))
         start = end
     return batches
 
@@ -102,6 +139,7 @@ async def live(websocket: WebSocket, job_id: str, store: JobStore, auth: Auth, h
         job = store.job(job_id)
         cursor = max(0, int(websocket.query_params.get("after", "0")))
         generation = int(websocket.query_params.get("generation", "-1"))
+        tail = min(500, int(websocket.query_params.get("tail", "0")))
     except (KeyError, ValueError):
         await websocket.close(code=4404)
         return
@@ -120,6 +158,8 @@ async def live(websocket: WebSocket, job_id: str, store: JobStore, auth: Auth, h
         await asyncio.wait_for(websocket.send_json({"type": "HELLO", "schema_version": "v2", "job_id": job_id, "run_id": job["run_id"]}), 5)
         # Subscribe before backfilling a fixed boundary so concurrent commits
         # cannot fall between historical reads and live delivery.
+        if tail > 0 and not cursor and generation == -1 and cutoff:
+            await send(await asyncio.to_thread(_initial_view, store, job, cutoff, tail))
         while cursor < cutoff:
             batches = await asyncio.to_thread(committed_batches, store, job, cursor, cutoff)
             if not batches:
@@ -134,26 +174,4 @@ async def live(websocket: WebSocket, job_id: str, store: JobStore, auth: Auth, h
             if batch["commit_seq"] > cursor:
                 await send(batch)
 
-    async def disconnected() -> None:
-        while True:
-            await websocket.receive_text()
-
-    tasks = [asyncio.create_task(stream()), asyncio.create_task(disconnected())]
-    try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
-    except (WebSocketDisconnect, asyncio.TimeoutError, RuntimeError, OSError, ValueError):
-        pass
-    finally:
-        # ASGI cancellation can arrive while a disconnect is already cleaning
-        # up. Finish releasing the shared tailer even under a cancelled scope.
-        with anyio.CancelScope(shield=True):
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await hub.unsubscribe(tailer, queue)
-            try:
-                await websocket.close()
-            except (RuntimeError, WebSocketDisconnect):
-                pass
+    await stream_until_disconnect(websocket, asyncio.create_task(stream()), lambda: hub.unsubscribe(tailer, queue))

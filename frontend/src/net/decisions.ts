@@ -1,5 +1,7 @@
 import { getApiBaseUrl } from '@/net/ws';
+import { readJson } from './http';
 import { cloudRequest } from '@/net/jobs';
+import { hasFinalAction } from '@/domain/decisionOutcome';
 
 export type DecisionSummary = {
   decision_id: string;
@@ -46,35 +48,45 @@ export type DecisionBundle = {
   };
 };
 
-export const fetchDecisionList = async (
-  runId: string,
-  limit?: number,
-  jobId?: string,
-  cursor = 0
-): Promise<DecisionSummary[]> => {
-  if (jobId) return cloudRequest(`/jobs/${encodeURIComponent(jobId)}/decisions?cursor=${cursor}`);
-  const base = getApiBaseUrl();
-  const params = typeof limit === 'number' ? `?limit=${limit}` : '';
-  const res = await fetch(`${base}/runs/${encodeURIComponent(runId)}/decisions${params}`);
-  if (!res.ok) {
-    throw new Error(`Failed to load decisions (${res.status})`);
+export type DecisionPage = { decisions: DecisionSummary[]; next_cursor?: number | null };
+
+export const fetchDecisionList = async (runId: string, cursor: number, jobId?: string, signal?: AbortSignal): Promise<DecisionPage> => {
+  if (jobId) {
+    const decisions = await cloudRequest<DecisionSummary[]>(`/jobs/${encodeURIComponent(jobId)}/decisions?cursor=${cursor}`, undefined, signal);
+    return { decisions, next_cursor: decisions.length === 50 ? cursor + 50 : null };
   }
-  const data = (await res.json()) as { decisions: DecisionSummary[] };
-  return data.decisions ?? [];
+  const res = await fetch(`${getApiBaseUrl()}/runs/${encodeURIComponent(runId)}/decisions?limit=300&cursor=${cursor}`, { signal });
+  const data = await readJson<DecisionPage & { run_id?: string }>(res);
+  if (data.run_id && data.run_id !== runId) throw new Error('The server returned a different run.');
+  return data;
 };
+
+// Only resolved cloud decisions are immutable. The inspector and timeline
+// share these records, never provisional attempts or failed requests.
+const resolvedBundles = new Map<string, DecisionBundle>();
 
 export const fetchDecisionBundle = async (
   runId: string,
   decisionId: string,
-  jobId?: string
+  jobId?: string,
+  signal?: AbortSignal
 ): Promise<DecisionBundle> => {
-  if (jobId) return cloudRequest(`/jobs/${encodeURIComponent(jobId)}/decisions/${encodeURIComponent(decisionId)}`);
+  if (jobId) {
+    const path = `/jobs/${encodeURIComponent(jobId)}/decisions/${encodeURIComponent(decisionId)}`;
+    const bundle = resolvedBundles.get(path) ?? await cloudRequest<DecisionBundle>(path, undefined, signal);
+    if (bundle.decision_id !== decisionId) throw new Error('The server returned a different decision.');
+    if (hasFinalAction(bundle)) {
+      resolvedBundles.delete(path);
+      resolvedBundles.set(path, bundle);
+      if (resolvedBundles.size > 128) resolvedBundles.delete(resolvedBundles.keys().next().value!);
+    }
+    return bundle;
+  }
   const base = getApiBaseUrl();
   const res = await fetch(
-    `${base}/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(decisionId)}`
+    `${base}/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(decisionId)}`, { signal }
   );
-  if (!res.ok) {
-    throw new Error(`Failed to load decision bundle (${res.status})`);
-  }
-  return (await res.json()) as DecisionBundle;
+  const bundle = await readJson<DecisionBundle>(res);
+  if (bundle.decision_id !== decisionId) throw new Error('The server returned a different decision.');
+  return bundle;
 };

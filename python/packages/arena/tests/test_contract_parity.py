@@ -32,10 +32,9 @@ def test_campaign_v2_type_covers_every_schema_property_and_policy_version():
 
 
 @pytest.mark.parametrize("path", CAMPAIGNS, ids=[path.name for path in CAMPAIGNS])
-def test_every_v2_campaign_validates_and_fits_the_shared_type(path):
+def test_registered_campaigns_validate(path):
     config = json.loads(path.read_text())
-    if config.get("campaign_config_version") != "long_horizon_campaign_config_v2":
-        pytest.skip("Not a v2 campaign configuration")
     validate_campaign_config(config)
-    fields, _ = _ts_type_fields("LongHorizonCampaignConfigV2")
-    assert set(config) <= fields, f"Undeclared in the TypeScript contract: {sorted(set(config) - fields)}"
+    if config.get("campaign_config_version") == "long_horizon_campaign_config_v2":
+        fields, _ = _ts_type_fields("LongHorizonCampaignConfigV2")
+        assert set(config) <= fields, f"Undeclared in the TypeScript contract: {sorted(set(config) - fields)}"

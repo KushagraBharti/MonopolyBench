@@ -52,18 +52,17 @@ class Supervisor:
                     continue
                 self.finalizer = subprocess.Popen([sys.executable, "-m", "monopoly_arena.finalizer", "--job", candidate["job_id"]])
                 break
-        for job in store.rows("SELECT jobs.* FROM jobs JOIN campaigns USING(campaign_id) WHERE jobs.status='failed' AND jobs.kind='campaign' AND campaigns.status!='cancelled'"):
-            cell = store.rows("SELECT * FROM cells WHERE campaign_id=? AND cell_index=?", (job["campaign_id"], job["cell_index"]))[0]
-            if cell["rerun_count"] == 0:
-                config = json.loads(job["config_json"])
-                config["run_id"] += "-rerun1"
-                try:
-                    rerun = store.create_job(config, kind="campaign", key="rerun:"+job["job_id"], campaign_id=job["campaign_id"], cell_index=job["cell_index"], rank=job["execution_rank"], rerun_of=job["job_id"])
-                except CampaignClosed:
-                    continue
-                store.execute("UPDATE cells SET rerun_count=1,job_id=?,status='queued' WHERE campaign_id=? AND cell_index=?", (rerun["job_id"], job["campaign_id"], job["cell_index"]))
-                if store.state("individual_start:" + job["job_id"]):
-                    store.set_state("individual_start:" + rerun["job_id"], True)
+        for job in store.rows("""SELECT jobs.* FROM jobs JOIN campaigns USING(campaign_id)
+                JOIN cells USING(job_id) WHERE jobs.status='failed' AND jobs.kind='campaign'
+                AND campaigns.status NOT IN ('cancelled','done') AND cells.rerun_count=0"""):
+            config = json.loads(job["config_json"])
+            config["run_id"] += "-rerun1"
+            try:
+                store.create_job(config, kind="campaign", key="rerun:" + job["job_id"],
+                                 campaign_id=job["campaign_id"], cell_index=job["cell_index"],
+                                 rank=job["execution_rank"], rerun_of=job["job_id"])
+            except CampaignClosed:
+                continue
         if store.state("drain") or store.state("account_stop"):
             return
         if shutil.disk_usage(store.root).free < float(os.getenv("MB_DISK_RESERVE_GB", "5"))*1e9:
@@ -74,7 +73,8 @@ class Supervisor:
             AND job_id IN (SELECT job_id FROM pauses WHERE next_retry_at<=?)
             AND (campaign_id IS NULL OR campaign_id IN (SELECT campaign_id FROM campaigns WHERE status='running')
                  OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))""", (time.time(),))
-        enqueue_cells(store)
+        with store.admission() as batch:
+            enqueue_cells(batch)
         ready = store.rows("""SELECT jobs.* FROM jobs LEFT JOIN campaigns USING(campaign_id)
             WHERE jobs.status IN ('recovering','queued') AND (jobs.kind IN ('smoke','single') OR campaigns.status='running'
                 OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))
@@ -89,6 +89,7 @@ class Supervisor:
         live_campaigns = store.rows(f"SELECT job_id,campaign_id FROM jobs WHERE job_id IN ({','.join('?' * len(live))})",
                                     tuple(live)) if live else []
         campaign_active = Counter(row["campaign_id"] for row in live_campaigns if row["campaign_id"])
+        checked = bool(ready) and store.state("preflight", {}).get("passed") is True
         for job in ready:
             if job["job_id"] in self.children:
                 continue
@@ -97,7 +98,9 @@ class Supervisor:
             campaign_id = job["campaign_id"]
             if campaign_id and campaign_active[campaign_id] >= campaign_limits.get(campaign_id, 1):
                 continue
-            if job["status"] == "queued" and not store.state("preflight", {}).get("passed"):
+            # Resuming a paused queue entry also sets recovering. Only a game
+            # with an actual prior execution can proceed during boot preflight.
+            if not checked and (job["status"] == "queued" or job["started_at"] is None):
                 continue
             try:
                 with writer_lock(store.root / "runs" / job["run_id"] / ".writer.lock"):

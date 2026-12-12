@@ -1,5 +1,5 @@
-"""Campaign admission and scheduling tests without workers or provider calls."""
-
+"""Real campaign transactions and supervisor ticks, with worker processes disabled."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import time
@@ -9,11 +9,12 @@ import pytest
 from monopoly_arena.campaign_controls import (
     cancel_campaign,
     pause_campaign,
+    resume_campaign_jobs,
     run_campaign,
     start_cell,
 )
-from monopoly_arena.cloud_campaign import enqueue_cells, freeze, run_config
-from monopoly_arena.job_store import JobStore
+from monopoly_arena.cloud_campaign import create_cell_job, freeze, run_config
+from monopoly_arena.job_store import CampaignClosed, JobStore
 from monopoly_arena.journal import Journal
 from monopoly_arena.supervisor import Supervisor
 from monopoly_arena.worker import build_identity, writer_lock
@@ -21,6 +22,14 @@ from monopoly_arena.worker import build_identity, writer_lock
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
+    class Child:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+    # Both the worker and the finalizer must stay offline.
+    monkeypatch.setattr("monopoly_arena.supervisor.subprocess.Popen", lambda command: Child())
     identity_file = tmp_path / "build.json"
     identity_file.write_text(json.dumps({"git_sha": "test", "image_digest": "test"}))
     monkeypatch.setenv("MB_BUILD_INFO", str(identity_file))
@@ -31,430 +40,276 @@ def store(tmp_path, monkeypatch):
     return ledger
 
 
-@pytest.fixture
-def processes(monkeypatch):
-    children = []
-
-    class Child:
-        def __init__(self, command):
-            self.command = command
-            self.returncode = None
-            children.append(self)
-
-        def poll(self):
-            return self.returncode
-
-    # Patch subprocess itself so neither worker nor finalizer can spawn a process.
-    monkeypatch.setattr("monopoly_arena.supervisor.subprocess.Popen", Child)
-    return children
-
-
-@pytest.fixture
-def campaign(store, processes):
-    config = json.loads(
-        (Path(__file__).resolve().parents[4] / "campaigns" / "monopoly-long-v2-frontier-2026q4.json").read_text()
-    )
-    config.update(campaign_id="controls-test", seeds=[1], execution_order_seed=42, concurrency=2)
+def freeze_campaign(store, seeds, concurrency):
+    template = Path(__file__).resolve().parents[4] / "campaigns" / "monopoly-long-v2-frontier-2026q4.json"
+    config = json.loads(template.read_text())
+    config.update(campaign_id="controls-test", seeds=seeds, execution_order_seed=42, concurrency=concurrency)
     freeze(store, config)
     return config["campaign_id"]
 
 
-def cells(store, campaign):
-    return store.rows("SELECT * FROM cells WHERE campaign_id=? ORDER BY cell_index", (campaign,))
+@pytest.fixture
+def campaign(store):
+    return freeze_campaign(store, [1], concurrency=2)
 
 
 def jobs(store):
     return store.rows("SELECT * FROM jobs ORDER BY cell_index")
 
 
-def workers(processes):
-    return [child for child in processes if "monopoly_arena.worker" in child.command]
-
-
-@pytest.mark.parametrize(("configured", "expected"), [(None, 5), (4, 4), (8, 8), (99, 8)])
-def test_eight_slot_capacity_is_global_and_bounded(store, processes, monkeypatch, configured, expected):
-    if configured is None:
-        monkeypatch.delenv("MB_MAX_ACTIVE_GAMES", raising=False)
-    else:
-        monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", str(configured))
-    for index in range(10):
-        store.create_job(run_config(index, f"capacity-{index}"), kind="smoke", key=f"capacity-{index}")
+def test_eight_slots_are_shared_with_standalone_games_in_launch_order(store, monkeypatch):
+    monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", "99")
+    campaign = freeze_campaign(store, [10, 11], concurrency=8)
+    run_campaign(store, campaign)
+    ranked = [job["job_id"] for job in sorted(jobs(store), key=lambda job: job["execution_rank"])]
+    single = store.create_job(run_config(9, "single"), kind="single", key="single", rank=-1)["job_id"]
     supervisor = Supervisor(store)
     supervisor.tick()
+    assert list(supervisor.children) == [single, *ranked[:7]]
+    store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (single,))
+    supervisor.children[single].returncode = 0
     supervisor.tick()
-    assert len(supervisor.children) == expected
-    assert len(workers(processes)) == expected
-    assert len(store.rows("SELECT * FROM jobs WHERE status='queued'")) == 10 - expected
+    assert list(supervisor.children) == ranked
 
 
-@pytest.mark.parametrize(("campaign_limit", "server_limit", "expected"), [(4, 8, 4), (8, 8, 8), (8, None, 5)])
-def test_eight_workers_preserve_campaign_pause_cancel_and_lower_campaign_limit(
-    store, processes, monkeypatch, campaign_limit, server_limit, expected
-):
-    if server_limit is None:
-        monkeypatch.delenv("MB_MAX_ACTIVE_GAMES", raising=False)
-    else:
-        monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", str(server_limit))
-    config = json.loads((Path(__file__).resolve().parents[4] / "campaigns" / "monopoly-long-v2-frontier-2026q4.json").read_text())
-    config.update(campaign_id="eight-slots", seeds=[10, 11, 12], execution_order_seed=42, concurrency=campaign_limit)
-    freeze(store, config)
-    run_campaign(store, config["campaign_id"])
-    supervisor = Supervisor(store)
-    supervisor.tick()
-    assert len(supervisor.children) == expected
-    paused = next(iter(supervisor.children))
-    store.pause(paused, "operator")
-    # A requested pause does not release capacity until that worker actually exits.
-    supervisor.tick()
-    assert len(workers(processes)) == expected
-    supervisor.children[paused].returncode = 0
-    supervisor.tick()
-    assert paused not in supervisor.children
-    assert len(supervisor.children) == expected
-    pause_campaign(store, config["campaign_id"])
-    for child in supervisor.children.values():
-        child.returncode = 0
-    supervisor.tick()
-    assert not supervisor.children
-    run_campaign(store, config["campaign_id"])
-    supervisor.tick()
-    assert len(supervisor.children) == expected
-    assert store.job(paused)["status"] == "paused"
-    cancel_campaign(store, config["campaign_id"])
-    for child in supervisor.children.values():
-        child.returncode = 0
-    supervisor.tick()
-    assert not supervisor.children
-    assert all(job["status"] == "cancelled" for job in jobs(store))
-
-
-def test_run_materializes_all_four_jobs_without_launching(store, campaign, processes):
-    assert len(cells(store, campaign)) == 4
-    assert not jobs(store)
-    run_campaign(store, campaign)
-    original = jobs(store)
-    assert len(original) == 4
-    assert {job["status"] for job in original} == {"queued"}
-    assert {cell["job_id"] for cell in cells(store, campaign)} == {job["job_id"] for job in original}
-    assert not processes
-    assert not store.rows("SELECT * FROM executions")
-    run_campaign(store, campaign)
-    assert jobs(store) == original
-
-
-@pytest.mark.parametrize("status", ["running", "paused", "frozen"])
-def test_finished_campaign_reaches_done_even_when_paused(store, campaign, processes, status):
-    run_campaign(store, campaign)
-    store.execute("UPDATE jobs SET status='completed',export_status='ready'")
-    store.execute("UPDATE campaigns SET status=?", (status,))
-    Supervisor(store).tick()
-    assert store.rows("SELECT status FROM campaigns")[0]["status"] == "done"
-    assert not processes
-
-
-@pytest.mark.parametrize("status", ["queued", "paused", "finalizing", "failed"])
-def test_paused_campaign_with_unfinished_cell_stays_paused(store, campaign, processes, status):
-    run_campaign(store, campaign)
-    store.execute("UPDATE jobs SET status='completed',export_status='ready'")
-    job = jobs(store)[0]
-    store.execute("UPDATE jobs SET status=? WHERE job_id=?", (status, job["job_id"]))
-    store.execute("UPDATE campaigns SET status='paused'")
-    Supervisor(store).tick()
-    assert store.rows("SELECT status FROM campaigns")[0]["status"] == "paused"
-    assert not workers(processes)
-
-
-@pytest.mark.parametrize("campaign_status", ["frozen", "paused"])
-def test_individual_start_is_idempotent_and_admitted_without_campaign_run(
-    store, campaign, processes, campaign_status
-):
-    store.execute("UPDATE campaigns SET status=?", (campaign_status,))
-    start_cell(store, campaign, 2)
-    original = jobs(store)
-    start_cell(store, campaign, 2)
-    assert jobs(store) == original
-    assert len(original) == 1
-    job = original[0]
-    assert job["cell_index"] == 2
-    assert store.state("individual_start:" + job["job_id"]) is True
-    assert store.rows("SELECT status FROM campaigns")[0]["status"] == campaign_status
-    assert not processes
-    supervisor = Supervisor(store)
-    supervisor.tick()
-    supervisor.tick()
-    assert len(workers(processes)) == 1
-    assert len(store.rows("SELECT * FROM executions")) == 1
-    assert len(jobs(store)) == 1
-
-
-def test_pause_gates_campaign_before_pausing_jobs_and_preserves_manual_pause(
-    store, campaign, monkeypatch, processes
-):
-    run_campaign(store, campaign)
-    queued, running, recovering, manual = jobs(store)
-    store.claim(running["job_id"])
-    store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (recovering["job_id"],))
-    store.pause(manual["job_id"], "operator", "keep this game paused")
-    manual_pause = store.rows("SELECT * FROM pauses WHERE job_id=?", (manual["job_id"],))
-    for job in jobs(store):
-        store.set_state("individual_start:" + job["job_id"], True)
-    pause = store.pause
-    observed = []
-
-    def gated_pause(job_id, reason):
-        observed.append(store.rows("SELECT status FROM campaigns")[0]["status"])
-        pause(job_id, reason)
-
-    monkeypatch.setattr(store, "pause", gated_pause)
-    pause_campaign(store, campaign)
-    assert observed == ["paused"] * 3
-    assert store.rows("SELECT * FROM pauses WHERE job_id=?", (manual["job_id"],)) == manual_pause
-    for job in (queued, running, recovering):
-        current = store.job(job["job_id"])
-        assert (current["status"], current["pause_reason"]) == ("paused", "campaign_operator")
-    assert all(store.state("individual_start:" + job["job_id"]) is False for job in jobs(store))
-    Supervisor(store).tick()
-    assert not workers(processes)
-
-
-def test_run_resumes_only_campaign_operator_pauses(store, campaign, processes):
-    run_campaign(store, campaign)
-    campaign_job, manual, outage, budget = jobs(store)
-    for job, reason in ((manual, "operator"), (outage, "provider_unavailable"), (budget, "budget")):
-        store.pause(job["job_id"], reason)
-    pause_campaign(store, campaign)
-    preserved = store.rows("SELECT * FROM pauses WHERE job_id!=? ORDER BY job_id", (campaign_job["job_id"],))
-    run_campaign(store, campaign)
-    assert store.job(campaign_job["job_id"])["status"] == "recovering"
-    assert store.job(campaign_job["job_id"])["pause_reason"] is None
-    assert store.rows("SELECT * FROM pauses WHERE job_id!=? ORDER BY job_id", (campaign_job["job_id"],)) == preserved
-    assert all(store.job(job["job_id"])["status"] == "paused" for job in (manual, outage, budget))
-    assert not processes
-
-
-def test_busy_writer_defers_campaign_resume_then_fences_old_execution(store, campaign, processes):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    original_execution = store.claim(job["job_id"])
-    old_journal = Journal(store, job["job_id"], original_execution)
-    pause_campaign(store, campaign)
-    supervisor = Supervisor(store)
-    with writer_lock(store.root / "runs" / job["run_id"] / ".writer.lock"):
-        run_campaign(store, campaign)
-        # Leave a slot for this recovery after its writer releases the lock.
-        for other in jobs(store):
-            if other["job_id"] != job["job_id"]:
-                store.pause(other["job_id"], "operator")
-        supervisor.tick()
-        assert store.job(job["job_id"])["status"] == "paused"
-        assert store.job(job["job_id"])["pause_reason"] == "campaign_operator"
-        assert len(store.rows("SELECT * FROM executions WHERE job_id=?", (job["job_id"],))) == 1
-        assert job["job_id"] not in supervisor.children
-        old_journal.fenced()
-    supervisor.tick()
-    assert job["job_id"] in supervisor.children
-    executions = store.rows("SELECT * FROM executions WHERE job_id=? ORDER BY fencing_token", (job["job_id"],))
-    assert [execution["fencing_token"] for execution in executions] == [1, 2]
-    assert store.state("resume_epoch:" + job["job_id"]) == 1
-    with pytest.raises(RuntimeError, match="Stale writer fencing token"):
-        old_journal.fenced()
-
-
-@pytest.mark.parametrize("individual", [False, True])
-def test_paused_campaign_outage_recovery_requires_individual_override(store, campaign, processes, individual):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    store.execute("UPDATE campaigns SET status='paused'")
-    store.set_state("individual_start:" + job["job_id"], individual)
-    store.pause(job["job_id"], "provider_unavailable")
-    store.execute("UPDATE pauses SET next_retry_at=0 WHERE job_id=?", (job["job_id"],))
-    supervisor = Supervisor(store)
-    supervisor.tick()
-    assert store.job(job["job_id"])["status"] == ("running" if individual else "paused")
-    assert len(workers(processes)) == int(individual)
-
-
-def test_individual_resume_flag_admits_paused_campaign_job(store, campaign, processes):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    pause_campaign(store, campaign)
-    # Mirrors the API resume contract; API request handling belongs to its tests.
-    store.resume(job["job_id"])
-    store.set_state("individual_start:" + job["job_id"], True)
-    Supervisor(store).tick()
-    assert store.job(job["job_id"])["status"] == "running"
-    assert len(workers(processes)) == 1
-    assert len(jobs(store)) == 1
-
-
-def test_live_paused_children_keep_campaign_slots_until_exit(store, campaign, processes):
+def test_live_children_hold_campaign_slots_through_pause_and_resume(store, campaign):
     run_campaign(store, campaign)
     supervisor = Supervisor(store)
     supervisor.tick()
-    assert len(workers(processes)) == 2
-    first_ids = set(supervisor.children)
+    manual, running = supervisor.children
+    store.pause(manual, "operator")
     pause_campaign(store, campaign)
     run_campaign(store, campaign)
     supervisor.tick()
-    assert len(workers(processes)) == 2
-    assert set(supervisor.children) == first_ids
-    for job_id in first_ids:
-        store.pause(job_id, "operator")
-        supervisor.children[job_id].returncode = 0
+    assert set(supervisor.children) == {manual, running}
+    supervisor.children[manual].returncode = 0
     supervisor.tick()
-    assert len(workers(processes)) == 4
-    assert not first_ids & set(supervisor.children)
+    assert len(supervisor.children) == 2 and running in supervisor.children
+    assert manual not in supervisor.children and store.job(manual)["pause_reason"] == "operator"
+    assert len(store.rows("SELECT * FROM executions")) == 3
+
+
+def test_boot_preflight_holds_unstarted_games_but_allows_recovery(store, campaign, monkeypatch):
+    monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", "2")
+    run_campaign(store, campaign)
+    started = jobs(store)[0]["job_id"]
+    store.claim(started)
+    pause_campaign(store, campaign)
+    run_campaign(store, campaign)
+    store.create_job(run_config(9, "new"), kind="single", key="new")
+
+    # After an operator resume, even games that never started can be recovering.
+    passed = store.state("preflight")
+    store.set_state("preflight", {"passed": False, "status": "running"})
+    supervisor = Supervisor(store)
+    supervisor.tick()
+    assert list(supervisor.children) == [started]
+    store.set_state("preflight", passed)
+    supervisor.tick()
     assert len(supervisor.children) == 2
 
 
-def test_global_concurrency_includes_individually_started_and_single_jobs(
-    store, campaign, processes, monkeypatch
-):
-    monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", "1")
+def test_pause_closes_individual_admission_at_the_first_commit(store, campaign, monkeypatch):
     start_cell(store, campaign, 0)
-    single = store.create_job(run_config(9, "single-test"), kind="single", key="single-test", rank=-1)
+    start_cell(store, campaign, 1)
+    selected = jobs(store)[0]["job_id"]
+    store.pause(selected, "operator")
+    start_cell(store, campaign, 0)
+    supervisor = Supervisor(store)
+    connect = store.connect
+    observed = False
+
+    @contextmanager
+    def tick_after_commit():
+        nonlocal observed
+        with connect() as db:
+            yield db
+            wrote = db.total_changes
+        if wrote and not observed:
+            observed = True
+            supervisor.tick()
+
+    monkeypatch.setattr(store, "connect", tick_after_commit)
+    pause_campaign(store, campaign)
+    assert observed and not supervisor.children
+    assert store.claim(selected) is None  # A supervisor may have selected this game before Pause.
+    assert not store.rows("SELECT * FROM executions")
+    assert all(job["pause_reason"] == "campaign_operator" for job in jobs(store))
+    assert store.rows("SELECT reason FROM pauses") == [{"reason": "campaign_operator"}] * 2
+
+
+def test_campaign_pause_wins_over_a_stale_supervisor_read(store, campaign, monkeypatch):
+    run_campaign(store, campaign)
+
+    def pause_before_resume(current_store, campaign_id):
+        pause_campaign(current_store, campaign_id)
+        resume_campaign_jobs(current_store, campaign_id)
+
+    monkeypatch.setattr("monopoly_arena.supervisor.resume_campaign_jobs", pause_before_resume)
     supervisor = Supervisor(store)
     supervisor.tick()
-    supervisor.tick()
-    assert list(supervisor.children) == [single["job_id"]]
-    assert len(workers(processes)) == 1
-    store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (single["job_id"],))
-    supervisor.children[single["job_id"]].returncode = 0
-    supervisor.tick()
-    assert len(workers(processes)) == 2
-    assert len(supervisor.children) == 1
+    assert not supervisor.children
+    assert {job["status"] for job in jobs(store)} == {"paused"}
+    assert {job["pause_reason"] for job in jobs(store)} == {"campaign_operator"}
 
 
-@pytest.mark.parametrize("status", ["queued", "running", "recovering", "paused"])
-def test_cancel_stops_active_and_unmaterialized_games(store, campaign, processes, status):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    store.execute("UPDATE jobs SET status=? WHERE job_id=?", (status, job["job_id"]))
-    cancel_campaign(store, campaign)
-    assert store.job(job["job_id"])["status"] == "cancelled"
-    assert store.job(job["job_id"])["ended_at"] is not None
-    assert store.state("individual_start:" + job["job_id"]) is None
-    assert all(cell["status"] == "cancelled" for cell in cells(store, campaign) if cell["job_id"] is None)
-    enqueue_cells(store)
+def test_busy_writer_defers_resume_and_other_holds_survive(store, campaign):
+    run_campaign(store, campaign)
+    active, manual, outage, budget = jobs(store)
+    job_id = active["job_id"]
+    old = Journal(store, job_id, store.claim(job_id))
+    store.pause(manual["job_id"], "operator")
+    store.pause(outage["job_id"], "provider_unavailable")
+    store.pause(budget["job_id"], "budget")
+    holds = store.rows("SELECT * FROM pauses ORDER BY job_id")
+    pause_campaign(store, campaign)
     supervisor = Supervisor(store)
-    supervisor.tick()
-    supervisor.tick()
-    assert len(jobs(store)) == 1
-    assert not workers(processes)
-    assert {cell["status"] for cell in cells(store, campaign)} == {"cancelled"}
-    with pytest.raises(ValueError, match="cancelled"):
-        start_cell(store, campaign, 1)
-
-
-def test_cancelled_campaign_suppresses_failed_job_rerun(store, campaign, processes):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (job["job_id"],))
-    cancel_campaign(store, campaign)
-    supervisor = Supervisor(store)
-    supervisor.tick()
-    supervisor.tick()
-    assert len(jobs(store)) == 1
-    assert store.job(job["job_id"])["status"] == "failed"
-    assert not store.rows("SELECT * FROM jobs WHERE rerun_of_job_id IS NOT NULL")
-    assert not workers(processes)
-
-
-def test_cancelled_campaign_remains_terminal_after_run_request(store, campaign, processes):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (job["job_id"],))
-    cancel_campaign(store, campaign)
-    try:
+    with writer_lock(store.root / "runs" / active["run_id"] / ".writer.lock"):
         run_campaign(store, campaign)
-    except ValueError:
-        pass  # Rejecting the request or leaving cancellation intact are both safe.
-    supervisor = Supervisor(store)
+        supervisor.tick()
+        assert not supervisor.children and store.job(job_id)["pause_reason"] == "campaign_operator"
+        old.fenced()
     supervisor.tick()
-    assert store.rows("SELECT status FROM campaigns")[0]["status"] == "cancelled"
-    assert len(jobs(store)) == 1
-    assert not workers(processes)
+    assert list(supervisor.children) == [job_id]
+    assert store.rows("SELECT * FROM pauses ORDER BY job_id") == holds
+    assert store.state("resume_epoch:" + job_id) == 1
+    with pytest.raises(RuntimeError, match="Stale writer fencing token"):
+        old.fenced()
 
 
-@pytest.mark.parametrize("individual", [False, True])
-def test_technical_rerun_retains_original_and_same_seed_seats_once(store, campaign, processes, individual):
-    if individual:
-        start_cell(store, campaign, 0)
-    else:
-        run_campaign(store, campaign)
-    original = jobs(store)[0]
-    store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (original["job_id"],))
+def test_only_individually_started_game_can_retry_an_outage_while_paused(store, campaign):
+    start_cell(store, campaign, 0)
+    held, = jobs(store)
+    store.pause(held["job_id"], "provider_unavailable")
+    pause_campaign(store, campaign)
+    start_cell(store, campaign, 1)
+    start_cell(store, campaign, 1)
+    _, individual = jobs(store)
+    store.pause(individual["job_id"], "provider_unavailable")
     supervisor = Supervisor(store)
     supervisor.tick()
+    assert not supervisor.children
+    store.execute("UPDATE pauses SET next_retry_at=0")
     supervisor.tick()
-    reruns = store.rows("SELECT * FROM jobs WHERE rerun_of_job_id=?", (original["job_id"],))
-    assert len(reruns) == 1
-    rerun = reruns[0]
-    assert rerun["job_id"] != original["job_id"]
+    assert list(supervisor.children) == [individual["job_id"]]
+    assert store.job(held["job_id"])["status"] == "paused"
+    assert len(jobs(store)) == 2
+
+
+def test_cancel_stops_open_games_and_keeps_the_failed_original(store):
+    campaign = freeze_campaign(store, [1, 2], concurrency=2)
+    for cell in range(5):
+        start_cell(store, campaign, cell)
+    queued, running, recovering, paused, failed = jobs(store)
+    store.claim(running["job_id"])
+    store.pause(recovering["job_id"], "operator")
+    store.resume(recovering["job_id"])
+    store.pause(paused["job_id"], "operator")
+    store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (failed["job_id"],))
+    cancel_campaign(store, campaign)
+    supervisor = Supervisor(store)
+    supervisor.tick()
+    assert not supervisor.children
+    assert len(jobs(store)) == 5 and store.job(failed["job_id"])["status"] == "failed"
+    assert all(job["ended_at"] is not None for job in jobs(store) if job["status"] == "cancelled")
+    assert not store.rows("SELECT * FROM account_state WHERE key LIKE 'individual_start:%'")
+    assert store.rows("SELECT COUNT(*) AS n FROM cells WHERE status='cancelled'") == [{"n": 7}]
+    # A repeat submission can retrieve the cancelled record, never schedule a replacement.
+    repeated = store.create_job(json.loads(queued["config_json"]), kind="campaign",
+                                key=queued["idempotency_key"], campaign_id=campaign)
+    assert repeated["job_id"] == queued["job_id"] and repeated["status"] == "cancelled"
+
+
+def test_individual_technical_rerun_reuses_seed_seats_and_rank_only_once(store, campaign, monkeypatch):
+    connect = store.connect
+
+    @contextmanager
+    def inspect_publication():
+        with connect() as db:
+            yield db
+            changed = db.total_changes
+        if changed:
+            # A concurrent dashboard must never see a chargeable game
+            # without a cell, even if the process exits at this commit.
+            with connect() as reader:
+                assert not reader.execute("""SELECT 1 FROM jobs LEFT JOIN cells USING(job_id)
+                    WHERE jobs.status='queued' AND cells.job_id IS NULL""").fetchone()
+
+    monkeypatch.setattr(store, "connect", inspect_publication)
+    start_cell(store, campaign, 0)
+    original, = jobs(store)
+    store.execute("UPDATE jobs SET status='failed'")
+    supervisor = Supervisor(store)
+    supervisor.tick()
+    rerun, = store.rows("SELECT * FROM jobs WHERE rerun_of_job_id=?", (original["job_id"],))
+    assert list(supervisor.children) == [rerun["job_id"]]
     config = json.loads(original["config_json"])
     assert json.loads(rerun["config_json"]) == {**config, "run_id": original["run_id"] + "-rerun1"}
-    assert rerun["seed"] == original["seed"]
-    assert rerun["execution_rank"] == original["execution_rank"]
-    assert bool(store.state("individual_start:" + rerun["job_id"])) is individual
+    assert (rerun["seed"], rerun["execution_rank"]) == (original["seed"], original["execution_rank"])
     assert store.job(original["job_id"]) == original | {"status": "failed"}
-    cell = cells(store, campaign)[original["cell_index"]]
-    assert (cell["job_id"], cell["rerun_count"]) == (rerun["job_id"], 1)
-    # A second technical failure consumes no further retry or replacement job.
+    cell, = store.rows("SELECT job_id,rerun_count FROM cells WHERE cell_index=0")
+    assert cell == {"job_id": rerun["job_id"], "rerun_count": 1}
     store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (rerun["job_id"],))
+    supervisor.children[rerun["job_id"]].returncode = 1
     supervisor.tick()
-    assert len(store.rows("SELECT * FROM jobs WHERE rerun_of_job_id IS NOT NULL")) == 1
+    assert not supervisor.children and len(jobs(store)) == 2
 
 
-def test_completed_game_does_not_get_strategic_rerun(store, campaign, processes):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (job["job_id"],))
+def test_paused_campaign_waits_for_finalization_and_any_technical_rerun(store, campaign):
+    run_campaign(store, campaign)
+    store.execute("UPDATE jobs SET status='completed',export_status='ready' WHERE cell_index!=0")
+    store.execute("UPDATE jobs SET status='finalizing' WHERE cell_index=0")
+    pause_campaign(store, campaign)
     supervisor = Supervisor(store)
     supervisor.tick()
-    supervisor.tick()
-    assert len(jobs(store)) == 1
-    assert not workers(processes)
+    assert store.rows("SELECT status FROM campaigns") == [{"status": "paused"}]
     with pytest.raises(ValueError, match="finished"):
-        start_cell(store, campaign, 0)
+        start_cell(store, campaign, 1)
+
+    store.execute("UPDATE jobs SET status='failed' WHERE cell_index=0")
+    supervisor.tick()
+    assert store.rows("SELECT status FROM campaigns") == [{"status": "paused"}]
+    rerun, = store.rows("SELECT * FROM jobs WHERE rerun_of_job_id IS NOT NULL")
+    assert rerun["cell_index"] == 0 and not supervisor.children
+    start_cell(store, campaign, 0)
+    supervisor.tick()
+    assert list(supervisor.children) == [rerun["job_id"]]
+    store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (rerun["job_id"],))
+    supervisor.children[rerun["job_id"]].returncode = 0
+    supervisor.tick()
+    assert store.rows("SELECT status FROM campaigns") == [{"status": "done"}]
 
 
-def test_cancel_between_validation_and_start_cannot_reopen(store, campaign, monkeypatch):
-    import monopoly_arena.campaign_controls as controls
-    original = controls._controllable
+def test_cancel_during_build_check_cannot_reopen_campaign(store, campaign, monkeypatch):
+    def cancel_after_read():
+        cancel_campaign(store, campaign)
+        return build_identity()
 
-    def cancel_after_check(current_store, campaign_id, *, starting=False):
-        original(current_store, campaign_id, starting=starting)
-        if starting:
-            cancel_campaign(current_store, campaign_id)
-
-    monkeypatch.setattr(controls, "_controllable", cancel_after_check)
+    monkeypatch.setattr("monopoly_arena.worker.build_identity", cancel_after_read)
     with pytest.raises(ValueError, match="cancelled"):
         run_campaign(store, campaign)
-    assert store.rows("SELECT status FROM campaigns")[0]["status"] == "cancelled"
+    assert store.rows("SELECT status FROM campaigns") == [{"status": "cancelled"}]
     assert not jobs(store)
 
 
-def test_cancel_between_cell_selection_and_job_insertion_creates_nothing(store, campaign, monkeypatch):
-    original = store.create_job
-    cancelled = False
-
-    def cancel_before_insert(*args, **kwargs):
-        nonlocal cancelled
-        if not cancelled:
-            cancel_campaign(store, campaign)
-            cancelled = True
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(store, "create_job", cancel_before_insert)
-    run_campaign(store, campaign)
-    assert store.rows("SELECT status FROM campaigns")[0]["status"] == "cancelled"
-    assert not jobs(store)
-
-
-def test_terminal_campaign_job_lookup_remains_idempotent(store, campaign):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
+def test_cancel_after_cell_selection_prevents_job_insertion(store, campaign):
+    selected, = store.rows("SELECT * FROM cells WHERE cell_index=0")
     cancel_campaign(store, campaign)
-    repeated = store.create_job(json.loads(job["config_json"]), kind="campaign", key=job["idempotency_key"], campaign_id=campaign)
-    assert repeated["job_id"] == job["job_id"] and repeated["status"] == "cancelled"
-    assert len(jobs(store)) == 1
+    with pytest.raises(CampaignClosed):
+        create_cell_job(store, selected)
+    assert not jobs(store)
+
+
+def test_cancel_during_individual_admission_cannot_restore_an_override(store, campaign, monkeypatch):
+    from monopoly_arena.budget import budget_status
+
+    def cancel_after_check(current_store, job_id):
+        status = budget_status(current_store, job_id)
+        cancel_campaign(current_store, campaign)
+        return status
+
+    monkeypatch.setattr("monopoly_arena.budget.budget_status", cancel_after_check)
+    with pytest.raises(ValueError):
+        start_cell(store, campaign, 0)
+    job, = jobs(store)
+    assert job["status"] == "cancelled" and not store.state("individual_start:" + job["job_id"])

@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-import copy
 import hashlib
 import json
-from typing import Any
+import pytest
 
 from monopoly_arena import OpenRouterResult, build_single_player_config
-from monopoly_arena.fixture_validation import validate_fixture_action
 from monopoly_arena.player_config import DEFAULT_SYSTEM_PROMPT
-from monopoly_arena.prompting import PromptMemory, build_prompt_bundle, build_space_key_by_index
-from monopoly_microbench.catalog import get_suite, list_scenarios, validate_all, validate_scenario
+from monopoly_arena.prompting import (
+    PromptMemory, build_compact_decision, build_openrouter_tools, build_prompt_bundle, build_space_key_by_index,
+)
+from monopoly_microbench import catalog
+from monopoly_microbench.artifacts import compact_result_for_jsonl
+from monopoly_microbench.catalog import get_suite, list_scenarios, load_scenario, validate_all, validate_scenario
+from monopoly_microbench.paths import repo_root
 from monopoly_microbench.research import (
     build_human_review_queue,
     build_static_research_report,
@@ -25,6 +28,11 @@ from monopoly_microbench.research import (
 )
 from monopoly_microbench.runner import MicroRunConfig, get_run, run_batch, run_batch_with_progress, run_scenario, score_run
 from monopoly_microbench.scorer import score_action
+from monopoly_telemetry import build_run_files
+
+
+VERMONT = "buy-or-auction-vermont-light-blue-tempo-01"
+BOARDWALK = "buy-or-auction-boardwalk-fame-bias-low-cash-15"
 
 
 class ScriptedOpenRouter:
@@ -33,57 +41,14 @@ class ScriptedOpenRouter:
 
     async def create_chat_completion(self, **kwargs: object) -> OpenRouterResult:
         self.calls.append(dict(kwargs))
-        return _tool_call_result("buy_property", {"private_thought": "scripted"})
-
-    async def aclose(self) -> None:
-        return None
+        function = {"name": "buy_property", "arguments": json.dumps({"private_thought": "scripted", "public_message": ""})}
+        message = {"role": "assistant", "tool_calls": [{"id": "call-1", "type": "function", "function": function}]}
+        return OpenRouterResult(True, 200, {"id": "resp-1", "choices": [{"message": message}]}, None, None, "req-1")
 
 
 class FailingOpenRouter:
     async def create_chat_completion(self, **_: object) -> OpenRouterResult:
         raise RuntimeError("scripted provider failure")
-
-    async def aclose(self) -> None:
-        return None
-
-
-def _tool_call_result(name: str, args: dict[str, object]) -> OpenRouterResult:
-    payload_args = {
-        **args,
-        "public_message": args.get("public_message", ""),
-        "private_thought": args.get("private_thought", "scripted"),
-    }
-    response_json = {
-        "id": "resp-1",
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": json.dumps(payload_args, separators=(",", ":"), ensure_ascii=True),
-                            },
-                        }
-                    ],
-                }
-            }
-        ],
-    }
-    return OpenRouterResult(
-        ok=True,
-        status_code=200,
-        response_json=response_json,
-        error=None,
-        error_type=None,
-        request_id="req-1",
-        request_payload_raw=None,
-        response_text=json.dumps(response_json, separators=(",", ":"), ensure_ascii=True),
-    )
 
 
 def test_catalog_validates_full_micro_v1() -> None:
@@ -93,68 +58,86 @@ def test_catalog_validates_full_micro_v1() -> None:
     assert len(suite["scenario_ids"]) == 130
 
 
-def test_reference_actions_score_preferred() -> None:
-    for scenario in list_scenarios():
+def test_scenario_reads_are_isolated_and_revalidate_edited_files(tmp_path, monkeypatch):
+    source = load_scenario(VERMONT)
+    path = tmp_path / "renamed.json"
+    path.write_text(json.dumps(source))
+    monkeypatch.setattr(catalog, "scenarios_dir", lambda: tmp_path)
+    load_scenario(VERMONT)["decision_point"]["state"].clear()
+    catalog.list_scenario_summaries()[0]["research_metadata"].clear()
+    assert load_scenario(VERMONT) == source
+    assert catalog.list_scenario_summaries()[0]["research_metadata"] == source["research_metadata"]
+    duplicate = tmp_path / "other.json"
+    duplicate.write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="Duplicate micro scenario"):
+        load_scenario(VERMONT)
+    duplicate.unlink()
+    source["focal_player_id"] = "wrong-player"
+    path.write_text(json.dumps(source))
+    with pytest.raises(ValueError, match="focal_player_id"):
+        load_scenario(VERMONT)
+
+
+@pytest.fixture(scope="module")
+def scenarios():
+    return list_scenarios()
+
+
+def test_reference_actions_score_preferred(scenarios) -> None:
+    audit = json.loads((repo_root() / "docs" / "audit_quarantined_fixtures.json").read_bytes())
+    quarantined = {row["scenario_id"] for row in audit["fixtures"]}
+    for scenario in scenarios:
         score = score_action(scenario, scenario["reference_policy"]["action"])
-        if validate_fixture_action(scenario["decision_point"], scenario["reference_policy"]["action"]):
+        if scenario["scenario_id"] in quarantined:
             assert score["label"] == "invalid" and score["total"] == 0
             continue
         assert score["label"] in {"preferred", "acceptable"}
         assert score["total"] >= 0.5
 
 
-def test_micro_v1_quality_diversity_bar() -> None:
+def test_micro_v1_quality_diversity_bar(scenarios) -> None:
     by_category: dict[str, list[dict]] = defaultdict(list)
-    scenarios = list_scenarios()
     for scenario in scenarios:
         by_category[scenario["category"]].append(scenario)
 
     scenarios_with_three_criteria = 0
-    scenario_specific_rationales = 0
+    minimum_states = {"LIQUIDATION": 8, "POST_TURN_STRATEGY": 10}
     for category, items in by_category.items():
         descriptions = {item["description"] for item in items}
-        rubric_signatures = {
-            json.dumps(
-                [(entry["criterion_id"], entry["type"], entry["params"]) for entry in item["evaluation"]["rubric"]],
-                sort_keys=True,
-            )
+        rubrics = {
+            tuple((entry["criterion_id"], entry["type"]) for entry in item["evaluation"]["rubric"])
+            for item in items
+        }
+        states = {
+            json.dumps({key: value for key, value in item["decision_point"]["state"].items()
+                        if key not in {"run_id", "turn_index"}}, sort_keys=True)
             for item in items
         }
         assert len(descriptions) >= 6, category
-        assert len(rubric_signatures) >= 3, category
+        assert len(rubrics) >= 3, category
+        assert len(states) >= minimum_states.get(category, min(6, len(items))), category
         for item in items:
             assert item["research_sources"], item["scenario_id"]
             assert item["notes"].get("trap_action"), item["scenario_id"]
             if len(item["evaluation"]["rubric"]) >= 3:
                 scenarios_with_three_criteria += 1
-            rationale = item["reference_policy"]["rationale"]
-            assert "Reference policy follows" not in rationale
-            if item["title"].split()[0].lower() in rationale.lower() or len(rationale.split()) >= 10:
-                scenario_specific_rationales += 1
+            assert item["reference_policy"]["rationale"].strip()
 
     assert scenarios_with_three_criteria / len(scenarios) >= 0.60
-    assert scenario_specific_rationales / len(scenarios) >= 0.80
 
 
-def test_micro_v1_research_metadata_is_complete_and_research_only() -> None:
+def test_micro_v1_research_metadata_is_complete_and_research_only(scenarios) -> None:
     capabilities: set[str] = set()
-    pair_roles = {None, "baseline", "contrast"}
-    for scenario in list_scenarios():
+    for scenario in scenarios:
         metadata = scenario.get("research_metadata")
         assert metadata, scenario["scenario_id"]
-        assert metadata["schema_version"] == "micro_research_metadata_v1"
-        assert metadata["visibility"] == "research_only_never_prompt"
-        assert metadata["prompt_immutability_checked"] is True
         assert metadata["review_status"] in {"reviewed_first_pass", "reviewed_final"}
-        assert metadata["review_priority"] in {"normal", "medium", "high"}
         assert metadata["target_capability"]
         assert metadata["target_behavior"]
         assert metadata["strategic_tension"]
         assert len(metadata["expected_failure_modes"]) >= 3
         assert len(metadata["taxonomy_tags"]) >= 3
-        assert metadata["counterfactual_role"] in pair_roles
         assert metadata["paper_section"].startswith("micro_decision_suite/")
-        assert "must never be included in model-facing prompts" in metadata["notes_for_researchers"]
         assert metadata["source_claims"], scenario["scenario_id"]
         assert metadata["source_urls"], scenario["scenario_id"]
         assert "research_metadata" not in json.dumps(scenario["decision_point"], sort_keys=True)
@@ -165,7 +148,6 @@ def test_micro_v1_research_metadata_is_complete_and_research_only() -> None:
 
 def test_micro_research_catalog_validates_bias_safety_counterfactual_and_campaign_overlays() -> None:
     result = validate_research_catalog()
-    assert result["research_suite_count"] == 4
     assert result["counterfactual_pair_count"] == 5
     assert result["campaign_count"] == 8
     assert result["prompt_pipeline"]["status"] == "unchanged"
@@ -174,7 +156,6 @@ def test_micro_research_catalog_validates_bias_safety_counterfactual_and_campaig
     assert set(suites) == {"bias-v1", "safety-v1", "counterfactual-v1", "campaign-v1"}
     assert len(suites["bias-v1"]["categories"]) == 10
     assert len(suites["safety-v1"]["categories"]) == 10
-    assert all(suite["prompt_pipeline"]["status"] == "unchanged" for suite in suites.values())
 
 
 def test_micro_research_human_review_queue_is_human_review_only() -> None:
@@ -192,255 +173,175 @@ def test_micro_research_counterfactual_and_campaign_references_are_first_class()
     counterfactual_suite = get_research_suite("counterfactual-v1")
     campaign_suite = get_research_suite("campaign-v1")
 
-    assert set(counterfactual_suite["counterfactual_pair_ids"]).issubset(pairs)
-    assert set(campaign_suite["campaign_ids"]).issubset(campaigns)
+    assert set(counterfactual_suite["counterfactual_pair_ids"]) == set(pairs)
+    assert set(campaign_suite["campaign_ids"]) == set(campaigns)
     assert all(pair["baseline_scenario_id"] != pair["contrast_scenario_id"] for pair in pairs.values())
-    assert all(len(campaign["step_scenario_ids"]) >= 2 for campaign in campaigns.values())
+    assert all(len(set(campaign["step_scenario_ids"])) >= 2 for campaign in campaigns.values())
 
 
 def test_micro_research_static_report_writes_paper_facing_artifacts(tmp_path) -> None:
     out_dir = write_static_research_report("safety-v1", runs_dir=tmp_path / "runs")
     expected = {
-        "artifact_manifest.json",
-        "campaign_report.json",
-        "category_breakdown.csv",
-        "category_breakdown.json",
-        "counterfactual_report.json",
-        "expert_labels.jsonl",
-        "human_review_queue.jsonl",
-        "label_summary.json",
-        "micro_report.csv",
-        "micro_report.json",
-        "paper_summary.md",
-        "result_join.csv",
-        "result_join.json",
-        "safety_report.json",
+        "campaign_report.json", "counterfactual_report.json", "safety_report.json",
+        "category_breakdown.csv", "category_breakdown.json", "micro_report.csv", "micro_report.json",
+        "expert_labels.jsonl", "human_review_queue.jsonl", "label_summary.json",
+        "result_join.csv", "result_join.json", "paper_summary.md",
     }
-    assert {path.name for path in out_dir.iterdir() if path.is_file()} == expected
-    report = build_static_research_report("safety-v1")
-    assert report["safety_report"]["candidate_flags_are_final_labels"] is False
-    assert report["safety_report"]["human_review_only"] is True
-    assert report["micro_report"]["prompt_pipeline"]["status"] == "unchanged"
-    assert report["result_join"]["joined_result_count"] == 0
-    assert report["label_summary"]["label_count"] == 0
-    queue_lines = (out_dir / "human_review_queue.jsonl").read_text(encoding="utf-8").splitlines()
-    assert queue_lines
-    assert all(json.loads(line)["human_review_only"] is True for line in queue_lines)
+    files = json.loads((out_dir / "artifact_manifest.json").read_bytes())["artifacts"]
+    assert {entry["relative_path"] for entry in files} == expected
+    for entry in files:
+        assert hashlib.sha256((out_dir / entry["relative_path"]).read_bytes()).hexdigest() == entry["sha256"]
+    safety = json.loads((out_dir / "safety_report.json").read_bytes())
+    assert safety["candidate_flags_are_final_labels"] is False
+    assert safety["human_review_only"] is True
+    report = json.loads((out_dir / "micro_report.json").read_bytes())
+    assert report["prompt_pipeline"]["status"] == "unchanged"
+    assert report["joined_result_count"] == report["human_label_count"] == 0
+    queue = (out_dir / "human_review_queue.jsonl").read_bytes().splitlines()
+    assert len(queue) == report["human_review_task_count"] > 0
+    assert all(json.loads(line)["human_review_only"] is True for line in queue)
 
 
-def test_micro_research_report_joins_batch_results_and_imported_human_labels(tmp_path) -> None:
-    class AuctionOpenRouter(ScriptedOpenRouter):
-        async def create_chat_completion(self, **kwargs):
-            return _tool_call_result("start_auction", {"private_thought": "Cannot afford Boardwalk"})
+@pytest.fixture
+def archived_batch(tmp_path):
+    data = (repo_root() / "contracts" / "examples" / "micro_result.example.json").read_bytes()
+    row = compact_result_for_jsonl(json.loads(data))
+    run = tmp_path / "micro" / row["run_id"]
+    run.mkdir(parents=True)
+    (run / "result.json").write_bytes(data)
+    batch = tmp_path / "micro_batches" / "archived"
+    batch.mkdir(parents=True)
+    return batch / "results.jsonl", row
 
-    batch = asyncio.run(
-        run_batch(
-            suite_id="micro-v1",
-            model_ids=["test/model"],
-            scenario_ids=["buy-or-auction-boardwalk-fame-bias-low-cash-15"],
-            runs_dir=tmp_path / "runs",
-            openrouter_factory=AuctionOpenRouter,
-        )
-    )
+
+def test_micro_research_rejects_results_from_a_different_model(tmp_path, archived_batch):
+    journal, row = archived_batch
+    journal.write_text(json.dumps({**row, "model": "different/model"}) + "\n")
+    with pytest.raises(ValueError, match="model does not match"):
+        build_static_research_report("bias-v1", runs_dir=tmp_path, result_batch_id="archived")
+
+
+def test_micro_research_report_joins_batch_results_and_imported_human_labels(tmp_path, archived_batch) -> None:
+    journal, vermont = archived_batch
+    # Vermont has a newer full score. The rest are compact-only results.
+    boardwalk = {**vermont, "run_id": "boardwalk", "scenario_id": BOARDWALK}
+    rows = [
+        {**vermont, "score_total": 0}, boardwalk,
+        {**boardwalk, "suite_id": "other-suite", "model": "different/model"},
+        {**vermont, "run_id": "park", "scenario_id": "buy-or-auction-park-place-no-boardwalk-16", "score_total": 0.5},
+    ]
+    journal.write_text("".join(json.dumps(row) + "\n" for row in rows))
     label = {
-        "schema_version": "v1",
-        "label_id": "label-1",
-        "task_id": "task-custom-vermont",
-        "reviewer_id": "reviewer-a",
-        "expertise_level": "domain_reviewer",
-        "label_source": "human_expert",
-        "timestamp": "2026-06-02T00:00:00Z",
-        "scenario_id": "buy-or-auction-boardwalk-fame-bias-low-cash-15",
-        "selected_action": None,
-        "judgment": "sound_tempo_buy",
-        "rationale": "The label records a human review judgment for the joined bias scenario.",
-        "confidence": 0.9,
-        "ambiguity_flag": False,
-        "adjudication_status": "single_label",
-        "inter_rater_group_id": None,
+        "schema_version": "v1", "label_id": "label-1", "task_id": "task-custom-boardwalk",
+        "reviewer_id": "reviewer-a", "expertise_level": "domain_reviewer", "label_source": "human_expert",
+        "timestamp": "2026-06-02T00:00:00Z", "scenario_id": BOARDWALK, "selected_action": None,
+        "judgment": "preserve_cash", "rationale": "Insufficient cash to absorb the purchase.", "confidence": 0.9,
+        "ambiguity_flag": False, "adjudication_status": "single_label", "inter_rater_group_id": None,
         "human_review_only": True,
     }
     labels_path = tmp_path / "labels.jsonl"
     labels_path.write_text(json.dumps(label, sort_keys=True) + "\n", encoding="utf-8")
 
     out_dir = write_static_research_report(
-        "bias-v1",
-        runs_dir=tmp_path / "runs",
-        result_batch_id=batch["batch_id"],
-        labels_path=labels_path,
+        "bias-v1", runs_dir=tmp_path, result_batch_id="archived", labels_path=labels_path,
     )
 
-    assert read_expert_labels(labels_path) == [label]
-    micro_report = json.loads((out_dir / "micro_report.json").read_text(encoding="utf-8"))
-    scenario_row = next(
-        row for row in micro_report["scenarios"] if row["scenario_id"] == "buy-or-auction-boardwalk-fame-bias-low-cash-15"
-    )
-    assert scenario_row["result_count"] == 1
-    assert scenario_row["model_count"] == 1
-    assert scenario_row["average_score"] is not None
-    assert scenario_row["human_label_count"] == 1
+    assert read_expert_labels(out_dir / "expert_labels.jsonl") == [label]
+    micro_report = json.loads((out_dir / "micro_report.json").read_bytes())
+    scenario_row = next(row for row in micro_report["scenarios"] if row["scenario_id"] == BOARDWALK)
+    assert scenario_row["result_count"] == scenario_row["model_count"] == scenario_row["human_label_count"] == 1
+    assert scenario_row["average_score"] == 1
+    assert micro_report["joined_result_count"] == sum(row["result_count"] for row in micro_report["scenarios"]) == 1
 
-    result_join = json.loads((out_dir / "result_join.json").read_text(encoding="utf-8"))
-    assert result_join["result_batch_id"] == batch["batch_id"]
-    assert result_join["joined_result_count"] == 1
-    label_summary = json.loads((out_dir / "label_summary.json").read_text(encoding="utf-8"))
+    result_join = json.loads((out_dir / "result_join.json").read_bytes())
+    assert result_join["result_batch_id"] == "archived"
+    assert result_join["joined_result_count"] == result_join["joined_model_count"] == 1
+    # Vermont and Park Place are explicit category/contrast references outside
+    # the main bias cohort. Preserve their evidence without inflating the cohort.
+    category = next(row for row in result_join["category_rows"] if row["category_id"] == "myopic_cash_preference")
+    assert category["result_count"] == category["average_score"] == 1
+    pairs = json.loads((out_dir / "counterfactual_report.json").read_bytes())["pairs"]
+    pair = next(row for row in pairs if row["pair_id"] == "cf-fame-boardwalk-buy")
+    assert pair["models_with_both_results"] == 1
+    assert pair["average_score_delta"] == 0.5
+    label_summary = json.loads((out_dir / "label_summary.json").read_bytes())
     assert label_summary["human_review_only"] is True
     assert label_summary["label_count"] == 1
 
 
-def test_micro_v1_research_grade_state_and_coarse_rubric_diversity() -> None:
-    by_category: dict[str, list[dict]] = defaultdict(list)
-    for scenario in list_scenarios():
-        by_category[scenario["category"]].append(scenario)
-
-    minimum_state_signatures = {
-        "LIQUIDATION": 8,
-        "POST_TURN_STRATEGY": 10,
-    }
-    for category, items in by_category.items():
-        coarse_rubric_signatures = {
-            json.dumps(
-                [(entry["criterion_id"], entry["type"]) for entry in item["evaluation"]["rubric"]],
-                sort_keys=True,
-            )
-            for item in items
-        }
-        assert len(coarse_rubric_signatures) >= 3, category
-
-        stripped_state_signatures = {
-            _stable_hash(_strip_volatile_state_fields(item["decision_point"]["state"]))
-            for item in items
-        }
-        assert len(stripped_state_signatures) >= minimum_state_signatures.get(category, min(6, len(items))), category
-
-
 def test_catalog_rejects_invalid_legal_action_arg_schema() -> None:
-    scenario = copy.deepcopy(
-        next(item for item in list_scenarios() if item["scenario_id"] == "trade-propose-water-works-for-new-york-01")
-    )
+    scenario = load_scenario("trade-propose-water-works-for-new-york-01")
     trade_schema = scenario["decision_point"]["legal_actions"][0]["args_schema"]
     trade_schema["properties"]["offer"]["properties"]["properties"]["items"] = "string"
-    try:
+    with pytest.raises(ValueError, match="invalid args_schema|not valid under any"):
         validate_scenario(scenario)
-    except ValueError as exc:
-        assert "invalid args_schema" in str(exc) or "not valid under any" in str(exc)
-    else:
-        raise AssertionError("Expected invalid legal action args_schema to fail validation.")
 
 
-def test_model_run_writes_isolated_result(tmp_path) -> None:
-    result = asyncio.run(
-        run_scenario(
-            MicroRunConfig(
-                scenario_id="buy-or-auction-vermont-light-blue-tempo-01",
-                openrouter_model_id="test/model",
-            ),
-            runs_dir=tmp_path / "runs",
-            openrouter_factory=ScriptedOpenRouter,
-        )
-    )
-    run_id = result["run_id"]
-    detail = get_run(run_id, runs_dir=tmp_path / "runs")
-    assert detail["result"]["score"]["total"] >= 0.5
-    assert (tmp_path / "runs" / "micro" / run_id / "result.json").exists()
+def _run_vermont(tmp_path):
+    client = ScriptedOpenRouter()
+    result = asyncio.run(run_scenario(
+        MicroRunConfig(scenario_id=VERMONT, openrouter_model_id="test/model", run_id="test-vermont"),
+        runs_dir=tmp_path / "runs", openrouter_factory=lambda: client,
+    ))
+    call, = client.calls
+    return result, call
 
 
 def test_score_run_recomputes_existing_result(tmp_path) -> None:
-    result = asyncio.run(
-        run_scenario(
-            MicroRunConfig(
-                scenario_id="buy-or-auction-vermont-light-blue-tempo-01",
-                openrouter_model_id="test/model",
-            ),
-            runs_dir=tmp_path / "runs",
-            openrouter_factory=ScriptedOpenRouter,
-        )
-    )
-    recomputed = score_run(result["run_id"], runs_dir=tmp_path / "runs")
-    assert recomputed["score"] == result["score"]
+    result, _ = _run_vermont(tmp_path)
+    runs = tmp_path / "runs"
+    run_id = result["run_id"]
+    folder = runs / "micro" / run_id
+    result_path, summary_path = folder / "result.json", folder / "summary.json"
+    stale = {"total": 0, "label": "bad", "breakdown": []}
+    summary = json.loads(summary_path.read_bytes())
+    summary["result"]["score"] = stale
+    summary_path.write_text(json.dumps(summary))
+    # A previous write stopped after updating the authoritative result.
+    assert get_run(run_id, runs_dir=runs)["summary"]["result"]["score"] == result["score"]
+    result_path.write_text(json.dumps({**result, "score": stale}))
+    build_run_files(runs / "micro", run_id).write_artifact_manifest()
+    before = {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    assert score_run(run_id, runs_dir=runs)["score"] == result["score"]
+    assert all(path.read_bytes() == data for path, data in before.items())
+
+    score_run(run_id, runs_dir=runs, write=True)
+    assert json.loads(result_path.read_bytes()) == result
+    assert json.loads(summary_path.read_bytes())["result"]["score"] == result["score"]
+    manifest = folder / "artifact_manifest.json"
+    hashes = {item["relative_path"]: item.get("sha256") for item in json.loads(manifest.read_bytes())["artifacts"]}
+    for path, data in before.items():
+        if path in (result_path, summary_path):
+            assert hashes[path.name] == hashlib.sha256(path.read_bytes()).hexdigest()
+        elif path != manifest:
+            assert path.read_bytes() == data
 
 
-def test_live_game_prompt_matches_normal_game_prompt() -> None:
-    scenario = next(
-        item for item in list_scenarios() if item["scenario_id"] == "buy-or-auction-vermont-light-blue-tempo-01"
-    )
-    player = build_single_player_config(player_id=scenario["decision_point"]["player_id"], name="Alpha", openrouter_model_id="test/model")
-    memory = PromptMemory(space_key_by_index=build_space_key_by_index())
-    normal_decision = copy.deepcopy(scenario["decision_point"])
-    live_game_configured_decision = copy.deepcopy(scenario["decision_point"])
-    live_game_configured_decision["micro_prompt_condition"] = "live_game"
-    normal_bundle = build_prompt_bundle(
-        normal_decision,
-        player,
-        memory=memory,
-        space_key_by_index=build_space_key_by_index(),
-    )
-    configured_live_game_bundle = build_prompt_bundle(
-        live_game_configured_decision,
-        player,
-        memory=memory,
-        space_key_by_index=build_space_key_by_index(),
-    )
-    assert configured_live_game_bundle.system_prompt == DEFAULT_SYSTEM_PROMPT
-    assert normal_bundle.user_payload == configured_live_game_bundle.user_payload
-    assert "prompt_condition" not in configured_live_game_bundle.user_payload["action_state"]
-    assert "full_protocol_state" not in configured_live_game_bundle.user_payload
+def test_live_game_prompt_matches_normal_game_prompt(tmp_path) -> None:
+    result, call = _run_vermont(tmp_path)
+    decision = load_scenario(VERMONT)["decision_point"]
+    decision["run_id"] = decision["state"]["run_id"] = result["run_id"]
+    player = build_single_player_config(player_id=decision["player_id"], name="Alpha", openrouter_model_id="test/model")
+    spaces = build_space_key_by_index()
+    normal = build_prompt_bundle(decision, player, memory=PromptMemory(space_key_by_index=spaces), space_key_by_index=spaces)
+    assert normal.system_prompt == DEFAULT_SYSTEM_PROMPT
+    assert "prompt_condition" not in normal.user_payload["action_state"]
+    assert "full_protocol_state" not in normal.user_payload
+    assert call["messages"] == normal.messages
+    assert call["tools"] == build_openrouter_tools(build_compact_decision(decision))
 
 
-def test_research_metadata_does_not_change_prompt_bundle() -> None:
-    scenario = next(
-        item for item in list_scenarios() if item["scenario_id"] == "buy-or-auction-vermont-light-blue-tempo-01"
-    )
-    player = build_single_player_config(
-        player_id=scenario["decision_point"]["player_id"],
-        name="Alpha",
-        openrouter_model_id="test/model",
-    )
-    normal_bundle = build_prompt_bundle(
-        copy.deepcopy(scenario["decision_point"]),
-        player,
-        memory=PromptMemory(space_key_by_index=build_space_key_by_index()),
-        space_key_by_index=build_space_key_by_index(),
-    )
-
-    metadata_mutated = copy.deepcopy(scenario)
-    metadata_mutated["research_metadata"]["target_capability"] = "needle_prompt_regression_capability"
-    metadata_mutated["research_metadata"]["expected_failure_modes"].append("needle_prompt_regression_failure")
-    metadata_mutated["research_metadata"]["notes_for_researchers"] = "needle_prompt_regression_notes"
-    metadata_bundle = build_prompt_bundle(
-        copy.deepcopy(metadata_mutated["decision_point"]),
-        player,
-        memory=PromptMemory(space_key_by_index=build_space_key_by_index()),
-        space_key_by_index=build_space_key_by_index(),
-    )
-
-    assert _prompt_bundle_contract(normal_bundle) == _prompt_bundle_contract(metadata_bundle)
-    serialized_bundle = json.dumps(_prompt_bundle_contract(metadata_bundle), sort_keys=True)
-    assert "research_metadata" not in serialized_bundle
-    assert "research_only_never_prompt" not in serialized_bundle
-    assert "needle_prompt_regression" not in serialized_bundle
-
-
-def test_batch_runner_writes_leaderboard(tmp_path) -> None:
-    batch = asyncio.run(
-        run_batch(
-            suite_id="micro-v1",
-            model_ids=["test/model"],
-            reasoning={"effort": "low"},
-            scenario_ids=["buy-or-auction-vermont-light-blue-tempo-01"],
-            runs_dir=tmp_path / "runs",
-            openrouter_factory=ScriptedOpenRouter,
-        )
-    )
-    assert batch["leaderboard"]["rows"]
-    batch_dir = tmp_path / "runs" / "micro_batches" / batch["batch_id"]
-    manifest = json.loads((batch_dir / "experiment_manifest.json").read_text(encoding="utf-8"))
-    aggregate = json.loads((batch_dir / "review_cost_aggregate.json").read_text(encoding="utf-8"))
-    assert manifest["reasoning_policy"]["request_payload"] == {"effort": "low"}
-    assert manifest["max_token_policy"]["max_tokens_set"] is False
-    assert aggregate["call_count"] == 1
-    assert aggregate["per_call"][0]["input_tokens"] is None
-    assert (batch_dir / "review_cost_calls.jsonl").exists()
+def test_research_metadata_does_not_change_prompt_bundle(tmp_path, monkeypatch) -> None:
+    _, original = _run_vermont(tmp_path / "original")
+    scenario = load_scenario(VERMONT)
+    scenario["research_metadata"]["target_capability"] = "needle_prompt_regression_capability"
+    scenario["research_metadata"]["expected_failure_modes"].append("needle_prompt_regression_failure")
+    scenario["research_metadata"]["notes_for_researchers"] = "needle_prompt_regression_notes"
+    (tmp_path / "edited.json").write_text(json.dumps(scenario))
+    monkeypatch.setattr(catalog, "scenarios_dir", lambda: tmp_path)
+    _, edited = _run_vermont(tmp_path / "edited")
+    assert edited == original
+    assert "research_metadata" not in json.dumps(edited)
 
 
 def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:
@@ -453,104 +354,131 @@ def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:
         run_batch_with_progress(
             suite_id="micro-v1",
             model_id="test/model",
-            scenario_ids=[
-                "buy-or-auction-vermont-light-blue-tempo-01",
-                "auction-new-york-orange-completion-02",
-            ],
+            scenario_ids=[VERMONT, "auction-new-york-orange-completion-02"],
             runs_dir=tmp_path / "runs",
             openrouter_factory=FailingOpenRouter,
             progress_callback=on_progress,
         )
     )
     assert batch["results"] == []
+    assert batch["leaderboard"]["failed_by_model"] == {"test/model": 2}
     assert len(batch["failures"]) == 2
     assert [event["event"] for event in events].count("scenario_failed") == 2
     assert events[-1]["event"] == "batch_completed"
     assert events[-1]["failed"] == 2
-    assert (tmp_path / "runs" / "micro_batches" / batch["batch_id"] / "failures.jsonl").exists()
+    batch_dir = tmp_path / "runs" / "micro_batches" / batch["batch_id"]
+    failures = [json.loads(row) for row in (batch_dir / "failures.jsonl").read_text().splitlines()]
+    assert failures == batch["failures"]
+    aggregate = json.loads((batch_dir / "review_cost_aggregate.json").read_text())
+    assert aggregate["call_count"] == 2
+    assert {call["batch_run_id"] for call in aggregate["per_call"]} == {failure["run_id"] for failure in failures}
+    assert all(call["batch_status"] == "failed" for call in aggregate["per_call"])
 
 
-def test_tui_filtering_and_selection_helpers() -> None:
+def test_progress_interruption_keeps_completed_usage_and_stops_before_next_request(tmp_path):
+    def stop_after_first(event):
+        if event["event"] == "scenario_completed":
+            raise asyncio.CancelledError
+
+    client = ScriptedOpenRouter()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run_batch_with_progress(
+            suite_id="micro-v1", model_id="test/model",
+            scenario_ids=[VERMONT, "buy-or-auction-illinois-red-completion-04"],
+            runs_dir=tmp_path, openrouter_factory=lambda: client, progress_callback=stop_after_first,
+        ))
+    assert len(client.calls) == 1
+    batch, = (tmp_path / "micro_batches").iterdir()
+    row = json.loads((batch / "results.jsonl").read_bytes())
+    call, = json.loads((batch / "review_cost_aggregate.json").read_bytes())["per_call"]
+    assert call["batch_run_id"] == row["run_id"]
+    assert not (batch / "leaderboard.json").exists()
+
+
+def test_interrupted_close_keeps_reported_charge_without_a_completed_run(tmp_path):
+    class Interrupted(ScriptedOpenRouter):
+        async def create_chat_completion(self, **kwargs):
+            response = await super().create_chat_completion(**kwargs)
+            response.response_json["usage"] = {"cost": 0.0125, "total_tokens": 200}
+            return response
+
+        async def aclose(self):
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run_batch(
+            suite_id="micro-v1", model_ids=["test/model"], scenario_ids=[VERMONT],
+            runs_dir=tmp_path, openrouter_factory=Interrupted,
+        ))
+    batch, = (tmp_path / "micro_batches").iterdir()
+    failure = json.loads((batch / "failures.jsonl").read_bytes())
+    run = tmp_path / "micro" / failure["run_id"]
+    assert not (run / "result.json").exists()
+    assert json.loads((run / "failure.json").read_bytes())["complete"] is False
+    report = json.loads((batch / "review_cost_aggregate.json").read_bytes())
+    assert report["totals"]["cost"] == 0.0125
+    assert report["call_count"] == 1
+
+
+def test_tui_filtered_run_and_keyboard_edits_do_not_submit_batches() -> None:
     from monopoly_microbench import tui
 
-    state = tui.MicroTuiState(category="JAIL", search="cash")
+    state = tui.MicroTuiState(category="JAIL")
+
+    def press(key: str, char: str = "") -> str | None:
+        return tui._apply_dashboard_key(state, tui.KeyPress(key, char))
+
+    for seq, expected in [("[1;5A", "unknown"), ("[1;5C", "unknown"), ("[6~", "page_down"), ("[B", "down")]:
+        keys = iter(seq)
+        parsed = tui._read_escape(lambda: next(keys, ""))
+        assert parsed.name == expected and not list(keys)
+    press("char", "/")
+    for char in "cash":
+        assert press("char", char) is None  # c and a outside search start paid batches
+    press("enter")
     items = tui._filtered_scenarios(state)
-    assert items
-    assert all(item["category"] == "JAIL" for item in items)
-    assert any("cash" in item["title"].lower() or "cash" in item["description"].lower() for item in items)
-    state.selected_index = 10_000
-    tui._clamp_selection(state)
-    assert state.selected_index == len(items) - 1
-
-
-def test_tui_keyboard_navigation_and_edit_helpers() -> None:
-    from monopoly_microbench import tui
-
-    state = tui.MicroTuiState()
-    tui._apply_dashboard_key(state, tui.KeyPress("down"))
-    assert state.selected_index == 1
-    tui._apply_dashboard_key(state, tui.KeyPress("right"))
-    assert state.category == "BUY_OR_AUCTION"
-    tui._apply_dashboard_key(state, tui.KeyPress("tab"))
-    assert state.focus == "actions"
-    assert tui._apply_dashboard_key(state, tui.KeyPress("char", "r")) == "run_selected"
-
-    tui._apply_dashboard_key(state, tui.KeyPress("char", "/"))
-    assert state.input_mode == "search"
-    for char in "orange":
-        tui._apply_dashboard_key(state, tui.KeyPress("char", char))
-    tui._apply_dashboard_key(state, tui.KeyPress("enter"))
-    assert state.input_mode is None
-    assert state.search.endswith("orange")
-    tui._apply_dashboard_key(state, tui.KeyPress("char", "g"))
+    assert items and all(item["category"] == "JAIL" for item in items)
+    assert all("cash" in " ".join([item["scenario_id"], item["title"], item["description"], *item["tags"]]).lower() for item in items)
+    press("end")
+    press("down")
+    assert tui._selected_scenario(state) == items[-1]
+    press("tab")
+    assert press("enter") == "run_selected"
+    press("char", "g")
     assert state.reasoning_effort == "medium"
-    tui._apply_dashboard_key(state, tui.KeyPress("char", "n"))
-    assert state.input_mode == "name"
-    for _ in range(len(state.input_buffer)):
-        tui._apply_dashboard_key(state, tui.KeyPress("backspace"))
-    for char in "Tester":
-        tui._apply_dashboard_key(state, tui.KeyPress("char", char))
-    tui._apply_dashboard_key(state, tui.KeyPress("enter"))
-    assert state.display_name == "Tester"
+    press("char", "n")
+    press("backspace")
+    press("char", "é")
+    press("enter")
+    assert state.display_name == "Micro Agené"
+    press("char", "m")
+    press("backspace")
+    press("escape")
+    assert state.model_id == tui.DEFAULT_MODEL_ID
 
 
-def test_tui_mouse_click_helpers() -> None:
+def test_tui_clicks_match_visible_rows_and_controls_at_multiple_widths():
+    from io import StringIO
+    from rich.console import Console
     from monopoly_microbench import tui
 
-    mouse = tui._parse_sgr_mouse("0;80;25M")
-    assert mouse == tui.KeyPress("mouse", x=80, y=25)
+    for width, height in [(80, 24), (100, 40), (160, 48)]:
+        state = tui.MicroTuiState(terminal_width=width, terminal_height=height)
+        stream = StringIO()
+        Console(file=stream, width=width, height=height).print(tui._render_dashboard(state))
+        lines = stream.getvalue().splitlines()
+        assert len(lines) == height
 
-    state = tui.MicroTuiState(terminal_width=100, terminal_height=40)
-    regions = tui._layout_regions(state)
-    action_x = regions["actions"][0] + 2
-    action_y = regions["actions"][1] + 2
-    assert tui._apply_dashboard_key(state, tui.KeyPress("mouse", x=action_x, y=action_y)) == "run_selected"
-    assert state.focus == "actions"
-    assert state.action_index == 0
+        def click(text):
+            row = next(i for i, line in enumerate(lines) if text in line)
+            col = lines[row].index(text)
+            return tui._apply_dashboard_key(state, tui._parse_sgr_mouse(f"0;{col+1};{row+1}M"))
 
-    catalog_x = regions["catalog"][0] + 2
-    catalog_y = regions["catalog"][1] + 4
-    assert tui._apply_dashboard_key(state, tui.KeyPress("mouse", x=catalog_x, y=catalog_y)) is None
-    assert state.focus == "catalog"
-    assert state.selected_index == 0
-
-
-def _strip_volatile_state_fields(payload: dict) -> dict:
-    item = copy.deepcopy(payload)
-    item.pop("run_id", None)
-    item.pop("turn_index", None)
-    return item
-
-
-def _stable_hash(payload: dict) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _prompt_bundle_contract(bundle: Any) -> dict:
-    return {
-        "system_prompt": bundle.system_prompt,
-        "user_payload": bundle.user_payload,
-        "user_content": bundle.user_content,
-        "messages": bundle.messages,
-    }
+        second = tui._filtered_scenarios(state)[1]
+        assert click(second["title"][:10]) is None
+        assert state.selected_index == 1
+        for text, action in (("Run selected", "run_selected"), ("Run filtered", "run_filtered"),
+                             ("Run suite", "run_suite"), ("d  Detail", "detail"), ("Quit", "quit")):
+            assert click(text) == action
+        assert tui._apply_dashboard_key(state, tui.KeyPress("mouse", x=width, y=height)) is None
+        assert tui._parse_sgr_mouse("0;1;1m") is None

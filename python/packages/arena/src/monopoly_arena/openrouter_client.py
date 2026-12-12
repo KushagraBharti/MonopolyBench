@@ -5,9 +5,15 @@ import json
 import os
 import random
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import httpx
+
+from monopoly_telemetry.writer_jsonl import decode_json
+
+from .execution_policy import demo_enabled
+from .player_config import normalize_provider, normalize_reasoning
 
 
 @dataclass(slots=True)
@@ -23,6 +29,36 @@ class OpenRouterResult:
     call_id: str | None = None
 
 
+async def read_openrouter_metadata(
+    factory: Any, *, include_models: bool = True, timestamps: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fetch batch observations, closing only clients created for this lookup."""
+    client = factory() if callable(factory) else factory
+
+    async def snapshot(method_name: str) -> dict[str, Any]:
+        data: dict[str, Any] = {"schema_version": "v1", "source": f"openrouter_{method_name}"}
+        method = getattr(client, method_name, None)
+        if method is None:
+            data.update(status="unavailable", reason=f"client_has_no_{method_name}")
+        else:
+            result = await method()
+            data["status"] = "ok" if getattr(result, "ok", False) else "error"
+            for key in ("status_code", "request_id", "error", "error_type"):
+                data[key] = getattr(result, key, None)
+            data["data"] = getattr(result, "response_json", None)
+        if timestamps:
+            data["observed_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        return data
+
+    try:
+        models = await snapshot("get_models") if include_models else {}
+        return models, await snapshot("get_credits")
+    finally:
+        close = getattr(client, "aclose", None)
+        if callable(factory) and close is not None:
+            await close()
+
+
 class OpenRouterClient:
     def __init__(
         self,
@@ -36,16 +72,19 @@ class OpenRouterClient:
     ) -> None:
         self._api_key = api_key or os.getenv("OPENROUTER_API_KEY")
         self._base_url = base_url.rstrip("/")
-        if os.getenv("MB_TEST_MODE") == "1":
+        test_mode = os.getenv("MB_TEST_MODE") == "1"
+        if demo_enabled() and not test_mode:
+            raise ValueError("Demo mode requires the local mock gateway. Start the demo container.")
+        if test_mode:
             from urllib.parse import urlparse
             if urlparse(self._base_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
                 raise ValueError("Test mode refuses non-loopback OpenRouter hosts")
             self._api_key = "mock-only"
-        self._timeout_s = timeout_s
         self._max_retries = max_retries
         self._extra_headers = extra_headers or {}
         self._stream_callback = stream_callback
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(self._timeout_s))
+        # A host-level HTTP_PROXY must never receive a loopback demo request.
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(timeout_s), trust_env=not test_mode)
         self._rng = random.Random(0)
 
     def _backoff_delay(self, attempt: int) -> float:
@@ -75,24 +114,15 @@ class OpenRouterClient:
         if parallel_tool_calls is not None:
             payload["parallel_tool_calls"] = parallel_tool_calls
         if reasoning is not None:
-            payload["reasoning"] = _validate_reasoning_payload(reasoning)
+            payload["reasoning"] = normalize_reasoning(reasoning)
         if provider is not None:
-            payload["provider"] = _validate_provider_payload(provider)
+            payload["provider"] = normalize_provider(provider)
         if self._stream_callback is not None:
             payload["stream"] = True
         payload_text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
 
         if not self._api_key:
-            return OpenRouterResult(
-                ok=False,
-                status_code=None,
-                response_json=None,
-                error="OPENROUTER_API_KEY not set",
-                error_type="no_api_key",
-                request_id=None,
-                request_payload_raw=payload_text,
-                response_text=None,
-            )
+            return OpenRouterResult(False, None, None, "OPENROUTER_API_KEY not set", "no_api_key", None, payload_text)
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -100,190 +130,24 @@ class OpenRouterClient:
             **self._extra_headers,
         }
         url = f"{self._base_url}/chat/completions"
-        if self._stream_callback is not None:
-            return await self._create_streaming_chat_completion(
-                url=url,
-                headers=headers,
-                payload_text=payload_text,
-            )
-
-        last_error: OpenRouterResult | None = None
-        for attempt in range(self._max_retries + 1):
-            try:
-                response = await self._client.post(url, headers=headers, content=payload_text)
-                response_text = response.text
-                request_id = response.headers.get("x-request-id") or response.headers.get("openrouter-request-id")
-                if response.status_code >= 400:
-                    status_code = response.status_code
-                    if status_code == 429:
-                        error_type = "http_429"
-                        retryable = True
-                    elif 500 <= status_code < 600:
-                        error_type = "http_5xx"
-                        retryable = True
-                    else:
-                        error_type = "http_4xx"
-                        retryable = False
-                    if retryable and attempt < self._max_retries:
-                        await asyncio.sleep(self._backoff_delay(attempt))
-                        continue
-                    error_text = response_text.strip()
-                    return OpenRouterResult(
-                        ok=False,
-                        status_code=status_code,
-                        response_json=None,
-                        error=error_text or f"HTTP {status_code}",
-                        error_type=error_type,
-                        request_id=request_id,
-                        request_payload_raw=payload_text,
-                        response_text=response_text,
-                    )
-                try:
-                    data = response.json()
-                except json.JSONDecodeError:
-                    return OpenRouterResult(
-                        ok=False,
-                        status_code=response.status_code,
-                        response_json=None,
-                        error="Invalid JSON response from OpenRouter",
-                        error_type="invalid_json",
-                        request_id=request_id,
-                        request_payload_raw=payload_text,
-                        response_text=response_text,
-                    )
-                if request_id is None:
-                    request_id = data.get("id")
-                return OpenRouterResult(
-                    ok=True,
-                    status_code=response.status_code,
-                    response_json=data,
-                    error=None,
-                    error_type=None,
-                    request_id=request_id,
-                    request_payload_raw=payload_text,
-                    response_text=response_text,
-                )
-            except (httpx.TimeoutException, httpx.RequestError) as exc:
-                last_error = OpenRouterResult(
-                    ok=False,
-                    status_code=None,
-                    response_json=None,
-                    error=str(exc),
-                    error_type="network_error",
-                    request_id=None,
-                    request_payload_raw=payload_text,
-                    response_text=None,
-                )
-                if attempt < self._max_retries:
-                    await asyncio.sleep(self._backoff_delay(attempt))
-                    continue
-                return last_error
-
-        return last_error or OpenRouterResult(
-            ok=False,
-            status_code=None,
-            response_json=None,
-            error="OpenRouter request failed",
-            error_type="unknown",
-            request_id=None,
-            request_payload_raw=payload_text,
-            response_text=None,
-        )
-
-    async def _create_streaming_chat_completion(
-        self,
-        *,
-        url: str,
-        headers: dict[str, str],
-        payload_text: str,
-    ) -> OpenRouterResult:
-        last_error: OpenRouterResult | None = None
         for attempt in range(self._max_retries + 1):
             try:
                 async with self._client.stream("POST", url, headers=headers, content=payload_text) as response:
-                    request_id = response.headers.get("x-request-id") or response.headers.get("openrouter-request-id")
-                    if response.status_code >= 400:
-                        response_text = await response.aread()
-                        text = response_text.decode("utf-8", errors="replace")
-                        if response.status_code == 429:
-                            error_type = "http_429"
-                            retryable = True
-                        elif 500 <= response.status_code < 600:
-                            error_type = "http_5xx"
-                            retryable = True
-                        else:
-                            error_type = "http_4xx"
-                            retryable = False
-                        if retryable and attempt < self._max_retries:
-                            await asyncio.sleep(self._backoff_delay(attempt))
-                            continue
-                        return OpenRouterResult(
-                            ok=False,
-                            status_code=response.status_code,
-                            response_json=None,
-                            error=text.strip() or f"HTTP {response.status_code}",
-                            error_type=error_type,
-                            request_id=request_id,
-                            request_payload_raw=payload_text,
-                            response_text=text,
-                        )
-                    stream = _StreamingCompletionAccumulator(request_id=request_id)
-                    raw_chunks: list[str] = []
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line.removeprefix("data:").strip()
-                        if not data:
-                            continue
-                        if data == "[DONE]":
-                            break
-                        raw_chunks.append(data)
-                        try:
-                            chunk = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        events = stream.apply_chunk(chunk)
-                        if not events and chunk.get("choices"):
-                            events = [{"type": "raw_delta", "text": json.dumps(chunk.get("choices", [{}])[0].get("delta", {}), ensure_ascii=True)}]
-                        for event in events:
-                            await self._emit_stream_event(event)
-                    response_json = stream.to_response_json()
-                    return OpenRouterResult(
-                        ok=True,
-                        status_code=response.status_code,
-                        response_json=response_json,
-                        error=None,
-                        error_type=None,
-                        request_id=request_id or response_json.get("id"),
-                        request_payload_raw=payload_text,
-                        response_text="\n".join(raw_chunks),
-                    )
-            except (httpx.TimeoutException, httpx.RequestError) as exc:
-                last_error = OpenRouterResult(
-                    ok=False,
-                    status_code=None,
-                    response_json=None,
-                    error=str(exc),
-                    error_type="network_error",
-                    request_id=None,
-                    request_payload_raw=payload_text,
-                    response_text=None,
-                )
-                if attempt < self._max_retries:
-                    await asyncio.sleep(self._backoff_delay(attempt))
-                    continue
-                return last_error
+                    if self._stream_callback is not None and response.status_code < 400:
+                        result = await _read_stream(response, payload_text, self._stream_callback)
+                    else:
+                        await response.aread()
+                        result = _json_result(response, payload_text)
+            except httpx.RequestError as exc:
+                result = OpenRouterResult(False, None, None, str(exc), "network_error", None, payload_text)
 
-        return last_error or OpenRouterResult(
-            ok=False,
-            status_code=None,
-            response_json=None,
-            error="OpenRouter streaming request failed",
-            error_type="unknown",
-            request_id=None,
-            request_payload_raw=payload_text,
-            response_text=None,
-        )
+            # A 200 with a provider error may have been billed. Never repeat it here.
+            if attempt == self._max_retries or (
+                result.status_code is not None and result.error_type not in {"http_429", "http_5xx"}
+            ):
+                return result
+            await asyncio.sleep(self._backoff_delay(attempt))
+        return OpenRouterResult(False, None, None, "OpenRouter request failed", "unknown", None, payload_text)
 
     async def get_models(self) -> OpenRouterResult:
         return await self._get_json(path="/models", auth_required=False)
@@ -306,117 +170,119 @@ class OpenRouterClient:
         params: dict[str, str] | None = None,
     ) -> OpenRouterResult:
         if auth_required and not self._api_key:
-            return OpenRouterResult(
-                ok=False,
-                status_code=None,
-                response_json=None,
-                error="OPENROUTER_API_KEY not set",
-                error_type="no_api_key",
-                request_id=None,
-                request_payload_raw=None,
-                response_text=None,
-            )
+            return OpenRouterResult(False, None, None, "OPENROUTER_API_KEY not set", "no_api_key", None)
         headers = {**self._extra_headers}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
-        url = f"{self._base_url}{path}"
         try:
-            response = await self._client.get(url, headers=headers, params=params)
-        except (httpx.TimeoutException, httpx.RequestError) as exc:
-            return OpenRouterResult(
-                ok=False,
-                status_code=None,
-                response_json=None,
-                error=str(exc),
-                error_type="network_error",
-                request_id=None,
-                request_payload_raw=None,
-                response_text=None,
-            )
-        response_text = response.text
-        request_id = response.headers.get("x-request-id") or response.headers.get("openrouter-request-id")
-        if response.status_code >= 400:
-            return OpenRouterResult(
-                ok=False,
-                status_code=response.status_code,
-                response_json=None,
-                error=response_text.strip() or f"HTTP {response.status_code}",
-                error_type=_http_error_type(response.status_code),
-                request_id=request_id,
-                request_payload_raw=None,
-                response_text=response_text,
-            )
-        try:
-            data = response.json()
-        except json.JSONDecodeError:
-            return OpenRouterResult(
-                ok=False,
-                status_code=response.status_code,
-                response_json=None,
-                error="Invalid JSON response from OpenRouter",
-                error_type="invalid_json",
-                request_id=request_id,
-                request_payload_raw=None,
-                response_text=response_text,
-            )
-        return OpenRouterResult(
-            ok=True,
-            status_code=response.status_code,
-            response_json=data,
-            error=None,
-            error_type=None,
-            request_id=request_id,
-            request_payload_raw=None,
-            response_text=response_text,
-        )
-
-    async def _emit_stream_event(self, event: dict[str, Any]) -> None:
-        if self._stream_callback is not None:
-            await self._stream_callback(event)
+            response = await self._client.get(f"{self._base_url}{path}", headers=headers, params=params)
+        except httpx.RequestError as exc:
+            return OpenRouterResult(False, None, None, str(exc), "network_error", None)
+        return _json_result(response)
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
 
-def _validate_reasoning_payload(reasoning: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(reasoning, dict):
-        raise ValueError("OpenRouter reasoning must be an object.")
-    allowed_keys = {"effort"}
-    extra_keys = sorted(str(key) for key in reasoning if key not in allowed_keys)
-    if extra_keys:
-        raise ValueError(
-            "OpenRouter reasoning config supports effort only; token budget controls are not allowed: "
-            + ", ".join(extra_keys)
-        )
-    effort = reasoning.get("effort")
-    if effort not in {"low", "medium", "high"}:
-        raise ValueError("OpenRouter reasoning.effort must be one of: low, medium, high.")
-    return {"effort": effort}
+def _request_id(response: httpx.Response) -> str | None:
+    return response.headers.get("x-request-id") or response.headers.get("openrouter-request-id")
 
 
-def _validate_provider_payload(provider: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(provider, dict):
-        raise ValueError("OpenRouter provider must be an object.")
-    allowed_keys = {"only", "order", "allow_fallbacks", "require_parameters"}
-    extra_keys = sorted(str(key) for key in provider if key not in allowed_keys)
-    if extra_keys:
-        raise ValueError(f"OpenRouter provider supports only routing controls: {', '.join(extra_keys)}.")
-    payload: dict[str, Any] = {}
-    for key in ("only", "order"):
-        value = provider.get(key)
-        if value is None:
+def _provider_error(body: dict[str, Any]) -> str | None:
+    """A valid tool can precede a provider failure, even on HTTP 200."""
+    choices = body.get("choices")
+    for item in (body, *choices) if isinstance(choices, list) else (body,):
+        if not isinstance(item, dict):
             continue
-        if not isinstance(value, list) or not value or not all(isinstance(item, str) and item for item in value):
-            raise ValueError(f"OpenRouter provider.{key} must be a non-empty string list.")
-        payload[key] = list(value)
-    for key in ("allow_fallbacks", "require_parameters"):
-        value = provider.get(key)
-        if value is None:
-            continue
-        if not isinstance(value, bool):
-            raise ValueError(f"OpenRouter provider.{key} must be a boolean.")
-        payload[key] = value
-    return payload
+        error = item.get("error")
+        if error or isinstance(error, dict):
+            return str(error)
+        if item.get("finish_reason") == "error" or item.get("native_finish_reason") == "error":
+            return "OpenRouter reported a failed completion"
+    return None
+
+
+def _json_result(response: httpx.Response, payload: str | None = None) -> OpenRouterResult:
+    status = response.status_code
+    request_id = _request_id(response)
+    error: str | None
+    error_type: str | None
+    try:
+        data = decode_json(response.content)
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        data = None
+
+    if status >= 400:
+        error = response.text.strip() or f"HTTP {status}"
+        error_type = _http_error_type(status)
+    elif data is None:
+        error = "Invalid JSON response from OpenRouter"
+        error_type = "invalid_json"
+    else:
+        if payload is not None and request_id is None:
+            request_id = data.get("id")
+        error = _provider_error(data)
+        error_type = "network_error" if error else None
+    return OpenRouterResult(error is None, status, data, error, error_type, request_id, payload, response.text)
+
+
+async def _stream_data(response: httpx.Response) -> AsyncIterator[str]:
+    # An upstream error can arrive as one JSON document before SSE starts.
+    if response.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/json":
+        await response.aread()
+        yield response.text
+        return
+    async for line in response.aiter_lines():
+        if line.startswith("data:"):
+            data = line.removeprefix("data:").strip()
+            if data:
+                yield data
+
+
+async def _read_stream(
+    response: httpx.Response,
+    payload: str,
+    callback: Callable[[dict[str, Any]], Awaitable[None]],
+) -> OpenRouterResult:
+    stream = _StreamingCompletionAccumulator()
+    raw_chunks: list[str] = []
+    status: int | None = response.status_code
+    finished = False
+    try:
+        async for data in _stream_data(response):
+            if data == "[DONE]":
+                finished = True
+                break
+            raw_chunks.append(data)
+            try:
+                chunk = decode_json(data)
+            except (ValueError, RecursionError):
+                chunk = None
+            if not isinstance(chunk, dict):
+                stream.malformed = True
+                continue
+            for event in stream.apply_chunk(chunk):
+                await callback(event)
+    except httpx.RequestError as exc:
+        if not raw_chunks:
+            status = None
+        stream.error = stream.error or str(exc)
+
+    body = stream.to_response_json()
+    error = error_type = None
+    if not finished or stream.error:
+        error = stream.error or "OpenRouter stream interrupted"
+        error_type = "network_error"
+    elif stream.malformed and not is_provider_refusal(body):
+        error = "Invalid JSON response from OpenRouter"
+        error_type = "invalid_json"
+    if error:
+        # Keep provider usage and the original chunks, never expose a partial action.
+        del body["choices"]
+    return OpenRouterResult(error is None, status, body, error, error_type,
+                            _request_id(response) or body.get("id"), payload, "\n".join(raw_chunks))
 
 
 def _http_error_type(status_code: int) -> str:
@@ -434,19 +300,26 @@ def is_provider_refusal(response: dict[str, Any]) -> bool:
     details = response.get("stop_details")
     if isinstance(details, dict) and details.get("type") == "refusal":
         return True
-    for choice in response.get("choices") or []:
-        if (choice.get("finish_reason") in {"content_filter", "refusal"}
+    choices = response.get("choices")
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        if (choice.get("finish_reason") in ("content_filter", "refusal")
                 or choice.get("native_finish_reason") == "refusal"):
             return True
         message = choice.get("message") or choice.get("delta") or {}
-        if message.get("refusal"):
+        if isinstance(message, dict) and message.get("refusal"):
             return True
     return False
 
 
 class _StreamingCompletionAccumulator:
-    def __init__(self, *, request_id: str | None) -> None:
-        self._id = request_id
+    def __init__(self) -> None:
+        # HTTP request IDs and provider generation IDs have different lifetimes.
+        self._id: str | None = None
+        self._metadata: dict[str, Any] = {}
         self._model: str | None = None
         self._created: int | None = None
         self._content_parts: list[str] = []
@@ -456,7 +329,8 @@ class _StreamingCompletionAccumulator:
         self._native_finish_reason: str | None = None
         self._refusal_parts: list[str] = []
         self._refused = False
-        self._stop_metadata: dict[str, Any] = {}
+        self.error: str | None = None
+        self.malformed = False
 
     def apply_chunk(self, chunk: dict[str, Any]) -> list[dict[str, Any]]:
         if self._id is None:
@@ -466,12 +340,25 @@ class _StreamingCompletionAccumulator:
         if self._created is None:
             self._created = chunk.get("created")
         events: list[dict[str, Any]] = []
+        self.error = self.error or _provider_error(chunk)
         self._refused = self._refused or is_provider_refusal(chunk)
-        for key in ("stop_reason", "stop_details"):
+        # Usage-only chunks can arrive after the last choice and before [DONE].
+        for key in ("stop_reason", "stop_details", "usage", "provider", "generation_id", "openrouter_metadata", "error"):
             if chunk.get(key) is not None:
-                self._stop_metadata[key] = chunk[key]
-        choice = (chunk.get("choices") or [{}])[0]
-        delta = choice.get("delta") or {}
+                self._metadata[key] = chunk[key]
+        choices = chunk.get("choices")
+        if choices is None or choices == []:
+            return events
+        if not isinstance(choices, list) or not isinstance(choices[0], dict):
+            self.malformed = True
+            return events
+        choice = choices[0]
+        delta = choice.get("delta")
+        if delta is None:
+            delta = {}
+        if not isinstance(delta, dict):
+            self.malformed = True
+            return events
         if choice.get("finish_reason") is not None:
             self._finish_reason = choice.get("finish_reason")
         if choice.get("native_finish_reason") is not None:
@@ -487,32 +374,56 @@ class _StreamingCompletionAccumulator:
         if isinstance(content, str) and content:
             self._content_parts.append(content)
             events.append({"type": "content_delta", "text": content})
-        for item in delta.get("tool_calls") or []:
+        tools = delta.get("tool_calls")
+        if tools is not None and not isinstance(tools, list):
+            self.malformed = True
+            return events
+        for item in tools or []:
             if not isinstance(item, dict):
+                self.malformed = True
                 continue
-            index = int(item.get("index") or 0)
-            current = self._tool_calls.setdefault(
-                index,
-                {
-                    "id": item.get("id") or f"tool_call_{index}",
-                    "type": item.get("type") or "function",
-                    "function": {"name": "", "arguments": ""},
-                },
-            )
+            index = item.get("index")
+            if index is None:
+                index = 0
+            if isinstance(index, str):
+                try:
+                    index = int(index)
+                except ValueError:
+                    self.malformed = True
+                    continue
+            if type(index) is not int or index < 0:
+                self.malformed = True
+                continue
+            current = self._tool_calls.get(index)
+            if current is None:
+                current = {"id": f"tool_call_{index}", "type": "function", "name": [], "arguments": []}
+                self._tool_calls[index] = current
             if item.get("id"):
                 current["id"] = item["id"]
             if item.get("type"):
                 current["type"] = item["type"]
-            function_delta = item.get("function") or {}
-            function = current.setdefault("function", {"name": "", "arguments": ""})
-            name = function_delta.get("name")
-            if isinstance(name, str) and name:
-                function["name"] = f"{function.get('name', '')}{name}"
-                events.append({"type": "tool_name_delta", "text": name})
-            arguments = function_delta.get("arguments")
-            if isinstance(arguments, str) and arguments:
-                function["arguments"] = f"{function.get('arguments', '')}{arguments}"
-                events.append({"type": "tool_arguments_delta", "text": arguments})
+            function_delta = item.get("function")
+            if not isinstance(function_delta, dict):
+                if function_delta is not None:
+                    self.malformed = True
+                continue
+            for key in ("name", "arguments"):
+                part = function_delta.get(key)
+                if part is not None and not isinstance(part, str):
+                    self.malformed = True
+                elif part:
+                    current[key].append(part)
+                    events.append({"type": f"tool_{key}_delta", "text": part})
+        if not events:
+            # The dashboard renders raw_delta literally. Keep provider extensions
+            # while omitting framing-only deltas from the live display.
+            for key, value in delta.items():
+                if key == "role" and value == "assistant":
+                    continue
+                if key in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls") and value in (None, "", []):
+                    continue
+                events.append({"type": "raw_delta", "text": json.dumps(delta, ensure_ascii=True)})
+                break
         return events
 
     def to_response_json(self) -> dict[str, Any]:
@@ -524,7 +435,12 @@ class _StreamingCompletionAccumulator:
         if reasoning:
             message["reasoning"] = reasoning
         if self._tool_calls:
-            message["tool_calls"] = [self._tool_calls[index] for index in sorted(self._tool_calls)]
+            message["tool_calls"] = [
+                {"id": call["id"], "type": call["type"], "function": {
+                    "name": "".join(call["name"]), "arguments": "".join(call["arguments"]),
+                }}
+                for _, call in sorted(self._tool_calls.items())
+            ]
         if self._refusal_parts:
             message["refusal"] = "".join(self._refusal_parts)
         choice: dict[str, Any] = {
@@ -540,5 +456,5 @@ class _StreamingCompletionAccumulator:
             "created": self._created,
             "model": self._model,
             "choices": [choice],
-            **self._stop_metadata,
+            **self._metadata,
         }

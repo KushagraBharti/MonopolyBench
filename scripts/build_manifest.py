@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 
-INPUTS = ("python", "frontend", "contracts", "campaigns", "scripts", "deploy", ".dockerignore", "compose.yaml")
+INPUTS = ("python", "frontend", "contracts", "campaigns", "scripts", "deploy", ".dockerignore", "compose.yaml", "railway.json")
 EXCLUDE = {".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", ".git"}
 
 
@@ -21,7 +21,9 @@ def source_digest(root: Path) -> str:
         elif path.is_dir():
             for directory, dirs, files in os.walk(path):
                 dirs[:] = sorted(d for d in dirs if d not in EXCLUDE and not d.startswith(".env") and not d.endswith(".egg-info"))
-                paths.extend(Path(directory) / f for f in files if not f.startswith(".env") and not f.endswith((".pyc", ".pyo", ".zip", ".mp4")))
+                paths.extend(Path(directory) / f for f in files
+                             if f != ".DS_Store" and not f.startswith(".env")
+                             and not f.endswith((".pyc", ".pyo", ".zip", ".mp4")))
     digest = hashlib.sha256()
     for path in sorted(paths):
         digest.update(path.relative_to(root).as_posix().encode() + b"\0")
@@ -41,7 +43,7 @@ def build_manifest(root: Path, git_sha: str = "") -> dict:
                 git_sha = candidate.get("git_sha", "")
         except (ValueError, AttributeError):
             pass
-    if not isinstance(git_sha, str) or git_sha and not re.fullmatch(r"[a-fA-F0-9]{40,64}", git_sha):
+    if not isinstance(git_sha, str) or len(git_sha) not in {40, 64} or not re.fullmatch(r"[a-fA-F0-9]+", git_sha):
         git_sha = ""
     return {"git_sha": git_sha or "source:" + fingerprint,
             "image_digest": "source:" + fingerprint,

@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import json
-import math
+import sqlite3
 from typing import Any, Literal, TypedDict
 
-from monopoly_telemetry.execution_cost import execution_cost
+from monopoly_telemetry.execution_cost import execution_cost, reported_amount
 
 from .execution_policy import OperationalPause
 from .job_store import JobStore
@@ -30,29 +30,32 @@ def _limit(config_json: str) -> float | None:
     value = json.loads(config_json).get("cost_budget")
     if value is None:
         return None
-    try:
-        valid = type(value) in {int, float} and math.isfinite(value) and value > 0
-    except OverflowError:
-        valid = False
-    if not valid:
+    limit = reported_amount(value)
+    if not limit:
         raise ValueError("cost_budget must be a positive finite USD amount")
-    return float(value)
+    return limit
 
 
 def _scope(scope: Literal["job", "campaign"], limit: float,
-           calls: list[dict[str, Any]]) -> BudgetScope:
-    settled = [call for call in calls if call["state"] != "intent"]
-    # Malformed ledger amounts are unaccounted, never usable reported charges.
-    accounted = [call for call in settled if type(call["total_cost"]) in {int, float}
-                 and math.isfinite(call["total_cost"]) and call["total_cost"] >= 0]
-    return {"scope": scope, "limit": limit,
-            "known_total": execution_cost(accounted)["known_total"],
-            "unaccounted_calls": len(settled) - sum(call["cost_status"] == "known" for call in accounted),
-            "in_flight_calls": len(calls) - len(settled)}
+           calls: list[sqlite3.Row]) -> BudgetScope:
+    amounts = []
+    in_flight = missing = 0
+    for call in calls:
+        if call["state"] == "intent":
+            in_flight += 1
+            continue
+        amount = reported_amount(call["total_cost"])
+        if amount is not None:
+            amounts.append(amount)
+        if amount is None or call["cost_status"] != "known":
+            missing += 1
+    return {"scope": scope, "limit": limit, "known_total": sum(amounts),
+            "unaccounted_calls": missing, "in_flight_calls": in_flight}
 
 
-_JOB_CALLS = "SELECT * FROM calls WHERE job_id=? ORDER BY rowid"
-_CAMPAIGN_CALLS = ("SELECT calls.* FROM calls JOIN jobs ON jobs.job_id=calls.job_id "
+_BUDGET_COLUMNS = "calls.job_id, calls.state, calls.total_cost, calls.cost_status"
+_JOB_CALLS = f"SELECT {_BUDGET_COLUMNS} FROM calls WHERE job_id=? ORDER BY rowid"
+_CAMPAIGN_CALLS = (f"SELECT {_BUDGET_COLUMNS} FROM calls JOIN jobs ON jobs.job_id=calls.job_id "
                    "WHERE jobs.campaign_id=? ORDER BY calls.rowid")
 
 
@@ -90,57 +93,98 @@ def budget_status(store: JobStore, job_id: str) -> BudgetStatus:
             raise KeyError(job_id)
         limit = _limit(job["config_json"])
         if limit is not None:
-            calls = [dict(row) for row in db.execute(_JOB_CALLS, (job_id,))]
+            calls = db.execute(_JOB_CALLS, (job_id,)).fetchall()
             scopes.append(_scope("job", limit, calls))
         if job["campaign_id"] is not None:
             campaign = db.execute("SELECT config_json FROM campaigns WHERE campaign_id=?", (job["campaign_id"],)).fetchone()
             limit = _limit(campaign["config_json"]) if campaign else None
             if limit is not None:
-                calls = [dict(row) for row in db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],))]
+                calls = db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],)).fetchall()
                 scopes.append(_scope("campaign", limit, calls))
     return _decide(scopes)
 
 
-def campaign_budget_statuses(store: JobStore, campaign_id: str) -> dict[str, BudgetStatus]:
-    """Return budget_status for every job attached to a campaign from one snapshot.
+_COST_COLUMNS = "calls.is_byok, calls.usage_cost, calls.upstream_cost, calls.total_cost, calls.cost_status"
 
-    Each value equals budget_status(store, job_id) taken at the same instant,
-    but the campaign-wide ledger is read once instead of once per job. Keys
-    follow job insertion order. A job whose own cost_budget is invalid is
-    omitted so callers fall back to budget_status and surface its ValueError;
-    an invalid campaign limit raises ValueError as budget_status would. This is
-    a request-local read for responses only, never cached: workers and
-    admission keep calling budget_status/check_budget for a fresh decision.
+
+def account_cost(db: sqlite3.Connection) -> dict[str, Any]:
+    """The same totals as a full ledger export, without model and transport metadata."""
+    return execution_cost(db.execute(f"SELECT {_COST_COLUMNS} FROM calls ORDER BY rowid"))
+
+
+def read_job_spending(
+    db: sqlite3.Connection, jobs: list[dict[str, Any]], *, include_costs: bool = True,
+) -> tuple[dict[str, BudgetStatus], dict[str, dict[str, Any]]]:
+    """Read one ordered ledger for the current response, never for worker admission.
+
+    Include every sibling (even archived reruns and jobs outside this page) in a
+    capped campaign. Per-job totals and limits refer only to that job's calls.
     """
-    with store.connect() as db:
-        db.execute("BEGIN")
-        jobs = db.execute("SELECT job_id,config_json FROM jobs WHERE campaign_id=? ORDER BY rowid", (campaign_id,)).fetchall()
-        if not jobs:
-            return {}
-        campaign = db.execute("SELECT config_json FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
-        campaign_limit = _limit(campaign["config_json"]) if campaign else None
-        job_limits: dict[str, float | None] = {}
-        for job in jobs:
-            try:
-                job_limits[job["job_id"]] = _limit(job["config_json"])
-            except ValueError:
-                pass
-        calls: list[dict[str, Any]] = []
-        if campaign_limit is not None or any(limit is not None for limit in job_limits.values()):
-            calls = [dict(row) for row in db.execute(_CAMPAIGN_CALLS, (campaign_id,))]
-    by_job: dict[str, list[dict[str, Any]]] = {job_id: [] for job_id in job_limits}
-    for call in calls:
-        by_job.setdefault(call["job_id"], []).append(call)
-    shared = _scope("campaign", campaign_limit, calls) if campaign_limit is not None else None
-    statuses: dict[str, BudgetStatus] = {}
-    for job_id, limit in job_limits.items():
+    limits: dict[str, float | None] = {}
+    for job in jobs:
+        try:
+            limits[job["job_id"]] = _limit(job["config_json"])
+        except ValueError:
+            # A bad limit on a different job must not invalidate a bulk
+            # readiness check. Its caller falls back to budget_status.
+            if include_costs:
+                raise
+    campaign_ids = list(dict.fromkeys(job["campaign_id"] for job in jobs if job["campaign_id"] is not None))
+    capped: dict[str, float] = {}
+    if campaign_ids:
+        marks = ",".join("?" for _ in campaign_ids)
+        for row in db.execute(f"SELECT campaign_id,config_json FROM campaigns WHERE campaign_id IN ({marks})", campaign_ids):
+            limit = _limit(row["config_json"])
+            if limit is not None:
+                capped[row["campaign_id"]] = limit
+
+    by_job: dict[str, list[sqlite3.Row]] = {
+        key: [] for key, limit in limits.items() if include_costs or limit is not None
+    }
+    # Read only the columns used by this consumer. Preserve rowid order across
+    # jobs so a page or a rerun cannot change the rounding at the threshold.
+    by_campaign: dict[str, list[sqlite3.Row]] = {key: [] for key in capped}
+    members: dict[str, str] = {}
+    if capped:
+        marks = ",".join("?" for _ in capped)
+        members = dict(db.execute(f"SELECT job_id,campaign_id FROM jobs WHERE campaign_id IN ({marks})", list(capped)))
+    ids = list(dict.fromkeys((*by_job, *members)))
+    if ids:
+        columns = f"calls.job_id, calls.state, {_COST_COLUMNS}" if include_costs else _BUDGET_COLUMNS
+        marks = ",".join("?" for _ in ids)
+        for call in db.execute(f"SELECT {columns} FROM calls WHERE job_id IN ({marks}) ORDER BY rowid", ids):
+            key = call["job_id"]
+            if key in by_job:
+                by_job[key].append(call)
+            if key in members:
+                by_campaign[members[key]].append(call)
+    shared = {key: _scope("campaign", limit, by_campaign[key]) for key, limit in capped.items()}
+    statuses = {}
+    costs = {}
+    for job in jobs:
+        job_id = job["job_id"]
+        if job_id not in limits:
+            continue
         scopes: list[BudgetScope] = []
+        limit = limits[job_id]
         if limit is not None:
             scopes.append(_scope("job", limit, by_job[job_id]))
-        if shared is not None:
-            scopes.append(shared.copy())
+        if job["campaign_id"] in shared:
+            scopes.append(shared[job["campaign_id"]].copy())
         statuses[job_id] = _decide(scopes)
-    return statuses
+        if include_costs:
+            costs[job_id] = execution_cost(by_job[job_id])
+    return statuses, costs
+
+
+def campaign_budget_statuses(store: JobStore, campaign_id: str) -> dict[str, BudgetStatus]:
+    """All attached jobs in insertion order. An invalid job requires a fresh single read."""
+    with store.connect() as db:
+        db.execute("BEGIN")
+        jobs = [dict(row) for row in db.execute(
+            "SELECT job_id,config_json,campaign_id FROM jobs WHERE campaign_id=? ORDER BY rowid", (campaign_id,)
+        )]
+        return read_job_spending(db, jobs, include_costs=False)[0]
 
 
 def check_budget(store: JobStore, job_id: str) -> None:

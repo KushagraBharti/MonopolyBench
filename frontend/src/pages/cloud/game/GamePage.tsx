@@ -33,7 +33,7 @@ function GameActions({ job, onChanged, onError }: { job: CloudJob; onChanged: (j
 /** Full-screen game table: board in the middle, seats and feeds beside it, research in a drawer. */
 export function GamePage() {
   const id = window.location.pathname.split('/')[2]
-  const { data, error, replace } = usePoll<CloudJob>(`/jobs/${id}`)
+  const { data, error, replace, refresh } = usePoll<CloudJob>(`/jobs/${id}`)
   // usePoll can briefly hold another job's data; never render it under this id.
   const job = data?.job_id === id ? data : null
   const { connection, error: liveError, historyLimited, eventsSynchronized } = useJobLive(id, job)
@@ -89,6 +89,11 @@ export function GamePage() {
   const turnHolder = job && snapshot && isActiveStatus(job.status) && job.status !== 'queued' && !gameOver ? snapshot.active_player_id : null
   const winnerId = job && (job.status === 'completed' || job.status === 'finalizing') ? job.outcome?.winner_player_id ?? null : null
   const terminal = job ? TERMINAL.has(job.status) : false
+  // A first committed move can arrive well before the next five-second poll.
+  const queuedWithMoves = job?.status === 'queued' && events.length > 0
+  useEffect(() => {
+    if (queuedWithMoves) refresh()
+  }, [queuedWithMoves, refresh])
 
   const notices: { text: string; tone: 'warn' | 'idle' | 'bad' }[] = []
   if (error) notices.push({ text: error, tone: 'bad' })
@@ -96,7 +101,10 @@ export function GamePage() {
   if (actionError) notices.push({ text: actionError, tone: 'bad' })
   if (job?.status === 'paused' && job.pause_reason) notices.push({ text: `Paused: ${reasonLabel(job.pause_reason)}.`, tone: 'warn' })
   if (job?.slow && job.status === 'running') notices.push({ text: 'Slow: no move in over 5 minutes.', tone: 'warn' })
-  if (job?.snapshot_kind === 'initial_preview' && !events.length) notices.push({ text: 'Starting board. The first saved move appears when the game begins.', tone: 'idle' })
+  if (job?.snapshot_kind === 'initial_preview' && !events.length) notices.push({
+    text: terminal ? 'No moves were saved. This is the starting board.' : 'Starting board. The first saved move appears when the game begins.',
+    tone: 'idle',
+  })
   if (job && terminal && job.export_status !== 'ready') notices.push({ text: downloadWait(job) ?? '', tone: exportFailed(job) ? 'bad' : 'idle' })
 
   // Everything behind an open drawer or inspector is inert so focus and screen readers stay in the modal.
@@ -111,7 +119,7 @@ export function GamePage() {
         <h1>{title}</h1>
         {job ? <StatusPill label={statusLabel} tone={statusTone} /> : null}
         {snapshot ? <span className="mbg-turn">Turn {snapshot.turn_index}</span> : null}
-        <span className="mbg-conn" data-state={connection} role="status">{CONNECTION_TEXT[connection]}</span>
+        {!terminal || connection !== 'live' ? <span className="mbg-conn" data-state={connection} role="status">{CONNECTION_TEXT[connection]}</span> : null}
       </div>
       <div className="mbg-bar-actions">
         {job?.export_status === 'ready' ? <a className="cb-btn cb-btn-secondary" href={`${CLOUD_API}/jobs/${job.job_id}/export`}>Download game</a> : null}
@@ -124,7 +132,7 @@ export function GamePage() {
     <main className="mbg-main" inert={backdropInert} data-stopped={job?.status === 'cancelled' || job?.status === 'failed' || undefined}>
       <section className="mbg-players" aria-labelledby="mbg-players-title">
         <h2 id="mbg-players-title" className="mbg-h">Players</h2>
-        <PlayerLineup seats={seats} snapshot={snapshot} turnPlayerId={turnHolder} turnLabel={job?.status === 'running' ? 'Turn' : 'Turn holder'} winnerId={winnerId} />
+        <PlayerLineup seats={seats} turnPlayerId={turnHolder} turnLabel={job?.status === 'running' ? 'Turn' : 'Turn holder'} winnerId={winnerId} />
       </section>
 
       <section className="mbg-board-area" id="mbg-board" aria-label="Board">
@@ -156,6 +164,6 @@ export function GamePage() {
     </main>
 
     {job ? <ResearchDrawer job={job} snapshot={snapshot} seats={seats} open={drawerOpen} tab={drawerTab} onTab={setDrawerTab} onClose={closeDrawer} /> : null}
-    <Inspector showLauncher={false} jobId={job?.job_id} />
+    {inspectorOpen && <Inspector jobId={job?.job_id} />}
   </div>
 }

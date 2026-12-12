@@ -4,6 +4,7 @@ from collections import deque
 import hashlib
 import hmac
 import os
+import re
 import time
 from urllib.parse import urlparse
 
@@ -67,7 +68,12 @@ class Auth:
             if origin and urlparse(origin).netloc != request.headers.get("host"):
                 return JSONResponse({"detail": "Cross-origin mutation refused"}, status_code=403)
         response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store"
+        # Only successful, content-hashed Vite bundles outlive this page.
+        bundle = response.status_code == 200 and re.fullmatch(r"/assets/[\w.-]+-[\w-]{8}\.(js|css)", path)
+        if bundle:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers.setdefault("Cache-Control", "no-store")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         return response

@@ -1,21 +1,26 @@
-import { BatchDashboardPage } from '@/pages/BatchDashboardPage'
 import { LiveBenchPage } from '@/pages/LiveBenchPage'
-import { MicroDashboardPage } from '@/pages/MicroDashboardPage'
-import { MicroSuitePage } from '@/pages/MicroSuitePage'
-import { ModelDetailPage } from '@/pages/ModelDetailPage'
-import { ResearchArtifactsPage } from '@/pages/ResearchArtifactsPage'
-import { ReplayReviewPage } from '@/pages/ReplayReviewPage'
-import { RunsPage } from '@/pages/RunsPage'
 import { GamesPage, LoginPage, GamePage, TestsPage } from '@/pages/CloudPages'
 import { CampaignsRoute } from '@/pages/cloud/CampaignPages'
 import { CreateCampaignPage } from '@/pages/cloud/CreateCampaignPage'
 import { NewGamePage } from '@/pages/cloud/NewGamePage'
 import { DashboardPage } from '@/pages/cloud/DashboardPage'
 import { ExportsPage } from '@/pages/cloud/ExportsPage'
+import { readOnlyCloud } from '@/net/ws'
 
-function App() {
+const missingPage = <main className="p-6">
+  <h1 className="text-xl font-black">Page not found</h1>
+  <a className="bench-link mt-4" href="/">Return to MonopolyBench</a>
+</main>
+
+// Resolve before mounting so direct visits don't stall on a Suspense fallback.
+export async function resolvePage() {
+  const path = window.location.pathname.replace(/\/+$/, '') || '/'
+  try {
+    decodeURI(path)
+  } catch {
+    return missingPage
+  }
   if (import.meta.env.VITE_MB_MODE === 'cloud') {
-    const path = window.location.pathname.replace(/(.)\/+$/, '$1')
     if (path === '/login') return <LoginPage />
     if (path === '/' || path === '/dashboard') {
       // Old bookmarks filtered games on the root page; keep them working under Games.
@@ -26,39 +31,48 @@ function App() {
       }
       return <DashboardPage />
     }
-    if (path === '/games') return <GamesPage />
+    if (path === '/games' || (path === '/live' && readOnlyCloud)) return <GamesPage />
     if (path === '/games/new') return <NewGamePage />
-    if (path.startsWith('/games/')) return <GamePage />
+    if (/^\/games\/[^/]+$/.test(path)) return <GamePage />
     if (path === '/tests') return <TestsPage />
     if (path === '/tests/new') return <NewGamePage mode="smoke" />
     if (path === '/exports') return <ExportsPage />
     if (path === '/campaigns/new') return <CreateCampaignPage />
-    if (path === '/campaigns' || path.startsWith('/campaigns/')) return <CampaignsRoute />
+    if (path === '/campaigns' || /^\/campaigns\/[^/]+$/.test(path)) return <CampaignsRoute />
   }
-  if (window.location.pathname.startsWith('/runs/') && (
-    window.location.pathname.endsWith('/replay') || window.location.pathname.endsWith('/review')
-  )) {
+  if (path.startsWith('/runs/') && (path.endsWith('/replay') || path.endsWith('/review'))) {
+    const { ReplayReviewPage } = await import('@/pages/ReplayReviewPage')
     return <ReplayReviewPage />
   }
-  if (window.location.pathname === '/runs' || window.location.pathname.startsWith('/runs/')) {
+  if (path === '/runs' || path.startsWith('/runs/')) {
+    const { RunsPage } = await import('@/pages/RunsPage')
     return <RunsPage />
   }
-  if (window.location.pathname.startsWith('/models/')) {
+  if (path.startsWith('/models/')) {
+    const { ModelDetailPage } = await import('@/pages/ModelDetailPage')
     return <ModelDetailPage />
   }
-  if (window.location.pathname === '/batches' || window.location.pathname.startsWith('/batches/')) {
+  if (path === '/batches' || path.startsWith('/batches/')) {
+    const { BatchDashboardPage } = await import('@/pages/BatchDashboardPage')
     return <BatchDashboardPage />
   }
-  if (window.location.pathname === '/research' || window.location.pathname.startsWith('/research/')) {
+  if (path === '/research' || path.startsWith('/research/')) {
+    const { ResearchArtifactsPage } = await import('@/pages/ResearchArtifactsPage')
     return <ResearchArtifactsPage />
   }
-  if (window.location.pathname.startsWith('/micro/detail')) {
+  if (path.startsWith('/micro/detail')) {
+    const { MicroSuitePage } = await import('@/pages/MicroSuitePage')
     return <MicroSuitePage />
   }
-  if (window.location.pathname === '/micro' || window.location.pathname === '/micro/') {
+  if (path === '/micro') {
+    const { MicroDashboardPage } = await import('@/pages/MicroDashboardPage')
     return <MicroDashboardPage />
+  }
+  // The standard cloud server has no global runner or /ws endpoint.
+  if (import.meta.env.VITE_MB_MODE === 'cloud') {
+    if (readOnlyCloud) return missingPage
+    const { LiveBenchPage: LocalLive } = await import('@/pages/LiveBenchPage')
+    return <LocalLive />
   }
   return <LiveBenchPage />
 }
-
-export default App

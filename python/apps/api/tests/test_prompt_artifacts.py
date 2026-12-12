@@ -1,270 +1,203 @@
 import asyncio
 import json
-from typing import Any, Callable
 
-from monopoly_arena import OpenRouterResult
+from runner_scripts import Script, engine, roster, runner, tool, validator
+
+from monopoly_api.prompting import (
+    PromptMemory, build_compact_decision, build_openrouter_tools,
+    build_prompt_bundle, build_space_key_by_index,
+)
+from monopoly_arena import build_single_player_config
+from monopoly_engine import load_jsonl
 from monopoly_telemetry import init_run_files
 
-from monopoly_api.llm_runner import LlmRunner
-from monopoly_api.player_config import DEFAULT_SYSTEM_PROMPT, PlayerConfig, derive_model_display_name
 
+def test_retry_artifacts_identify_each_request_and_the_action_actually_applied(tmp_path):
+    files = init_run_files(tmp_path / "runs", "game")
+    router = Script(tool("buy_property", space_index="9"), "buy_property", "end_turn", "bad_tool", "bad_tool", "end_turn")
+    asyncio.run(runner(files, router, max_turns=2).run())
 
-def _make_player(player_id: str, name: str) -> PlayerConfig:
-    model_id = "openai/gpt-oss-120b"
-    return PlayerConfig(
-        player_id=player_id,
-        name=name,
-        openrouter_model_id=model_id,
-        model_display_name=derive_model_display_name(model_id),
-        system_prompt=DEFAULT_SYSTEM_PROMPT,
-        reasoning=None,
-    )
+    events = load_jsonl(files.events_path)
+    assert [(e["payload"]["d1"], e["payload"]["d2"]) for e in events if e["type"] == "DICE_ROLLED"] == [
+        (3, 6), (4, 1),
+    ]
+    rows = load_jsonl(files.decisions_path)
+    actions = load_jsonl(files.actions_path)
+    assert [a["action"]["action"] for a in actions] == ["buy_property", "end_turn"] * 2
+    assert [r["phase"] for r in rows] == ["decision_started", "decision_resolved"] * 4
+    assert [(r["retry_used"], r["fallback_reason"]) for r in rows[1::2]] == [
+        (True, None), (False, None), (True, "malformed_after_retry"), (False, None),
+    ]
 
+    calls = iter(router.calls)
+    for started, resolved, applied in zip(rows[::2], rows[1::2], actions, strict=True):
+        decision_id = applied["decision_id"]
+        assert started["decision_id"] == resolved["decision_id"] == decision_id
+        assert started["request_start_ms"] is not None
+        assert json.loads(started["prompt_payload_raw"]) == started["prompt_payload"]
+        assert resolved["applied"] and resolved["final_action"] == applied["action"]
+        assert resolved["request_start_ms"] == resolved["attempts"][0]["request_start_ms"]
+        assert resolved["response_end_ms"] == resolved["attempts"][-1]["response_end_ms"]
+        assert resolved["latency_ms"] >= 0
+        emitted = events[resolved["emitted_event_seq_start"]:resolved["emitted_event_seq_end"] + 1]
+        assert [e["event_id"] for e in emitted] == resolved["emitted_event_ids"]
+        assert [e["type"] for e in emitted] == resolved["emitted_event_types"]
+        assert emitted[0]["type"] == "LLM_DECISION_RESPONSE"
+        response = emitted[0]["payload"]
+        assert response["decision_id"] == decision_id
+        assert response["valid"] is (not resolved["fallback_used"])
+        assert response["error"] == ("fallback:malformed_after_retry" if resolved["fallback_reason"] else None)
 
-def _make_players() -> list[PlayerConfig]:
-    return [
-        _make_player("p1", "P1"),
-        _make_player("p2", "P2"),
-        _make_player("p3", "P3"),
-        _make_player("p4", "P4"),
+        for index, attempt in enumerate(resolved["attempts"]):
+            call = next(calls)
+            prefix = f"decision_{decision_id}" + (f"_retry{index}" if index else "")
+            system, user = call["messages"]
+            assert (files.prompts_dir / f"{prefix}_system.txt").read_text() == system["content"]
+            assert json.loads((files.prompts_dir / f"{prefix}_user.json").read_text()) == json.loads(user["content"])
+            assert json.loads((files.prompts_dir / f"{prefix}_tools.json").read_text()) == call["tools"]
+            assert json.loads((files.prompts_dir / f"{prefix}_response.json").read_text()) == attempt["raw_response"]
+            parsed = json.loads((files.prompts_dir / f"{prefix}_parsed.json").read_text())
+            assert (parsed["decision_id"], parsed["attempt_index"]) == (decision_id, index)
+            assert parsed["final_action"] == applied["action"]
+            assert parsed["validation_errors"] == attempt["validation_errors"]
+    assert next(calls, None) is None
+    assert [[a["outcome"] for a in row["attempts"]] for row in rows[1::2]] == [
+        ["malformed", "valid"], ["valid"], ["malformed", "malformed"], ["valid"],
     ]
 
 
-def _extract_payload(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
-    for message in messages:
-        if message.get("role") != "user":
-            continue
-        try:
-            payload = json.loads(message.get("content", "{}"))
-        except json.JSONDecodeError:
-            continue
-        if "action_state" in payload and "game_state" in payload:
-            action_state = payload.get("action_state", {})
-            game_state = payload.get("game_state", {})
-            legal_actions = [
-                {"action": tool.get("function", {}).get("name")}
-                for tool in tools or []
-                if tool.get("function", {}).get("name")
-            ]
-            normalized = dict(payload)
-            normalized["decision"] = {
-                "decision_id": json.dumps(
-                    {
-                        "turn_index": game_state.get("metadata", {}).get("turn_index")
-                        if isinstance(game_state, dict)
-                        else None,
-                        "decision_type": action_state.get("decision_type"),
-                        "actor_player_id": action_state.get("actor_player_id"),
-                    },
-                    sort_keys=True,
-                ),
-                "decision_type": action_state.get("decision_type"),
-                "player_id": action_state.get("actor_player_id"),
-                "legal_actions": legal_actions,
-            }
-            normalized["decision_focus"] = action_state
-            normalized["full_state"] = game_state
-            return normalized
-        if "decision" in payload and "full_state" in payload:
-            return payload
-    return None
+def test_player_settings_and_private_memory_stay_with_their_seat(tmp_path):
+    files = init_run_files(tmp_path / "runs", "game")
+    players = roster()
+    players[0] = build_single_player_config(player_id="p1", name="P1", openrouter_model_id="openai/gpt-oss-120b:free",
+                                            reasoning={"effort": "low"})
+    # Seed 44 sends p2 to the deed just bought by p1.
+    router = Script(tool("buy_property", public_message="Mine.", private_thought="Secret bid"),
+                    tool("end_turn", public_message="Holding cash."), "end_turn")
+    asyncio.run(runner(files, router, seed=44, max_turns=2, players=players).run())
+    buy, post, rent = router.calls
+    started, resolved, *_ = load_jsonl(files.decisions_path)
+    prefix = f"decision_{started['decision_id']}"
+    request = json.loads((files.quality_dir / f"{prefix}_request.txt").read_text())
+    payload = json.loads((files.prompts_dir / f"{prefix}_user.json").read_text())
+    assert request == buy
+    assert request["model"] == resolved["openrouter_model_id"] == "openai/gpt-oss-120b:free"
+    assert resolved["model_display_name"] == "gpt-oss-120b:free"
+    assert not {"temperature", "max_tokens", "max_completion_tokens"}.intersection(request)
+    assert request["reasoning"] == resolved["reasoning"] == payload["llm"]["reasoning"] == {"effort": "low"}
+    assert "reasoning" not in rent and "Secret bid" not in json.dumps(rent)
+
+    assert set(payload) == {"game_state", "action_state", "llm"}
+    game, focus = payload["game_state"], payload["action_state"]
+    assert set(game) == {"title", "metadata", "you", "others", "bank", "memory"}
+    assert game["title"] == "game_state" and game["metadata"] == {"turn_index": 0, "you_player_id": "p1"}
+    assert game["you"]["position"] == focus["scenario"]["landed_space"] == "ORIENTAL_AVENUE"
+    assert len(game["others"]) == 3 and "space_name" not in json.dumps(game)
+    assert all(p["get_out_of_jail_cards"] == 0 and "has_get_out_of_jail_card" not in p
+               for p in [game["you"], *game["others"]])
+    assert set(game["bank"]) == {"houses_remaining", "hotels_remaining", "unowned_space_keys"}
+    assert set(focus) == {"title", "decision_type", "actor_player_id", "scenario", "available_actions"}
+    assert focus["title"] == "action_state" and focus["actor_player_id"] == "p1"
+    assert focus["decision_type"] == "BUY_OR_AUCTION_DECISION"
+    assert set(focus["available_actions"]) == {"buy_property", "start_auction"}
+
+    owner = json.loads(post["messages"][1]["content"])["game_state"]
+    deed, = owner["you"]["holdings"]["owned"]
+    assert deed["space_key"] == "ORIENTAL_AVENUE" and "name" not in deed
+    assert deed["space_key"] not in owner["bank"]["unowned_space_keys"]
+    assert owner["memory"]["your_private_thoughts_last_10"] == [{"turn_index": 0, "thought": "Secret bid"}]
+    memory = json.loads(rent["messages"][1]["content"])["game_state"]["memory"]
+    assert memory["your_private_thoughts_last_10"] == []
+    assert [(row["turn_index"], row["player_id"], row["action"], row["message"])
+            for row in memory["public_timeline_last_20"]] == [
+        (0, "p1", "bought ORIENTAL_AVENUE for $100", "Mine."), (0, "p1", "ended turn", "Holding cash."),
+        (1, "p2", "paid $6 rent to p1 on ORIENTAL_AVENUE", None),
+    ]
 
 
-def _tool_call_response(name: str, args: dict[str, Any]) -> OpenRouterResult:
-    payload = {
-        "id": "resp-1",
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": "call-1",
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": json.dumps(args),
-                            },
-                        }
-                    ],
-                }
-            }
-        ],
+def _action_state(decision):
+    validator("decision").validate(decision)
+    prompt = build_prompt_bundle(decision, roster()[0], memory=PromptMemory(),
+                                 space_key_by_index=build_space_key_by_index())
+    focus = prompt.user_payload["action_state"]
+    assert focus["decision_type"] == decision["decision_type"]
+    assert {"position", "jail_turns", "cash", "decision_id"}.isdisjoint(focus.keys() | focus["scenario"].keys())
+    return focus
+
+
+def test_jail_menu_excludes_unavailable_card():
+    game = engine()
+    player = game.state.players[0]
+    player.in_jail, player.position = True, 10
+    _, _, decision, _ = game.advance_until_decision()
+    focus = _action_state(decision)
+    assert focus["decision_type"] == "JAIL_DECISION" and "jail_turns" not in json.dumps(focus)
+    assert focus["scenario"]["options"] == {
+        "can_pay_fine": True, "can_roll_for_doubles": True, "can_use_jail_card": False,
     }
-    return OpenRouterResult(
-        ok=True,
-        status_code=200,
-        response_json=payload,
-        error=None,
-        error_type=None,
-        request_id="req-1",
-    )
+    assert set(focus["available_actions"]) == {"pay_jail_fine", "roll_for_doubles"}
 
 
-def _choose_buy_if_legal(decision: dict[str, Any], focus: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    legal = {entry.get("action") for entry in decision.get("legal_actions", [])}
-    decision_type = decision.get("decision_type")
-    if decision_type == "AUCTION_BID_DECISION":
-        auction = decision.get("state", {}).get("auction", {})
-        current_high_bid = int(auction.get("current_high_bid", 0) or 0)
-        min_next_bid = current_high_bid + 1
-        player_cash = None
-        for player in decision.get("state", {}).get("players", []):
-            if player.get("player_id") == decision.get("player_id"):
-                player_cash = int(player.get("cash", 0))
-                break
-        if "bid_auction" in legal and player_cash is not None and player_cash >= min_next_bid:
-            return "bid_auction", {"bid_amount": min_next_bid}
-        if "drop_out" in legal:
-            return "drop_out", {}
-    if decision_type == "TRADE_RESPONSE_DECISION":
-        if "reject_trade" in legal:
-            return "reject_trade", {}
-        if "accept_trade" in legal:
-            return "accept_trade", {}
-        if "counter_trade" in legal:
-            return "counter_trade", {
-                "offer": {"cash": 0, "properties": [], "get_out_of_jail_cards": 0},
-                "request": {"cash": 0, "properties": [], "get_out_of_jail_cards": 0},
-            }
-    if decision_type == "TRADE_PROPOSE_DECISION":
-        if "propose_trade" in legal:
-            players = decision.get("state", {}).get("players", [])
-            actor_id = decision.get("player_id")
-            target_id = next(
-                (
-                    entry.get("player_id")
-                    for entry in players
-                    if entry.get("player_id") != actor_id and not entry.get("bankrupt")
-                ),
-                None,
-            )
-            if target_id:
-                return "propose_trade", {
-                    "to_player_id": target_id,
-                    "offer": {"cash": 0, "properties": [], "get_out_of_jail_cards": 0},
-                    "request": {"cash": 0, "properties": [], "get_out_of_jail_cards": 0},
-                }
-    if decision_type == "POST_TURN_ACTION_DECISION":
-        if "end_turn" in legal:
-            return "end_turn", {}
-    if decision_type == "LIQUIDATION_DECISION":
-        if "declare_bankruptcy" in legal:
-            return "declare_bankruptcy", {}
-        options = focus.get("scenario", {}).get("options", {})
-        mortgageable = options.get("mortgageable_space_keys", [])
-        if "mortgage_property" in legal and mortgageable:
-            return "mortgage_property", {"space_key": mortgageable[0]}
-        sellable = options.get("sellable_building_space_keys", [])
-        if "sell_houses_or_hotel" in legal and sellable:
-            return "sell_houses_or_hotel", {
-                "sell_plan": [{"space_key": sellable[0], "kind": "HOUSE", "count": 1}]
-            }
-    if "buy_property" in legal:
-        return "buy_property", {}
-    if "start_auction" in legal:
-        return "start_auction", {}
-    return next(iter(legal)), {}
+def _owner_with_one_house():
+    game = engine()
+    for index in (1, 3, 5, 12):
+        game.state.board[index].owner_id = "p1"
+    game.state.board[1].houses = 1
+    game.state.bank.houses_remaining -= 1
+    game.state.board[12].mortgaged = True
+    return game
 
 
-class ScriptedOpenRouter:
-    def __init__(
-        self,
-        policy: Callable[[int, int, dict[str, Any], dict[str, Any]], tuple[str, dict[str, Any]]],
-    ) -> None:
-        self._decision_index: dict[str, int] = {}
-        self._decision_attempts: dict[str, int] = {}
-        self._policy = policy
+def test_post_turn_menu_and_public_memory_follow_a_two_deed_build():
+    game = _owner_with_one_house()
+    _, _, purchase, _ = game.advance_until_decision()
+    _, _, decision, _ = game.apply_action({
+        "schema_version": "v1", "decision_id": purchase["decision_id"], "action": "buy_property", "args": {},
+    })
+    focus = _action_state(decision)
+    assert focus["scenario"]["note"].startswith("Choose exactly one post-turn action now.")
+    options = focus["scenario"]["options"]
+    assert options["buildable_space_keys"] == ["BALTIC_AVENUE"]
+    assert options["sellable_building_space_keys"] == ["MEDITERRANEAN_AVENUE"]
+    assert options["unmortgageable_space_keys"] == ["ELECTRIC_COMPANY"]
+    tools = {tool["function"]["name"]: tool["function"]["parameters"]
+             for tool in build_openrouter_tools(build_compact_decision(decision))}
+    assert set(focus["available_actions"]) == tools.keys() == {
+        "end_turn", "propose_trade", "mortgage_property", "unmortgage_property",
+        "build_houses_or_hotel", "sell_houses_or_hotel",
+    }
+    plan = [{"space_key": key, "kind": "HOUSE", "count": 1}
+            for key in ("BALTIC_AVENUE", "MEDITERRANEAN_AVENUE")]
+    for action, field in (("build_houses_or_hotel", "build_plan"), ("sell_houses_or_hotel", "sell_plan")):
+        assert field in tools[action]["required"] and field in tools[action]["properties"]
 
-    async def create_chat_completion(
-        self,
-        *,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        **_: Any,
-    ) -> OpenRouterResult:
-        payload = _extract_payload(messages, tools)
-        if payload is None:
-            return _tool_call_response("start_auction", {})
-        decision = payload["decision"]
-        focus = payload["decision_focus"]
-        if decision.get("decision_type") != "BUY_OR_AUCTION_DECISION":
-            tool_name, args = _choose_buy_if_legal(decision, focus)
-            return _tool_call_response(tool_name, args)
-        decision_id = decision["decision_id"]
-        if decision_id not in self._decision_index:
-            self._decision_index[decision_id] = len(self._decision_index)
-            self._decision_attempts[decision_id] = 0
-        decision_number = self._decision_index[decision_id]
-        attempt = self._decision_attempts[decision_id]
-        self._decision_attempts[decision_id] = attempt + 1
-        tool_name, args = self._policy(decision_number, attempt, decision, focus)
-        return _tool_call_response(tool_name, args)
-
-
-def _policy(decision_number: int, attempt: int, decision: dict[str, Any], focus: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    if decision_number == 0:
-        return _choose_buy_if_legal(decision, focus)
-    if decision_number == 1:
-        if attempt == 0:
-            return "buy_property_invalid", {}
-        return _choose_buy_if_legal(decision, focus)
-    if decision_number == 2:
-        return "buy_property_invalid", {}
-    return _choose_buy_if_legal(decision, focus)
+    _, events, _, _ = game.apply_action({
+        "schema_version": "v1", "decision_id": decision["decision_id"], "action": "build_houses_or_hotel",
+        "args": {"build_plan": plan}, "public_message": "Building.", "private_thought": "Internal.",
+    })
+    memory = PromptMemory()
+    for event in events:
+        memory.update(event)
+    item, = memory.snapshot_for_player("p2")["public_timeline_last_20"]
+    assert item["player_id"] == "p1" and item["message"] == "Building."
+    assert item["event_type"] == "BUILDINGS_BUILT"
+    assert item["action"] == "built 1 house on BALTIC_AVENUE and built 1 house on MEDITERRANEAN_AVENUE"
 
 
-def _expect_attempt_files(prompts_dir, prefix: str) -> None:
-    assert (prompts_dir / f"{prefix}_system.txt").exists()
-    assert (prompts_dir / f"{prefix}_user.json").exists()
-    assert (prompts_dir / f"{prefix}_tools.json").exists()
-    assert (prompts_dir / f"{prefix}_response.json").exists()
-    assert (prompts_dir / f"{prefix}_parsed.json").exists()
-
-
-def test_prompt_artifacts_written_for_normal_retry_and_fallback(tmp_path) -> None:
-    players = _make_players()
-    run_files = init_run_files(tmp_path, "run-artifacts")
-    runner = LlmRunner(
-        seed=2024,
-        players=players,
-        run_id="run-artifacts",
-        openrouter=ScriptedOpenRouter(_policy),
-        run_files=run_files,
-        event_delay_s=0,
-        max_turns=40,
-    )
-    asyncio.run(runner.run())
-
-    entries = [
-        json.loads(line)
-        for line in run_files.decisions_path.read_text(encoding="utf-8").strip().splitlines()
-        if line.strip()
-    ]
-    decision_order: list[str] = []
-    for entry in entries:
-        if entry["phase"] != "decision_started":
-            continue
-        if entry.get("decision_type") != "BUY_OR_AUCTION_DECISION":
-            continue
-        decision_id = entry["decision_id"]
-        if decision_id not in decision_order:
-            decision_order.append(decision_id)
-
-    assert len(decision_order) >= 3
-    first_id, second_id, third_id = decision_order[:3]
-
-    prompts_dir = run_files.prompts_dir
-    assert prompts_dir.exists()
-
-    _expect_attempt_files(prompts_dir, f"decision_{first_id}")
-    _expect_attempt_files(prompts_dir, f"decision_{second_id}")
-    _expect_attempt_files(prompts_dir, f"decision_{second_id}_retry1")
-    _expect_attempt_files(prompts_dir, f"decision_{third_id}")
-    _expect_attempt_files(prompts_dir, f"decision_{third_id}_retry1")
-
-    parsed = json.loads((prompts_dir / f"decision_{second_id}_retry1_parsed.json").read_text(encoding="utf-8"))
-    assert parsed["decision_id"] == second_id
-    assert "final_action" in parsed
-    assert "validation_errors" in parsed
+def test_liquidation_focus_reports_the_debt_and_only_real_financing_options():
+    game = _owner_with_one_house()
+    game.state.players[0].cash = 90
+    for index in (6, 8, 9):
+        game.state.board[index].owner_id = "p2"
+        game.state.board[index].houses = 3
+        game.state.bank.houses_remaining -= 3
+    _, _, decision, _ = game.advance_until_decision()
+    focus = _action_state(decision)
+    scenario = focus["scenario"]
+    assert scenario["note"].startswith("Choose exactly one liquidation action now.")
+    assert (scenario["owed_to_player_id"], scenario["owed_amount"], scenario["shortfall"]) == ("p2", 300, 210)
+    assert scenario["options"] == {
+        "mortgageable_space_keys": ["READING_RAILROAD"],
+        "sellable_building_space_keys": ["MEDITERRANEAN_AVENUE"],
+    }
+    assert set(focus["available_actions"]) == {"mortgage_property", "sell_houses_or_hotel", "declare_bankruptcy"}

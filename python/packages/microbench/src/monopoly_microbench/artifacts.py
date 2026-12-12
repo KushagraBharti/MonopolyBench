@@ -7,6 +7,8 @@ from monopoly_telemetry import RunFiles, build_run_files
 
 
 def micro_run_files(runs_dir: Path, run_id: str) -> RunFiles:
+    # A micro run has no resume protocol. Never mix two attempts' artifacts.
+    (runs_dir / "micro" / run_id).mkdir(parents=True, exist_ok=False)
     return build_run_files(
         runs_dir / "micro",
         run_id,
@@ -16,7 +18,7 @@ def micro_run_files(runs_dir: Path, run_id: str) -> RunFiles:
 
 def batch_dir(runs_dir: Path, batch_id: str) -> Path:
     path = runs_dir / "micro_batches" / batch_id
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(parents=True, exist_ok=False)
     return path
 
 

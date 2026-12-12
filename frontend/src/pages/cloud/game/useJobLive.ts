@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { CLOUD_API, type CloudJob, type CloudLive } from '@/net/jobs'
-import { useCloudStore, type CloudView } from '@/state/cloud'
+import { liveQuery, useCloudStore, type CloudView } from '@/state/cloud'
 import { useGameStore } from '@/state/store'
+export { MAX_PANEL_EVENTS } from '@/state/cloud'
 
 export type LiveConnection = 'connecting' | 'live' | 'reconnecting' | 'closed'
 
-/** Same cap as the cloud view cache, so panels show everything the stream kept. */
-export const MAX_PANEL_EVENTS = 500
 const RETRY_BASE_MS = 1000
 const RETRY_MAX_MS = 30000
 
@@ -54,10 +53,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
     let failures = 0
     polledCommit.current = null
 
-    const game = useGameStore.getState()
-    game.resetLogs()
-    // resetLogs marks the previous run stopped; a revisited run must not be suppressed.
-    useGameStore.setState({ stoppedRunId: null })
+    useGameStore.getState().resetLogs(null)
 
     const project = (view: CloudView) => {
       if (view.snapshot && (polledCommit.current === null || view.commit >= polledCommit.current)) {
@@ -67,7 +63,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
       }
       // Event seq starts at 0; a later first event means older history was trimmed.
       setHistoryLimited(view.events.length > 0 && view.events[0].seq > 0)
-      useGameStore.setState({ events: view.events.slice(-MAX_PANEL_EVENTS).reverse() })
+      useGameStore.setState({ events: view.events.slice().reverse() })
     }
 
     const cached = useCloudStore.getState().views[id]
@@ -78,8 +74,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
       const view = useCloudStore.getState().views[id]
       const url = new URL(`${CLOUD_API}/jobs/${id}/ws`, window.location.href)
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-      url.searchParams.set('after', String(view?.commit ?? 0))
-      url.searchParams.set('generation', String(view?.generation ?? -1))
+      url.search = liveQuery(view)
       const current = new WebSocket(url)
       socket = current
       let openedAt = 0
@@ -104,8 +99,7 @@ export function useJobLive(id: string, job: CloudJob | null): JobLive {
             delete views[id]
             return { views }
           })
-          useGameStore.getState().resetLogs()
-          useGameStore.setState({ stoppedRunId: null })
+          useGameStore.getState().resetLogs(null)
           setConnection('closed')
           setError('Live updates unavailable: the server could not find this game.')
           return

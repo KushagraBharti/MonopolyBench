@@ -16,7 +16,14 @@ from .board import (
     build_board,
     normalize_space_key,
 )
-from .cards import CHANCE_CARDS, COMMUNITY_CHEST_CARDS
+from .cards import (
+    CARD_CASH_DELTAS,
+    CARD_DESTINATIONS,
+    CHANCE_CARDS,
+    COMMUNITY_CHEST_CARDS,
+    NEAREST_SPACES,
+    REPAIR_RATES,
+)
 from .models import (
     AuctionState,
     BankState,
@@ -36,15 +43,16 @@ StepResult = tuple[GameState, list[Event], DecisionPoint | None, dict[str, Any] 
 JAIL_FINE = 50
 HOUSE_LIMIT = 4
 HOTEL_HOUSE_EQUIV = 5
-CHANCE_REPAIR_HOUSE_COST = 25
-CHANCE_REPAIR_HOTEL_COST = 100
-COMMUNITY_REPAIR_HOUSE_COST = 40
-COMMUNITY_REPAIR_HOTEL_COST = 115
 UTILITY_CARD_MULTIPLIER = 10
 DEFAULT_MAX_TRADE_EXCHANGES = 20
 DEFAULT_MAX_AUCTION_ACTIONS = 200
 MAX_TRADE_EXCHANGES_CAP = 200
 MAX_AUCTION_ACTIONS_CAP = 1000
+
+
+def _integer(value: Any) -> bool:
+    """JSON Schema integer values exclude booleans and fractional numbers."""
+    return type(value) is int or (type(value) is float and value.is_integer())
 
 
 class Engine:
@@ -88,10 +96,13 @@ class Engine:
         self._jail_card_sources: dict[str, list[str]] = {
             player.player_id: [] for player in self.state.players
         }
-        self._space_index_by_name = {space.name: space.index for space in self.state.board}
 
     def request_stop(self, reason: str = "STOPPED") -> None:
         self._stop_reason = reason
+
+    @property
+    def event_count(self) -> int:
+        return self._seq
 
     def is_game_over(self) -> bool:
         return self.state.phase == "GAME_OVER"
@@ -101,40 +112,61 @@ class Engine:
 
     def advance_until_decision(self, max_steps: int = 1) -> StepResult:
         events: list[Event] = []
-        snapshot: dict[str, Any] | None = None
+        if max_steps <= 0 or self.is_game_over():
+            return self.state, events, self._pending_decision, None
+        decision = self._advance(events, max_steps)
+        return self.state, events, decision, self.get_snapshot()
 
-        if max_steps <= 0:
-            return self.state, events, self._pending_decision, snapshot
-
+    def _advance(self, events: list[Event], max_steps: int) -> DecisionPoint | None:
+        """Append transitions directly so replay need not build unused step snapshots."""
         if not self._started:
             events.append(self._build_event("GAME_STARTED", self._actor_engine(), {}, turn_index=0))
             self._started = True
-
-        if self._pending_decision is not None:
-            snapshot = self.get_snapshot()
-            return self.state, events, self._pending_decision, snapshot
-
-        if self.is_game_over():
-            return self.state, events, None, snapshot
-
-        steps = 0
-        while steps < max_steps and not self.is_game_over():
+        if self._stop_reason is not None:
+            # An operator can end play between an action and its follow-up menu.
+            # Keep the request event, but never require a fabricated response.
+            self._pending_decision = None
+            self._pending_turn = None
+        if self._pending_decision is not None or self.is_game_over():
+            return self._pending_decision
+        if self._should_end_game():
+            self._finish_game(events)
+            return None
+        for _ in range(max_steps):
+            self._run_turn(events)
+            if self._pending_decision is not None:
+                return self._pending_decision
             if self._should_end_game():
                 self._finish_game(events)
-                snapshot = self.get_snapshot()
                 break
-            turn_events, decision = self._run_turn()
-            events.extend(turn_events)
-            snapshot = self.get_snapshot()
-            if decision is not None:
-                return self.state, events, decision, snapshot
-            steps += 1
-            if self._should_end_game():
-                self._finish_game(events)
-                snapshot = self.get_snapshot()
-                break
+        return None
 
-        return self.state, events, None, snapshot
+    def _request_decision(
+        self,
+        decision: DecisionPoint,
+        events: list[Event],
+        *,
+        rolled_double: bool = False,
+        space_index: int | None = None,
+    ) -> DecisionPoint:
+        # The menu already contains its historical pre-activation board. Only the
+        # returned step snapshot should reflect the newly active decision phase.
+        self.state.phase = "AWAITING_DECISION"
+        self._pending_decision = decision
+        self._pending_turn = {"rolled_double": rolled_double, "space_index": space_index}
+        events.append(
+            self._build_event(
+                "LLM_DECISION_REQUESTED",
+                self._actor_engine(),
+                {
+                    "decision_id": decision["decision_id"],
+                    "player_id": decision["player_id"],
+                    "decision_type": decision["decision_type"],
+                },
+                turn_index=self.state.turn_index,
+            )
+        )
+        return decision
 
     def apply_action(
         self,
@@ -143,8 +175,16 @@ class Engine:
         decision_meta: dict[str, Any] | None = None,
     ) -> StepResult:
         events: list[Event] = []
-        snapshot: dict[str, Any] | None = None
+        decision = self._apply_action(action, events, decision_meta=decision_meta)
+        return self.state, events, decision, self.get_snapshot()
 
+    def _apply_action(
+        self,
+        action: dict[str, Any],
+        events: list[Event],
+        *,
+        decision_meta: dict[str, Any] | None,
+    ) -> DecisionPoint | None:
         decision_id = action.get("decision_id")
         if isinstance(decision_id, str) and decision_id in self._applied_decision_ids:
             raise ValueError("Decision id already applied.")
@@ -179,32 +219,19 @@ class Engine:
             )
         )
 
-        if "public_message" in action:
-            events.append(
-                self._build_event(
-                    "LLM_PUBLIC_MESSAGE",
-                    self._actor_player(player_id),
-                    {
-                        "player_id": player_id,
-                        "message": action["public_message"],
-                        "decision_id": decision["decision_id"],
-                    },
-                    turn_index=self.state.turn_index,
+        for field, event_type, key in (
+            ("public_message", "LLM_PUBLIC_MESSAGE", "message"),
+            ("private_thought", "LLM_PRIVATE_THOUGHT", "thought"),
+        ):
+            if field in action:
+                events.append(
+                    self._build_event(
+                        event_type,
+                        self._actor_player(player_id),
+                        {"player_id": player_id, key: action[field], "decision_id": decision["decision_id"]},
+                        turn_index=self.state.turn_index,
+                    )
                 )
-            )
-        if "private_thought" in action:
-            events.append(
-                self._build_event(
-                    "LLM_PRIVATE_THOUGHT",
-                    self._actor_player(player_id),
-                    {
-                        "player_id": player_id,
-                        "thought": action["private_thought"],
-                        "decision_id": decision["decision_id"],
-                    },
-                    turn_index=self.state.turn_index,
-                )
-            )
 
         action_name = action["action"]
         player = self._find_player(player_id)
@@ -215,327 +242,137 @@ class Engine:
         self._pending_decision = None
         self._pending_turn = None
 
+        rolled_double = bool(pending_turn.get("rolled_double"))
         if decision_type == "BUY_OR_AUCTION_DECISION":
-            space_index = int(pending_turn.get("space_index", 0))
-            rolled_double = bool(pending_turn.get("rolled_double", False))
+            space_index = int(pending_turn["space_index"])
             if action_name == "buy_property":
-                space = self.state.board[space_index]
-                self._apply_property_purchase(player, space, events)
+                self._apply_property_purchase(player, self.state.board[space_index], events)
             elif action_name == "start_auction":
-                next_decision = self._start_auction(
-                    player,
-                    space_index,
-                    events,
-                    rolled_double=rolled_double,
-                )
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
+                self._start_auction(player, space_index, events, rolled_double=rolled_double)
             else:
                 raise ValueError(f"Unsupported action: {action_name}")
-            next_decision = self._maybe_start_post_turn_decision(
-                events,
-                player,
-                rolled_double=rolled_double,
-            )
-            snapshot = self.get_snapshot()
-            if next_decision is not None:
-                return self.state, events, next_decision, snapshot
-            if self._should_end_game():
-                self._finish_game(events)
-                snapshot = self.get_snapshot()
-            return self.state, events, None, snapshot
+            if self._pending_decision is None:
+                self._maybe_start_post_turn_decision(events, player, rolled_double=rolled_double)
 
-        if decision_type == "JAIL_DECISION":
-            if action_name == "pay_jail_fine":
-                self._apply_cash_delta(
-                    player,
-                    -JAIL_FINE,
-                    "JAIL_FINE",
-                    events,
-                    turn_index=self.state.turn_index,
-                )
-                player.in_jail = False
-                player.jail_turns = 0
-                next_decision = self._roll_and_move(player, events, turn_index=self.state.turn_index)
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, None, snapshot
+        elif decision_type == "JAIL_DECISION":
+            self._apply_jail_action(player, action_name, events)
 
-            if action_name == "use_get_out_of_jail_card":
-                if player.get_out_of_jail_cards <= 0:
-                    raise ValueError("No get out of jail cards available.")
-                player.get_out_of_jail_cards -= 1
-                self._return_jail_card(player)
-                player.in_jail = False
-                player.jail_turns = 0
-                next_decision = self._roll_and_move(player, events, turn_index=self.state.turn_index)
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, None, snapshot
-
-            if action_name == "roll_for_doubles":
-                d1, d2 = self._rng.roll_dice()
-                is_double = d1 == d2
-                self.state.phase = "RESOLVING_MOVE"
-                events.append(
-                    self._build_event(
-                        "DICE_ROLLED",
-                        self._actor_player(player.player_id),
-                        {"d1": d1, "d2": d2, "is_double": is_double},
-                        turn_index=self.state.turn_index,
-                    )
-                )
-                if not is_double:
-                    player.jail_turns += 1
-                    if player.jail_turns >= 3:
-                        self._debt_continuation = {"kind": "jail", "steps": d1 + d2}
-                        payment = self._build_payment_entry(JAIL_FINE, None, "JAIL_FINE", kind="JAIL")
-                        debt_decision = self._request_payment(
-                            player, payment, events, turn_index=self.state.turn_index, rolled_double=False
-                        )
-                        if debt_decision is not None:
-                            self._activate_debt_decision(debt_decision, events)
-                        else:
-                            debt_decision = self._continue_after_debt(player, events)
-                        return self.state, events, debt_decision, self.get_snapshot()
-                    self._end_turn(events, player, allow_extra_turn=False)
-                    snapshot = self.get_snapshot()
-                    if self._should_end_game():
-                        self._finish_game(events)
-                        snapshot = self.get_snapshot()
-                    return self.state, events, None, snapshot
-
-                player.in_jail = False
-                player.jail_turns = 0
-                player.doubles_count = 0
-                move_decision, decision_space_index = self._move_player(
-                    player,
-                    d1 + d2,
-                    events,
-                    turn_index=self.state.turn_index,
-                    rolled_double=False,
-                )
-                snapshot = self.get_snapshot()
-                if move_decision is not None:
-                    self.state.phase = "AWAITING_DECISION"
-                    self._pending_decision = move_decision
-                    self._pending_turn = {
-                        "rolled_double": False,
-                        "space_index": (
-                            decision_space_index
-                            if decision_space_index is not None
-                            else player.position
-                        ),
-                        "player_id": player.player_id,
-                    }
-                    events.append(
-                        self._build_event(
-                            "LLM_DECISION_REQUESTED",
-                            self._actor_engine(),
-                            {
-                                "decision_id": move_decision["decision_id"],
-                                "player_id": move_decision["player_id"],
-                                "decision_type": move_decision["decision_type"],
-                            },
-                            turn_index=self.state.turn_index,
-                        )
-                    )
-                    return self.state, events, move_decision, snapshot
-                next_decision = self._maybe_start_post_turn_decision(
-                    events,
-                    player,
-                    rolled_double=False,
-                )
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, None, snapshot
-
-            raise ValueError(f"Unsupported action: {action_name}")
-
-        if decision_type == "AUCTION_BID_DECISION":
+        elif decision_type == "AUCTION_BID_DECISION":
             auction = self.state.auction
             if auction is None:
                 raise ValueError("No active auction for decision.")
-
             if action_name == "bid_auction":
-                bid_amount = int(action.get("args", {}).get("bid_amount", 0))
-                self._apply_auction_bid(player, auction, bid_amount, events)
+                self._apply_auction_bid(player, auction, int(action["args"]["bid_amount"]), events)
             elif action_name == "drop_out":
                 self._apply_auction_drop_out(player, auction, events)
             else:
                 raise ValueError(f"Unsupported action: {action_name}")
-
             if self.state.auction is not None:
-                auction = self.state.auction
-                if auction.active_bidders_player_ids:
-                    current_bidder = auction.active_bidders_player_ids[auction.current_bidder_index]
-                    self.state.active_player_id = current_bidder
-                decision = self._build_auction_bid_decision(auction)
-                self.state.phase = "AWAITING_DECISION"
-                self._pending_decision = decision
-                self._pending_turn = {
-                    "player_id": decision["player_id"],
-                    "decision_type": "AUCTION_BID_DECISION",
-                }
-                events.append(
-                    self._build_event(
-                        "LLM_DECISION_REQUESTED",
-                        self._actor_engine(),
-                        {
-                            "decision_id": decision["decision_id"],
-                            "player_id": decision["player_id"],
-                            "decision_type": decision["decision_type"],
-                        },
-                        turn_index=self.state.turn_index,
-                    )
-                )
-                snapshot = self.get_snapshot()
-                return self.state, events, decision, snapshot
+                self.state.active_player_id = auction.active_bidders_player_ids[auction.current_bidder_index]
+                self._request_decision(self._build_auction_bid_decision(auction), events)
 
-            snapshot = self.get_snapshot()
-            if self._pending_decision is not None:
-                return self.state, events, self._pending_decision, snapshot
-            if self._should_end_game():
-                self._finish_game(events)
-                snapshot = self.get_snapshot()
-            return self.state, events, None, snapshot
-
-        if decision_type == "TRADE_RESPONSE_DECISION":
+        elif decision_type == "TRADE_RESPONSE_DECISION":
             trade = self.state.trade
             if trade is None:
                 raise ValueError("No active trade for decision.")
-
-            if action_name == "accept_trade":
-                self._apply_trade_accept(trade, events)
-                self.state.trade = None
-                next_decision = self._resume_post_turn_after_trade(trade, events)
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, None, snapshot
-
-            if action_name == "reject_trade":
-                events.append(
-                    self._build_event(
-                        "TRADE_REJECTED",
-                        self._actor_player(player.player_id),
-                        self._trade_event_payload(trade),
-                        turn_index=self.state.turn_index,
-                    )
-                )
-                self.state.trade = None
-                next_decision = self._resume_post_turn_after_trade(trade, events)
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, None, snapshot
-
             if action_name == "counter_trade":
-                next_decision = self._apply_trade_counter(player, trade, action, events)
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, None, snapshot
+                self._apply_trade_counter(player, trade, action, events)
+            else:
+                if action_name == "accept_trade":
+                    self._apply_trade_accept(trade, events)
+                elif action_name == "reject_trade":
+                    events.append(
+                        self._build_event(
+                            "TRADE_REJECTED",
+                            self._actor_player(player_id),
+                            self._trade_event_payload(trade),
+                            turn_index=self.state.turn_index,
+                        )
+                    )
+                else:
+                    raise ValueError(f"Unsupported action: {action_name}")
+                self.state.trade = None
+                self._resume_post_turn_after_trade(trade, events)
 
-            raise ValueError(f"Unsupported action: {action_name}")
-
-        if decision_type == "POST_TURN_ACTION_DECISION":
-            rolled_double = bool(pending_turn.get("rolled_double", False))
+        elif decision_type == "POST_TURN_ACTION_DECISION":
             if action_name == "end_turn":
                 self._end_turn(
                     events,
                     player,
                     allow_extra_turn=rolled_double and not player.bankrupt and not player.in_jail,
                 )
-                snapshot = self.get_snapshot()
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, None, snapshot
-            elif action_name == "mortgage_property":
-                self._apply_mortgage(player, action, events)
-            elif action_name == "unmortgage_property":
-                self._apply_unmortgage(player, action, events)
-            elif action_name == "build_houses_or_hotel":
-                self._apply_build_plan(player, action, events)
-            elif action_name == "sell_houses_or_hotel":
-                self._apply_sell_plan(player, action, events)
             elif action_name == "propose_trade":
-                next_decision = self._start_trade(player, action, events, rolled_double=rolled_double)
-                snapshot = self.get_snapshot()
-                if next_decision is not None:
-                    return self.state, events, next_decision, snapshot
+                self._start_trade(player, action, events, rolled_double=rolled_double)
             else:
-                raise ValueError(f"Unsupported action: {action_name}")
+                self._apply_property_action(player, action, events)
+                self._maybe_start_post_turn_decision(events, player, rolled_double=rolled_double)
 
-            next_decision = self._maybe_start_post_turn_decision(
-                events,
-                player,
-                rolled_double=rolled_double,
-            )
-            snapshot = self.get_snapshot()
-            if next_decision is not None:
-                return self.state, events, next_decision, snapshot
-            if self._should_end_game():
-                self._finish_game(events)
-                snapshot = self.get_snapshot()
-            return self.state, events, None, snapshot
-
-        if decision_type == "LIQUIDATION_DECISION":
-            pending_payment = self._pending_payment
-            if pending_payment is None:
+        elif decision_type == "LIQUIDATION_DECISION":
+            if self._pending_payment is None:
                 raise ValueError("Missing pending payment context for liquidation.")
             if action_name == "declare_bankruptcy":
-                payment = pending_payment.get("payment", {})
-                creditor_id = pending_payment.get("owed_to_player_id") or payment.get("to_player_id")
+                creditor_id = self._pending_payment["payment"]["to_player_id"]
                 creditor = self._find_player(creditor_id) if creditor_id else None
                 self._handle_bankruptcy(player, creditor, events, turn_index=self.state.turn_index)
                 self._pending_payment = None
-                next_decision = self._continue_after_debt(player, events)
-                snapshot = self.get_snapshot()
-                if self._should_end_game():
-                    self._finish_game(events)
-                    snapshot = self.get_snapshot()
-                return self.state, events, next_decision, snapshot
-            if action_name == "mortgage_property":
-                self._apply_mortgage(player, action, events)
-            elif action_name == "sell_houses_or_hotel":
-                self._apply_sell_plan(player, action, events)
+                self._continue_after_debt(player, events)
             else:
-                raise ValueError(f"Unsupported action: {action_name}")
+                self._apply_property_action(player, action, events)
+                self._resolve_pending_payment(player, events, turn_index=self.state.turn_index)
+        else:
+            raise ValueError(f"Unsupported decision type: {decision_type}")
 
-            next_decision = self._resolve_pending_payment(player, events, turn_index=self.state.turn_index)
-            snapshot = self.get_snapshot()
-            if next_decision is not None:
-                return self.state, events, next_decision, snapshot
-            if self._should_end_game():
-                self._finish_game(events)
-                snapshot = self.get_snapshot()
-            return self.state, events, None, snapshot
+        if self._pending_decision is None and self._should_end_game():
+            self._finish_game(events)
+        return self._pending_decision
 
-        raise ValueError(f"Unsupported decision type: {decision_type}")
+    def _apply_property_action(
+        self, player: PlayerState, action: dict[str, Any], events: list[Event],
+    ) -> None:
+        action_name = action["action"]
+        if action_name == "mortgage_property":
+            self._apply_mortgage(player, action, events)
+        elif action_name == "unmortgage_property":
+            self._apply_unmortgage(player, action, events)
+        elif action_name in {"build_houses_or_hotel", "sell_houses_or_hotel"}:
+            self._apply_building_plan(player, action, events)
+        else:
+            raise ValueError(f"Unsupported action: {action_name}")
+
+    def _apply_jail_action(self, player: PlayerState, action: str, events: list[Event]) -> None:
+        turn_index = self.state.turn_index
+        if action == "roll_for_doubles":
+            d1, d2 = self._roll_dice(player, events)
+            if d1 == d2:
+                player.in_jail = False
+                player.jail_turns = 0
+                player.doubles_count = 0
+                # Doubles used to leave jail do not grant another turn.
+                self._move_after_dice(player, d1 + d2, events, rolled_double=False)
+                return
+            player.jail_turns += 1
+            if player.jail_turns < 3:
+                self._end_turn(events, player, allow_extra_turn=False)
+                return
+            # Preserve this roll while financing the forced third-attempt fine.
+            self._debt_continuation = {"kind": "jail", "steps": d1 + d2}
+            payment = self._build_payment_entry(JAIL_FINE, None, "JAIL_FINE", kind="JAIL")
+            debt = self._request_payment(player, payment, events, turn_index=turn_index, rolled_double=False)
+            if debt is not None:
+                self._request_decision(debt, events)
+            else:
+                self._continue_after_debt(player, events)
+            return
+        if action == "pay_jail_fine":
+            self._apply_cash_delta(player, -JAIL_FINE, "JAIL_FINE", events, turn_index=turn_index)
+        elif action == "use_get_out_of_jail_card":
+            player.get_out_of_jail_cards -= 1
+            self._return_jail_card(player)
+        else:
+            raise ValueError(f"Unsupported action: {action}")
+        player.in_jail = False
+        player.jail_turns = 0
+        self._roll_and_move(player, events)
 
     def build_summary(self) -> dict[str, Any]:
         winner_id = self._determine_winner()
@@ -546,148 +383,24 @@ class Engine:
             "reason": self._stop_reason or "TURN_LIMIT",
         }
 
-    def _run_turn(self) -> tuple[list[Event], DecisionPoint | None]:
-        events: list[Event] = []
-        current_player = self._current_player()
-        if current_player.bankrupt:
-            self.state.active_player_id = self._next_active_player_id(current_player.player_id)
-            return events, None
-
-        turn_index = self.state.turn_index
-        current_id = current_player.player_id
+    def _run_turn(self, events: list[Event]) -> None:
+        player = self._current_player()
+        if player.bankrupt:
+            self.state.active_player_id = self._next_active_player_id(player.player_id)
+            return
 
         self.state.phase = "START_TURN"
-        self.state.active_player_id = current_id
-        events.append(self._build_event("TURN_STARTED", self._actor_engine(), {}, turn_index=turn_index))
-
-        if current_player.in_jail:
-            if current_player.jail_turns >= 3 and current_player.cash < JAIL_FINE:
-                self._handle_bankruptcy(current_player, None, events, turn_index=turn_index)
-                current_player.in_jail = False
-                current_player.jail_turns = 0
-                self._end_turn(events, current_player, allow_extra_turn=False)
-                return events, None
-            jail_decision = self._build_jail_decision(current_player)
-            self.state.phase = "AWAITING_DECISION"
-            self._pending_decision = jail_decision
-            self._pending_turn = {"player_id": current_id, "decision_type": "JAIL_DECISION"}
-            events.append(
-                self._build_event(
-                    "LLM_DECISION_REQUESTED",
-                    self._actor_engine(),
-                    {
-                        "decision_id": jail_decision["decision_id"],
-                        "player_id": current_id,
-                        "decision_type": jail_decision["decision_type"],
-                    },
-                    turn_index=turn_index,
-                )
-            )
-            return events, jail_decision
-
-        d1, d2 = self._rng.roll_dice()
-        is_double = d1 == d2
-        if self._allow_extra_turns:
-            if is_double:
-                current_player.doubles_count += 1
-            else:
-                current_player.doubles_count = 0
+        self.state.active_player_id = player.player_id
+        events.append(self._build_event("TURN_STARTED", self._actor_engine(), {}, turn_index=self.state.turn_index))
+        if not player.in_jail:
+            self._roll_and_move(player, events)
+        elif player.jail_turns >= 3 and player.cash < JAIL_FINE:
+            self._handle_bankruptcy(player, None, events, turn_index=self.state.turn_index)
+            player.in_jail = False
+            player.jail_turns = 0
+            self._end_turn(events, player, allow_extra_turn=False)
         else:
-            current_player.doubles_count = 0
-        rolled_double = is_double and self._allow_extra_turns
-
-        self.state.phase = "RESOLVING_MOVE"
-        events.append(
-            self._build_event(
-                "DICE_ROLLED",
-                self._actor_player(current_id),
-                {"d1": d1, "d2": d2, "is_double": is_double},
-                turn_index=turn_index,
-            )
-        )
-
-        if self._allow_extra_turns and is_double and current_player.doubles_count >= 3:
-            self._send_player_to_jail(
-                current_player,
-                events,
-                reason="THREE_DOUBLES",
-                turn_index=turn_index,
-            )
-            self._end_turn(events, current_player, allow_extra_turn=False)
-            return events, None
-
-        move_decision, decision_space_index = self._move_player(
-            current_player,
-            d1 + d2,
-            events,
-            turn_index=turn_index,
-            rolled_double=rolled_double,
-        )
-        if move_decision is not None:
-            self.state.phase = "AWAITING_DECISION"
-            self._pending_decision = move_decision
-            self._pending_turn = {
-                "rolled_double": rolled_double,
-                "space_index": (
-                    decision_space_index if decision_space_index is not None else current_player.position
-                ),
-                "player_id": current_id,
-            }
-            events.append(
-                self._build_event(
-                    "LLM_DECISION_REQUESTED",
-                    self._actor_engine(),
-                    {
-                        "decision_id": move_decision["decision_id"],
-                        "player_id": move_decision["player_id"],
-                        "decision_type": move_decision["decision_type"],
-                    },
-                    turn_index=turn_index,
-                )
-            )
-            return events, move_decision
-
-        post_decision = self._maybe_start_post_turn_decision(
-            events,
-            current_player,
-            rolled_double=rolled_double,
-        )
-        return events, post_decision
-
-    def _move_player(
-        self,
-        player: PlayerState,
-        steps: int,
-        events: list[Event],
-        *,
-        turn_index: int,
-        rolled_double: bool,
-    ) -> tuple[DecisionPoint | None, int | None]:
-        from_pos = player.position
-        board_size = len(self.state.board)
-        to_pos = (from_pos + steps) % board_size
-        passed_go = to_pos < from_pos
-        player.position = to_pos
-        events.append(
-            self._build_event(
-                "PLAYER_MOVED",
-                self._actor_player(player.player_id),
-                {"from": from_pos, "to": to_pos, "passed_go": passed_go},
-                turn_index=turn_index,
-            )
-        )
-        if passed_go:
-            self._apply_cash_delta(player, 200, "PASS_GO", events, turn_index=turn_index)
-        space = self.state.board[to_pos]
-        decision, decision_space_index = self._resolve_landing(
-            player,
-            space,
-            steps,
-            events,
-            turn_index=turn_index,
-            rolled_double=rolled_double,
-        )
-        return decision, decision_space_index
+            self._request_decision(self._build_jail_decision(player), events)
 
     def _send_player_to_jail(
         self,
@@ -720,82 +433,48 @@ class Engine:
             )
         )
 
-    def _roll_and_move(
-        self,
-        player: PlayerState,
-        events: list[Event],
-        *,
-        turn_index: int,
-    ) -> DecisionPoint | None:
+    def _roll_dice(self, player: PlayerState, events: list[Event]) -> tuple[int, int]:
         d1, d2 = self._rng.roll_dice()
-        return self._move_after_roll(player, d1, d2, events, turn_index=turn_index)
-
-    def _move_after_roll(
-        self,
-        player: PlayerState,
-        d1: int,
-        d2: int,
-        events: list[Event],
-        *,
-        turn_index: int,
-    ) -> DecisionPoint | None:
-        is_double = d1 == d2
-        if self._allow_extra_turns:
-            if is_double:
-                player.doubles_count += 1
-            else:
-                player.doubles_count = 0
-        else:
-            player.doubles_count = 0
-        rolled_double = is_double and self._allow_extra_turns
         self.state.phase = "RESOLVING_MOVE"
         events.append(
             self._build_event(
                 "DICE_ROLLED",
                 self._actor_player(player.player_id),
-                {"d1": d1, "d2": d2, "is_double": is_double},
-                turn_index=turn_index,
+                {"d1": d1, "d2": d2, "is_double": d1 == d2},
+                turn_index=self.state.turn_index,
             )
         )
-        if self._allow_extra_turns and is_double and player.doubles_count >= 3:
-            self._send_player_to_jail(
-                player,
-                events,
-                reason="THREE_DOUBLES",
-                turn_index=turn_index,
-            )
+        return d1, d2
+
+    def _roll_and_move(self, player: PlayerState, events: list[Event]) -> None:
+        d1, d2 = self._roll_dice(player, events)
+        rolled_double = d1 == d2 and self._allow_extra_turns
+        player.doubles_count = player.doubles_count + 1 if rolled_double else 0
+        if player.doubles_count >= 3:
+            self._send_player_to_jail(player, events, reason="THREE_DOUBLES", turn_index=self.state.turn_index)
             self._end_turn(events, player, allow_extra_turn=False)
-            return None
-        decision, decision_space_index = self._move_player(
-            player,
-            d1 + d2,
-            events,
-            turn_index=turn_index,
-            rolled_double=rolled_double,
+            return
+        self._move_after_dice(player, d1 + d2, events, rolled_double=rolled_double)
+
+    def _move_after_dice(
+        self,
+        player: PlayerState,
+        steps: int,
+        events: list[Event],
+        *,
+        rolled_double: bool,
+    ) -> DecisionPoint | None:
+        turn_index = self.state.turn_index
+        target = self._move_player_no_resolve(
+            player, player.position + steps, events, turn_index=turn_index, collect_go=True,
+        )
+        decision, space_index = self._resolve_landing(
+            player, self.state.board[target], steps, events, turn_index=turn_index, rolled_double=rolled_double,
         )
         if decision is not None:
-            self.state.phase = "AWAITING_DECISION"
-            self._pending_decision = decision
-            self._pending_turn = {
-                "rolled_double": rolled_double,
-                "space_index": (
-                    decision_space_index if decision_space_index is not None else player.position
-                ),
-                "player_id": decision["player_id"],
-            }
-            events.append(
-                self._build_event(
-                    "LLM_DECISION_REQUESTED",
-                    self._actor_engine(),
-                    {
-                        "decision_id": decision["decision_id"],
-                        "player_id": decision["player_id"],
-                        "decision_type": decision["decision_type"],
-                    },
-                    turn_index=turn_index,
-                )
+            return self._request_decision(
+                decision, events, rolled_double=rolled_double, space_index=space_index,
             )
-            return decision
         return self._maybe_start_post_turn_decision(events, player, rolled_double=rolled_double)
 
     def _resolve_landing(
@@ -808,21 +487,9 @@ class Engine:
         turn_index: int,
         rolled_double: bool,
     ) -> tuple[DecisionPoint | None, int | None]:
-        if space.kind == "CHANCE":
+        if space.kind in {"CHANCE", "COMMUNITY_CHEST"}:
             return self._draw_card(
-                "CHANCE",
-                player,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-        if space.kind == "COMMUNITY_CHEST":
-            return self._draw_card(
-                "COMMUNITY_CHEST",
-                player,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
+                space.kind, player, events, turn_index=turn_index, rolled_double=rolled_double,
             )
         if space.kind in OWNABLE_KINDS:
             if space.owner_id is None:
@@ -917,57 +584,74 @@ class Engine:
         turn_index: int,
         rolled_double: bool,
     ) -> tuple[DecisionPoint | None, int | None]:
-        if card_id == "ADVANCE_TO_GO":
+        if card_id in CARD_DESTINATIONS:
             return self._move_player_to(
-                player,
-                0,
-                events,
-                turn_index=turn_index,
-                collect_go=True,
-                rolled_double=rolled_double,
+                player, SPACE_INDEX_BY_KEY[CARD_DESTINATIONS[card_id]], events,
+                turn_index=turn_index, collect_go=True, rolled_double=rolled_double,
             )
-        if card_id == "GO_TO_ILLINOIS_AVE":
-            target = self._space_index_by_name.get("Illinois Avenue", 24)
+        if card_id == "GO_BACK_3_SPACES":
             return self._move_player_to(
-                player,
-                target,
-                events,
-                turn_index=turn_index,
-                collect_go=True,
-                rolled_double=rolled_double,
+                player, player.position - 3, events,
+                turn_index=turn_index, collect_go=False, rolled_double=rolled_double,
             )
-        if card_id == "GO_TO_ST_CHARLES_PLACE":
-            target = self._space_index_by_name.get("St. Charles Place", 11)
-            return self._move_player_to(
-                player,
-                target,
-                events,
-                turn_index=turn_index,
-                collect_go=True,
-                rolled_double=rolled_double,
+        if card_id == "GO_TO_JAIL":
+            self._send_player_to_jail(player, events, reason=f"{deck_type}_CARD", turn_index=turn_index)
+            return None, None
+        if card_id in NEAREST_SPACES:
+            return self._nearest_card_landing(
+                NEAREST_SPACES[card_id], player, events, turn_index=turn_index, rolled_double=rolled_double,
             )
-        if card_id in {"GO_TO_NEAREST_UTILITY"}:
-            target = self._find_next_index(player.position, "UTILITY")
-            space = self.state.board[target]
-            self._move_player_no_resolve(
-                player,
-                target,
-                events,
-                turn_index=turn_index,
-                collect_go=True,
-            )
-            if space.owner_id is None or space.owner_id == player.player_id or space.mortgaged:
-                return self._resolve_landing(
-                    player,
-                    space,
-                    0,
-                    events,
-                    turn_index=turn_index,
-                    rolled_double=rolled_double,
-                )
-            owner = self._find_player(space.owner_id)
-            if owner is None or owner.bankrupt:
+        if card_id == "BIRTHDAY_COLLECT_10_FROM_EACH_PLAYER":
+            self._debt_continuation = {
+                "kind": "birthday",
+                "recipient": player.player_id,
+                "rolled_double": rolled_double,
+                "payers": [
+                    other.player_id for other in self.state.players
+                    if other.player_id != player.player_id and not other.bankrupt
+                ],
+            }
+            return self._collect_birthday(events), None
+        if card_id == "ELECTED_CHAIRMAN_PAY_EACH_PLAYER_50":
+            payments = [
+                self._build_payment_entry(50, other.player_id, card_id, kind="CARD")
+                for other in self.state.players
+                if other.player_id != player.player_id and not other.bankrupt
+            ]
+        else:
+            delta = CARD_CASH_DELTAS.get(card_id, 0)
+            if card_id in REPAIR_RATES:
+                delta = -self._repairs_cost(player.player_id, *REPAIR_RATES[card_id])
+            if delta >= 0:
+                if delta:
+                    self._apply_cash_delta(player, delta, card_id, events, turn_index=turn_index)
                 return None, None
+            payments = [self._build_payment_entry(-delta, None, card_id, kind="CARD")]
+        decision = self._process_payment_queue(
+            player, payments, events, turn_index=turn_index, rolled_double=rolled_double,
+        )
+        return (decision, player.position) if decision else (None, None)
+
+    def _nearest_card_landing(
+        self,
+        kind: str,
+        player: PlayerState,
+        events: list[Event],
+        *,
+        turn_index: int,
+        rolled_double: bool,
+    ) -> tuple[DecisionPoint | None, int | None]:
+        target = self._find_next_index(player.position, kind)
+        space = self.state.board[target]
+        self._move_player_no_resolve(player, target, events, turn_index=turn_index, collect_go=True)
+        if space.owner_id is None or space.owner_id == player.player_id or space.mortgaged:
+            return self._resolve_landing(
+                player, space, 0, events, turn_index=turn_index, rolled_double=rolled_double,
+            )
+        owner = self._find_player(space.owner_id)
+        if owner is None or owner.bankrupt:
+            return None, None
+        if kind == "UTILITY":
             d1, d2 = self._rng.roll_dice()
             events.append(
                 self._build_event(
@@ -977,245 +661,13 @@ class Engine:
                     turn_index=turn_index,
                 )
             )
-            amount = (d1 + d2) * UTILITY_CARD_MULTIPLIER
-            payment = self._build_payment_entry(
-                amount,
-                owner.player_id,
-                "RENT",
-                kind="RENT",
-                space_index=space.index,
-            )
-            decision = self._request_payment(
-                player,
-                payment,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-            if decision is None:
-                return None, None
-            return decision, space.index
-        if card_id in {"GO_TO_NEAREST_RAILROAD_A", "GO_TO_NEAREST_RAILROAD_B"}:
-            target = self._find_next_index(player.position, "RAILROAD")
-            space = self.state.board[target]
-            self._move_player_no_resolve(
-                player,
-                target,
-                events,
-                turn_index=turn_index,
-                collect_go=True,
-            )
-            if space.owner_id is None or space.owner_id == player.player_id or space.mortgaged:
-                return self._resolve_landing(
-                    player,
-                    space,
-                    0,
-                    events,
-                    turn_index=turn_index,
-                    rolled_double=rolled_double,
-                )
-            owner = self._find_player(space.owner_id)
-            if owner is None or owner.bankrupt:
-                return None, None
-            owned = self._count_owned(owner.player_id, "RAILROAD")
-            if owned <= 0:
-                return None, None
-            rent = RAILROAD_RENTS[min(owned, 4) - 1] * 2
-            payment = self._build_payment_entry(
-                rent,
-                owner.player_id,
-                "RENT",
-                kind="RENT",
-                space_index=space.index,
-            )
-            decision = self._request_payment(
-                player,
-                payment,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-            if decision is None:
-                return None, None
-            return decision, space.index
-        if card_id == "BANK_PAYS_YOU_DIVIDEND_50":
-            self._apply_cash_delta(player, 50, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "GO_BACK_3_SPACES":
-            target = (player.position - 3) % len(self.state.board)
-            return self._move_player_to(
-                player,
-                target,
-                events,
-                turn_index=turn_index,
-                collect_go=False,
-                rolled_double=rolled_double,
-            )
-        if card_id == "GO_TO_JAIL":
-            self._send_player_to_jail(
-                player,
-                events,
-                reason=f"{deck_type}_CARD",
-                turn_index=turn_index,
-            )
-            return None, None
-        if card_id == "GENERAL_REPAIRS":
-            total = self._repairs_cost(
-                player.player_id,
-                CHANCE_REPAIR_HOUSE_COST,
-                CHANCE_REPAIR_HOTEL_COST,
-            )
-            if total > 0:
-                payment = self._build_payment_entry(total, None, card_id, kind="CARD")
-                decision = self._request_payment(
-                    player,
-                    payment,
-                    events,
-                    turn_index=turn_index,
-                    rolled_double=rolled_double,
-                )
-                if decision is None:
-                    return None, None
-                return decision, player.position
-            return None, None
-        if card_id == "PAY_POOR_TAX_15":
-            payment = self._build_payment_entry(15, None, card_id, kind="CARD")
-            decision = self._request_payment(
-                player,
-                payment,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-            if decision is None:
-                return None, None
-            return decision, player.position
-        if card_id == "TAKE_TRIP_TO_READING_RR":
-            target = self._space_index_by_name.get("Reading Railroad", 5)
-            return self._move_player_to(
-                player,
-                target,
-                events,
-                turn_index=turn_index,
-                collect_go=True,
-                rolled_double=rolled_double,
-            )
-        if card_id == "ADVANCE_TO_BOARDWALK":
-            target = self._space_index_by_name.get("Boardwalk", 39)
-            return self._move_player_to(
-                player,
-                target,
-                events,
-                turn_index=turn_index,
-                collect_go=True,
-                rolled_double=rolled_double,
-            )
-        if card_id == "ELECTED_CHAIRMAN_PAY_EACH_PLAYER_50":
-            payments = [
-                self._build_payment_entry(50, other.player_id, card_id, kind="CARD")
-                for other in self.state.players
-                if other.player_id != player.player_id and not other.bankrupt
-            ]
-            decision = self._process_payment_queue(
-                player,
-                payments,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-            if decision is None:
-                return None, None
-            return decision, player.position
-        if card_id == "BUILDING_LOAN_MATURES_RECEIVE_150":
-            self._apply_cash_delta(player, 150, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "BANK_ERROR_COLLECT_200":
-            self._apply_cash_delta(player, 200, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "DOCTOR_FEE_PAY_50":
-            payment = self._build_payment_entry(50, None, card_id, kind="CARD")
-            decision = self._request_payment(
-                player,
-                payment,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-            if decision is None:
-                return None, None
-            return decision, player.position
-        if card_id == "SALE_OF_STOCK_COLLECT_50":
-            self._apply_cash_delta(player, 50, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "HOLIDAY_FUND_RECEIVE_100":
-            self._apply_cash_delta(player, 100, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "INCOME_TAX_REFUND_COLLECT_20":
-            self._apply_cash_delta(player, 20, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "BIRTHDAY_COLLECT_10_FROM_EACH_PLAYER":
-            self._debt_continuation = {
-                "kind": "birthday", "recipient": player.player_id, "rolled_double": rolled_double,
-                "payers": [other.player_id for other in self.state.players
-                           if other.player_id != player.player_id and not other.bankrupt],
-            }
-            return self._collect_birthday(events), None
-        if card_id == "LIFE_INSURANCE_COLLECT_100":
-            self._apply_cash_delta(player, 100, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "HOSPITAL_FEES_PAY_100":
-            payment = self._build_payment_entry(100, None, card_id, kind="CARD")
-            decision = self._request_payment(
-                player,
-                payment,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-            if decision is None:
-                return None, None
-            return decision, player.position
-        if card_id == "SCHOOL_FEES_PAY_50":
-            payment = self._build_payment_entry(50, None, card_id, kind="CARD")
-            decision = self._request_payment(
-                player,
-                payment,
-                events,
-                turn_index=turn_index,
-                rolled_double=rolled_double,
-            )
-            if decision is None:
-                return None, None
-            return decision, player.position
-        if card_id == "CONSULTANCY_FEE_COLLECT_25":
-            self._apply_cash_delta(player, 25, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "STREET_REPAIRS":
-            total = self._repairs_cost(
-                player.player_id,
-                COMMUNITY_REPAIR_HOUSE_COST,
-                COMMUNITY_REPAIR_HOTEL_COST,
-            )
-            if total > 0:
-                payment = self._build_payment_entry(total, None, card_id, kind="CARD")
-                decision = self._request_payment(
-                    player,
-                    payment,
-                    events,
-                    turn_index=turn_index,
-                    rolled_double=rolled_double,
-                )
-                if decision is None:
-                    return None, None
-                return decision, player.position
-            return None, None
-        if card_id == "BEAUTY_CONTEST_COLLECT_10":
-            self._apply_cash_delta(player, 10, card_id, events, turn_index=turn_index)
-            return None, None
-        if card_id == "INHERIT_100":
-            self._apply_cash_delta(player, 100, card_id, events, turn_index=turn_index)
-            return None, None
-        return None, None
+            rent = (d1 + d2) * UTILITY_CARD_MULTIPLIER
+        else:
+            rent = self._calculate_rent(space, owner, 0) * 2
+        decision = self._pay_rent(
+            player, owner, rent, target, events, turn_index=turn_index, rolled_double=rolled_double,
+        )
+        return (decision, target) if decision else (None, None)
 
     def _move_player_to(
         self,
@@ -1295,33 +747,35 @@ class Engine:
         deck = self._chance_deck if deck_type == "CHANCE" else self._community_chest_deck
         deck.append("GET_OUT_OF_JAIL_FREE")
 
-    def _build_buy_or_auction_decision(self, player: PlayerState, space: SpaceState) -> DecisionPoint:
+    def _build_decision(
+        self,
+        player_id: str,
+        decision_type: str,
+        legal_actions: list[dict[str, Any]],
+        **context: dict[str, Any],
+    ) -> DecisionPoint:
         decision_id = f"{self.run_id}-dec-{self._decision_seq:06d}"
         self._decision_seq += 1
-        legal_actions: list[dict[str, Any]] = []
-        if space.price is not None and player.cash >= space.price:
-            legal_actions.append(self._build_space_action("buy_property", highlight=[space.index]))
-        legal_actions.append(self._build_space_action("start_auction"))
         return {
             "schema_version": "v1",
             "run_id": self.run_id,
             "decision_id": decision_id,
             "turn_index": self.state.turn_index,
-            "player_id": player.player_id,
-            "decision_type": "BUY_OR_AUCTION_DECISION",
+            "player_id": player_id,
+            "decision_type": decision_type,
             "state": self.get_snapshot(),
+            **context,
             "legal_actions": legal_actions,
         }
 
+    def _build_buy_or_auction_decision(self, player: PlayerState, space: SpaceState) -> DecisionPoint:
+        legal_actions: list[dict[str, Any]] = []
+        if space.price is not None and player.cash >= space.price:
+            legal_actions.append(self._build_space_action("buy_property", highlight=[space.index]))
+        legal_actions.append(self._build_space_action("start_auction"))
+        return self._build_decision(player.player_id, "BUY_OR_AUCTION_DECISION", legal_actions)
+
     def _build_auction_bid_decision(self, auction: AuctionState) -> DecisionPoint:
-        decision_id = f"{self.run_id}-dec-{self._decision_seq:06d}"
-        self._decision_seq += 1
-        current_bidder = None
-        if auction.active_bidders_player_ids:
-            if 0 <= auction.current_bidder_index < len(auction.active_bidders_player_ids):
-                current_bidder = auction.active_bidders_player_ids[auction.current_bidder_index]
-            else:
-                current_bidder = auction.active_bidders_player_ids[0]
         legal_actions: list[dict[str, Any]] = [
             self._build_space_action(
                 "bid_auction",
@@ -1329,44 +783,21 @@ class Engine:
             ),
             self._build_space_action("drop_out"),
         ]
-        return {
-            "schema_version": "v1",
-            "run_id": self.run_id,
-            "decision_id": decision_id,
-            "turn_index": self.state.turn_index,
-            "player_id": current_bidder or auction.initiator_player_id,
-            "decision_type": "AUCTION_BID_DECISION",
-            "state": self.get_snapshot(),
-            "legal_actions": legal_actions,
-        }
+        return self._build_decision(
+            auction.current_bidder or auction.initiator_player_id, "AUCTION_BID_DECISION", legal_actions,
+        )
 
     def _build_jail_decision(self, player: PlayerState) -> DecisionPoint:
-        decision_id = f"{self.run_id}-dec-{self._decision_seq:06d}"
-        self._decision_seq += 1
         legal_actions: list[dict[str, Any]] = []
-        if player.jail_turns >= 3:
-            if player.cash >= JAIL_FINE:
-                legal_actions.append(self._build_space_action("pay_jail_fine"))
-        else:
-            if player.cash >= JAIL_FINE:
-                legal_actions.append(self._build_space_action("pay_jail_fine"))
+        if player.cash >= JAIL_FINE:
+            legal_actions.append(self._build_space_action("pay_jail_fine"))
+        if player.jail_turns < 3:
             legal_actions.append(self._build_space_action("roll_for_doubles"))
             if player.get_out_of_jail_cards > 0:
                 legal_actions.append(self._build_space_action("use_get_out_of_jail_card"))
-        return {
-            "schema_version": "v1",
-            "run_id": self.run_id,
-            "decision_id": decision_id,
-            "turn_index": self.state.turn_index,
-            "player_id": player.player_id,
-            "decision_type": "JAIL_DECISION",
-            "state": self.get_snapshot(),
-            "legal_actions": legal_actions,
-        }
+        return self._build_decision(player.player_id, "JAIL_DECISION", legal_actions)
 
     def _build_post_turn_action_decision(self, player: PlayerState) -> DecisionPoint:
-        decision_id = f"{self.run_id}-dec-{self._decision_seq:06d}"
-        self._decision_seq += 1
         options = self._compute_post_turn_options(player)
         options["max_trade_exchanges"] = self._max_trade_exchanges
         legal_actions: list[dict[str, Any]] = [
@@ -1379,45 +810,10 @@ class Engine:
                     args_schema=self._args_schema_trade_offer(include_to_player=True),
                 )
             )
-        if options["mortgageable_space_indices"]:
-            legal_actions.append(
-                self._build_space_action(
-                    "mortgage_property",
-                    args_schema=self._args_schema_space_key(),
-                )
-            )
-        if options["unmortgageable_space_indices"]:
-            legal_actions.append(
-                self._build_space_action(
-                    "unmortgage_property",
-                    args_schema=self._args_schema_space_key(),
-                )
-            )
-        if options["buildable_space_indices"]:
-            legal_actions.append(
-                self._build_space_action(
-                    "build_houses_or_hotel",
-                    args_schema=self._args_schema_plan("build_plan"),
-                )
-            )
-        if options["sellable_building_space_indices"]:
-            legal_actions.append(
-                self._build_space_action(
-                    "sell_houses_or_hotel",
-                    args_schema=self._args_schema_plan("sell_plan"),
-                )
-            )
-        return {
-            "schema_version": "v1",
-            "run_id": self.run_id,
-            "decision_id": decision_id,
-            "turn_index": self.state.turn_index,
-            "player_id": player.player_id,
-            "decision_type": "POST_TURN_ACTION_DECISION",
-            "state": self.get_snapshot(),
-            "post_turn": {"options": options},
-            "legal_actions": legal_actions,
-        }
+        legal_actions.extend(self._property_actions(options))
+        return self._build_decision(
+            player.player_id, "POST_TURN_ACTION_DECISION", legal_actions, post_turn={"options": options},
+        )
 
     def _build_liquidation_decision(
         self,
@@ -1426,60 +822,58 @@ class Engine:
         *,
         options: dict[str, list[int]],
     ) -> DecisionPoint:
-        decision_id = f"{self.run_id}-dec-{self._decision_seq:06d}"
-        self._decision_seq += 1
-        legal_actions: list[dict[str, Any]] = []
-        if options["mortgageable_space_indices"]:
-            legal_actions.append(
-                self._build_space_action(
-                    "mortgage_property",
-                    args_schema=self._args_schema_space_key(),
-                )
-            )
-        if options["sellable_building_space_indices"]:
-            legal_actions.append(
-                self._build_space_action(
-                    "sell_houses_or_hotel",
-                    args_schema=self._args_schema_plan("sell_plan"),
-                )
-            )
+        legal_actions = self._property_actions(options)
         legal_actions.append(self._build_space_action("declare_bankruptcy"))
         owed_amount = int(payment.get("amount", 0))
-        return {
-            "schema_version": "v1",
-            "run_id": self.run_id,
-            "decision_id": decision_id,
-            "turn_index": self.state.turn_index,
-            "player_id": player.player_id,
-            "decision_type": "LIQUIDATION_DECISION",
-            "state": self.get_snapshot(),
-            "liquidation": {
+        return self._build_decision(
+            player.player_id, "LIQUIDATION_DECISION", legal_actions,
+            liquidation={
                 "owed_amount": owed_amount,
                 "owed_to_player_id": payment.get("to_player_id"),
                 "reason": payment.get("reason"),
                 "shortfall": max(owed_amount - player.cash, 0),
                 "options": options,
             },
-            "legal_actions": legal_actions,
-        }
+        )
+
+    def _property_actions(self, options: dict[str, Any]) -> list[dict[str, Any]]:
+        # This order is part of the model's legal-action menu.
+        actions = []
+        if options["mortgageable_space_indices"]:
+            actions.append(self._build_space_action("mortgage_property", args_schema=self._args_schema_space_key()))
+        if options.get("unmortgageable_space_indices"):
+            actions.append(self._build_space_action("unmortgage_property", args_schema=self._args_schema_space_key()))
+        if options.get("buildable_space_indices"):
+            actions.append(self._build_space_action(
+                "build_houses_or_hotel", args_schema=self._args_schema_plan("build_plan"),
+            ))
+        if options["sellable_building_space_indices"]:
+            actions.append(self._build_space_action(
+                "sell_houses_or_hotel", args_schema=self._args_schema_plan("sell_plan"),
+            ))
+        return actions
 
     def _compute_post_turn_options(self, player: PlayerState) -> dict[str, Any]:
+        mortgageable, unmortgageable = self._mortgage_options(player)
+        buildable, sellable = self._building_options(player)
         return {
             "can_trade_with": [
                 other.player_id
                 for other in self.state.players
                 if other.player_id != player.player_id and not other.bankrupt
             ],
-            "mortgageable_space_indices": self._mortgageable_space_indices(player),
-            "unmortgageable_space_indices": self._unmortgageable_space_indices(player),
-            "buildable_space_indices": self._buildable_space_indices(player),
-            "sellable_building_space_indices": self._sellable_building_space_indices(player),
+            "mortgageable_space_indices": mortgageable,
+            "unmortgageable_space_indices": unmortgageable,
+            "buildable_space_indices": buildable,
+            "sellable_building_space_indices": sellable,
         }
 
     def _compute_liquidation_options(self, player: PlayerState) -> dict[str, list[int]]:
+        mortgageable, _ = self._mortgage_options(player)
+        _, sellable = self._building_options(player)
         return {
-            "mortgageable_space_indices": self._mortgageable_space_indices(player),
-            "sellable_building_space_indices": self._sellable_building_space_indices(player),
+            "mortgageable_space_indices": mortgageable,
+            "sellable_building_space_indices": sellable,
         }
 
     def _maybe_start_post_turn_decision(
@@ -1489,33 +883,12 @@ class Engine:
         *,
         rolled_double: bool,
     ) -> DecisionPoint | None:
-        if player.bankrupt:
+        if player.bankrupt or player.in_jail:
             self._end_turn(events, player, allow_extra_turn=False)
             return None
-        if player.in_jail:
-            self._end_turn(events, player, allow_extra_turn=False)
-            return None
-        decision = self._build_post_turn_action_decision(player)
-        self.state.phase = "AWAITING_DECISION"
-        self._pending_decision = decision
-        self._pending_turn = {
-            "player_id": player.player_id,
-            "decision_type": "POST_TURN_ACTION_DECISION",
-            "rolled_double": rolled_double,
-        }
-        events.append(
-            self._build_event(
-                "LLM_DECISION_REQUESTED",
-                self._actor_engine(),
-                {
-                    "decision_id": decision["decision_id"],
-                    "player_id": player.player_id,
-                    "decision_type": decision["decision_type"],
-                },
-                turn_index=self.state.turn_index,
-            )
+        return self._request_decision(
+            self._build_post_turn_action_decision(player), events, rolled_double=rolled_double,
         )
-        return decision
 
     def _auction_bidders_in_order(self, start_after_id: str) -> list[str]:
         if not self.state.players:
@@ -1577,25 +950,7 @@ class Engine:
                 turn_index=self.state.turn_index,
             )
         )
-        decision = self._build_auction_bid_decision(auction)
-        self._pending_decision = decision
-        self._pending_turn = {
-            "player_id": decision["player_id"],
-            "decision_type": "AUCTION_BID_DECISION",
-        }
-        events.append(
-            self._build_event(
-                "LLM_DECISION_REQUESTED",
-                self._actor_engine(),
-                {
-                    "decision_id": decision["decision_id"],
-                    "player_id": decision["player_id"],
-                    "decision_type": decision["decision_type"],
-                },
-                turn_index=self.state.turn_index,
-            )
-        )
-        return decision
+        return self._request_decision(self._build_auction_bid_decision(auction), events)
 
     def _apply_auction_bid(
         self,
@@ -1685,7 +1040,7 @@ class Engine:
         if winner_id is not None and winning_bid is not None:
             winner = self._find_player(winner_id)
             if winner is not None:
-                self._apply_auction_purchase(winner, space, winning_bid, events)
+                self._apply_property_purchase(winner, space, events, auction_price=winning_bid)
         events.append(
             self._build_event(
                 "AUCTION_ENDED",
@@ -1704,13 +1059,7 @@ class Engine:
         if turn_owner is None:
             return
         self.state.active_player_id = turn_owner.player_id
-        decision = self._maybe_start_post_turn_decision(
-            events,
-            turn_owner,
-            rolled_double=auction.rolled_double,
-        )
-        if decision is not None:
-            return
+        self._maybe_start_post_turn_decision(events, turn_owner, rolled_double=auction.rolled_double)
 
     def _trade_other_player_id(self, trade: TradeThread, player_id: str) -> str:
         if player_id == trade.initiator_player_id:
@@ -1732,8 +1081,10 @@ class Engine:
     def _parse_trade_bundle(self, payload: dict[str, Any], *, field_name: str) -> TradeBundle:
         if not isinstance(payload, dict):
             raise ValueError(f"Invalid trade bundle for {field_name}.")
+        if not _integer(payload.get("cash")) or not _integer(payload.get("get_out_of_jail_cards")):
+            raise ValueError("Trade cash and jail card counts must be integers.")
         cash = int(payload.get("cash", 0))
-        properties = payload.get("properties", [])
+        properties = payload.get("properties")
         cards = int(payload.get("get_out_of_jail_cards", 0))
         if cash < 0 or cards < 0:
             raise ValueError("Trade bundle values must be non-negative.")
@@ -1806,7 +1157,7 @@ class Engine:
             return False
         return True
 
-    def _validate_trade_acceptance(self, trade: TradeThread) -> None:
+    def _validate_trade_acceptance(self, trade: TradeThread) -> tuple[PlayerState, PlayerState]:
         offerer = self._find_player(trade.current_offer.from_player_id)
         if offerer is None:
             raise ValueError("Missing trade offerer.")
@@ -1824,6 +1175,7 @@ class Engine:
         )
         if offerer_cash_after < 0 or receiver_cash_after < 0:
             raise ValueError("Trade would result in negative cash.")
+        return offerer, receiver
 
     def _transfer_property(
         self,
@@ -1869,15 +1221,7 @@ class Engine:
             self._jail_card_sources.setdefault(to_player.player_id, []).append(source)
 
     def _apply_trade_accept(self, trade: TradeThread, events: list[Event]) -> None:
-        self._validate_trade_acceptance(trade)
-        offerer = self._find_player(trade.current_offer.from_player_id)
-        if offerer is None:
-            raise ValueError("Missing trade offerer.")
-        receiver_id = self._trade_other_player_id(trade, offerer.player_id)
-        receiver = self._find_player(receiver_id)
-        if receiver is None:
-            raise ValueError("Missing trade receiver.")
-
+        offerer, receiver = self._validate_trade_acceptance(trade)
         events.append(
             self._build_event(
                 "TRADE_ACCEPTED",
@@ -1897,48 +1241,24 @@ class Engine:
             self._apply_cash_delta(receiver, -request.cash, "TRADE_CASH", events, turn_index=self.state.turn_index)
             self._apply_cash_delta(offerer, request.cash, "TRADE_CASH", events, turn_index=self.state.turn_index)
 
-        for space_key in offer.properties:
-            space_index = self._space_index_from_key(space_key)
-            if space_index is None:
-                raise ValueError("Unknown trade property.")
-            self._transfer_property(
-                space_index,
-                from_player_id=offerer.player_id,
-                to_player_id=receiver.player_id,
-                events=events,
-            )
-        for space_key in request.properties:
-            space_index = self._space_index_from_key(space_key)
-            if space_index is None:
-                raise ValueError("Unknown trade property.")
-            self._transfer_property(
-                space_index,
-                from_player_id=receiver.player_id,
-                to_player_id=offerer.player_id,
-                events=events,
-            )
+        for source, target, bundle in ((offerer, receiver, offer), (receiver, offerer, request)):
+            for key in bundle.properties:
+                index = self._space_index_from_key(key)
+                if index is None:
+                    raise ValueError("Unknown trade property.")
+                self._transfer_property(
+                    index, from_player_id=source.player_id, to_player_id=target.player_id, events=events,
+                )
 
         self._transfer_jail_cards(offerer, receiver, offer.get_out_of_jail_cards)
         self._transfer_jail_cards(receiver, offerer, request.get_out_of_jail_cards)
 
-        offerer_interest = self._trade_interest_cost(request.properties)
-        receiver_interest = self._trade_interest_cost(offer.properties)
-        if offerer_interest:
-            self._apply_cash_delta(
-                offerer,
-                -offerer_interest,
-                "MORTGAGE_INTEREST",
-                events,
-                turn_index=self.state.turn_index,
-            )
-        if receiver_interest:
-            self._apply_cash_delta(
-                receiver,
-                -receiver_interest,
-                "MORTGAGE_INTEREST",
-                events,
-                turn_index=self.state.turn_index,
-            )
+        for recipient, bundle in ((offerer, request), (receiver, offer)):
+            interest = self._trade_interest_cost(bundle.properties)
+            if interest:
+                self._apply_cash_delta(
+                    recipient, -interest, "MORTGAGE_INTEREST", events, turn_index=self.state.turn_index,
+                )
 
     def _apply_trade_counter(
         self,
@@ -1947,21 +1267,9 @@ class Engine:
         action: dict[str, Any],
         events: list[Event],
     ) -> DecisionPoint | None:
-        args = action.get("args", {})
-        offer_bundle = self._parse_trade_bundle(args.get("offer"), field_name="offer")
-        request_bundle = self._parse_trade_bundle(args.get("request"), field_name="request")
-        counterparty_id = self._trade_other_player_id(trade, player.player_id)
-        counterparty = self._find_player(counterparty_id)
-        if counterparty is None:
-            raise ValueError("Missing trade counterparty.")
-        self._validate_trade_bundle(offer_bundle, player, allow_cash_overdraft=False)
-        self._validate_trade_bundle(request_bundle, counterparty, allow_cash_overdraft=True)
+        counterparty, exchange = self._validate_trade_exchange(player, action, trade=trade)
         trade.history.append(trade.current_offer)
-        trade.current_offer = TradeExchange(
-            from_player_id=player.player_id,
-            offer=offer_bundle,
-            request=request_bundle,
-        )
+        trade.current_offer = exchange
         trade.exchange_index += 1
         events.append(
             self._build_event(
@@ -1985,26 +1293,9 @@ class Engine:
             self.state.trade = None
             return self._resume_post_turn_after_trade(trade, events)
 
-        decision = self._build_trade_response_decision(trade, actor_player_id=counterparty.player_id)
-        self.state.phase = "AWAITING_DECISION"
-        self._pending_decision = decision
-        self._pending_turn = {
-            "player_id": decision["player_id"],
-            "decision_type": "TRADE_RESPONSE_DECISION",
-        }
-        events.append(
-            self._build_event(
-                "LLM_DECISION_REQUESTED",
-                self._actor_engine(),
-                {
-                    "decision_id": decision["decision_id"],
-                    "player_id": decision["player_id"],
-                    "decision_type": decision["decision_type"],
-                },
-                turn_index=self.state.turn_index,
-            )
+        return self._request_decision(
+            self._build_trade_response_decision(trade, actor_player_id=counterparty.player_id), events,
         )
-        return decision
 
     def _build_trade_response_decision(
         self,
@@ -2012,8 +1303,6 @@ class Engine:
         *,
         actor_player_id: str,
     ) -> DecisionPoint:
-        decision_id = f"{self.run_id}-dec-{self._decision_seq:06d}"
-        self._decision_seq += 1
         legal_actions: list[dict[str, Any]] = []
         if actor_player_id != trade.current_offer.from_player_id and self._can_accept_trade(trade):
             legal_actions.append(self._build_space_action("accept_trade"))
@@ -2024,16 +1313,7 @@ class Engine:
                 args_schema=self._args_schema_trade_offer(include_to_player=False),
             )
         )
-        return {
-            "schema_version": "v1",
-            "run_id": self.run_id,
-            "decision_id": decision_id,
-            "turn_index": self.state.turn_index,
-            "player_id": actor_player_id,
-            "decision_type": "TRADE_RESPONSE_DECISION",
-            "state": self.get_snapshot(),
-            "legal_actions": legal_actions,
-        }
+        return self._build_decision(actor_player_id, "TRADE_RESPONSE_DECISION", legal_actions)
 
     def _start_trade(
         self,
@@ -2043,30 +1323,14 @@ class Engine:
         *,
         rolled_double: bool,
     ) -> DecisionPoint | None:
-        args = action.get("args", {})
-        to_player_id = args.get("to_player_id")
-        if not isinstance(to_player_id, str):
-            raise ValueError("Missing trade counterparty.")
-        if to_player_id == player.player_id:
-            raise ValueError("Cannot trade with self.")
-        counterparty = self._find_player(to_player_id)
-        if counterparty is None or counterparty.bankrupt:
-            raise ValueError("Invalid trade counterparty.")
-        offer_bundle = self._parse_trade_bundle(args.get("offer"), field_name="offer")
-        request_bundle = self._parse_trade_bundle(args.get("request"), field_name="request")
-        self._validate_trade_bundle(offer_bundle, player, allow_cash_overdraft=False)
-        self._validate_trade_bundle(request_bundle, counterparty, allow_cash_overdraft=True)
+        counterparty, exchange = self._validate_trade_exchange(player, action)
         trade = TradeThread(
             initiator_player_id=player.player_id,
             counterparty_player_id=counterparty.player_id,
             max_exchanges=self._max_trade_exchanges,
             exchange_index=0,
             history=[],
-            current_offer=TradeExchange(
-                from_player_id=player.player_id,
-                offer=offer_bundle,
-                request=request_bundle,
-            ),
+            current_offer=exchange,
             turn_owner_player_id=player.player_id,
             rolled_double=rolled_double,
         )
@@ -2079,26 +1343,9 @@ class Engine:
                 turn_index=self.state.turn_index,
             )
         )
-        decision = self._build_trade_response_decision(trade, actor_player_id=counterparty.player_id)
-        self.state.phase = "AWAITING_DECISION"
-        self._pending_decision = decision
-        self._pending_turn = {
-            "player_id": decision["player_id"],
-            "decision_type": "TRADE_RESPONSE_DECISION",
-        }
-        events.append(
-            self._build_event(
-                "LLM_DECISION_REQUESTED",
-                self._actor_engine(),
-                {
-                    "decision_id": decision["decision_id"],
-                    "player_id": decision["player_id"],
-                    "decision_type": decision["decision_type"],
-                },
-                turn_index=self.state.turn_index,
-            )
+        return self._request_decision(
+            self._build_trade_response_decision(trade, actor_player_id=counterparty.player_id), events,
         )
-        return decision
 
     def _resume_post_turn_after_trade(
         self,
@@ -2226,16 +1473,6 @@ class Engine:
             "space_index": space_index,
         }
 
-    def _activate_debt_decision(self, decision: DecisionPoint, events: list[Event]) -> None:
-        self.state.phase = "AWAITING_DECISION"
-        self._pending_decision = decision
-        self._pending_turn = {"player_id": decision["player_id"], "decision_type": decision["decision_type"],
-                              "rolled_double": False}
-        events.append(self._build_event("LLM_DECISION_REQUESTED", self._actor_engine(), {
-            "decision_id": decision["decision_id"], "player_id": decision["player_id"],
-            "decision_type": decision["decision_type"],
-        }, turn_index=self.state.turn_index))
-
     def _collect_birthday(self, events: list[Event]) -> DecisionPoint | None:
         context = self._debt_continuation
         assert context is not None
@@ -2261,8 +1498,7 @@ class Engine:
         if context and context["kind"] == "birthday":
             decision = self._collect_birthday(events)
             if decision is not None:
-                self._activate_debt_decision(decision, events)
-                return decision
+                return self._request_decision(decision, events)
             recipient = self._find_player(context["recipient"])
             assert recipient is not None
             return self._maybe_start_post_turn_decision(events, recipient,
@@ -2275,13 +1511,7 @@ class Engine:
             payer.in_jail = False
             payer.jail_turns = 0
             payer.doubles_count = 0
-            decision, space_index = self._move_player(payer, context["steps"], events,
-                                                      turn_index=self.state.turn_index, rolled_double=False)
-            if decision is not None:
-                self._activate_debt_decision(decision, events)
-                assert self._pending_turn is not None
-                self._pending_turn["space_index"] = space_index
-                return decision
+            return self._move_after_dice(payer, context["steps"], events, rolled_double=False)
         return self._maybe_start_post_turn_decision(events, payer, rolled_double=rolled_double)
 
     def _request_payment(
@@ -2292,30 +1522,10 @@ class Engine:
         *,
         turn_index: int,
         rolled_double: bool,
-        remaining_payments: list[dict[str, Any]] | None = None,
     ) -> DecisionPoint | None:
-        amount = int(payment.get("amount", 0))
-        if amount <= 0:
-            return None
-        if payer.cash >= amount:
-            self._apply_payment(payer, payment, events, turn_index=turn_index)
-            if remaining_payments:
-                return self._process_payment_queue(
-                    payer,
-                    remaining_payments,
-                    events,
-                    turn_index=turn_index,
-                    rolled_double=rolled_double,
-                )
-            return None
-        self._pending_payment = {
-            "player_id": payer.player_id,
-            "payment": payment,
-            "remaining_payments": list(remaining_payments or []),
-            "rolled_double": rolled_double,
-        }
-        options = self._compute_liquidation_options(payer)
-        return self._build_liquidation_decision(payer, payment, options=options)
+        return self._process_payment_queue(
+            payer, [payment], events, turn_index=turn_index, rolled_double=rolled_double,
+        )
 
     def _process_payment_queue(
         self,
@@ -2326,9 +1536,7 @@ class Engine:
         turn_index: int,
         rolled_double: bool,
     ) -> DecisionPoint | None:
-        queue = list(payments)
-        while queue:
-            payment = queue.pop(0)
+        for index, payment in enumerate(payments):
             amount = int(payment.get("amount", 0))
             if amount <= 0:
                 continue
@@ -2338,7 +1546,7 @@ class Engine:
             self._pending_payment = {
                 "player_id": payer.player_id,
                 "payment": payment,
-                "remaining_payments": list(queue),
+                "remaining_payments": payments[index + 1:],
                 "rolled_double": rolled_double,
             }
             options = self._compute_liquidation_options(payer)
@@ -2394,7 +1602,7 @@ class Engine:
         if pending is None:
             return None
         payment = pending.get("payment", {})
-        remaining = list(pending.get("remaining_payments", []))
+        remaining = pending["remaining_payments"]
         rolled_double = bool(pending.get("rolled_double", False))
         amount = int(payment.get("amount", 0))
         if payer.cash < amount:
@@ -2405,27 +1613,10 @@ class Engine:
                 self._handle_bankruptcy(payer, creditor, events, turn_index=turn_index)
                 self._pending_payment = None
                 return self._continue_after_debt(payer, events)
-            liquidation_decision = self._build_liquidation_decision(payer, payment, options=options)
-            self.state.phase = "AWAITING_DECISION"
-            self._pending_decision = liquidation_decision
-            self._pending_turn = {
-                "player_id": payer.player_id,
-                "decision_type": "LIQUIDATION_DECISION",
-                "rolled_double": rolled_double,
-            }
-            events.append(
-                self._build_event(
-                    "LLM_DECISION_REQUESTED",
-                    self._actor_engine(),
-                    {
-                        "decision_id": liquidation_decision["decision_id"],
-                        "player_id": payer.player_id,
-                        "decision_type": liquidation_decision["decision_type"],
-                    },
-                    turn_index=turn_index,
-                )
+            return self._request_decision(
+                self._build_liquidation_decision(payer, payment, options=options),
+                events, rolled_double=rolled_double,
             )
-            return liquidation_decision
         self._apply_payment(payer, payment, events, turn_index=turn_index)
         self._pending_payment = None
         next_decision = self._process_payment_queue(
@@ -2436,33 +1627,15 @@ class Engine:
             rolled_double=rolled_double,
         )
         if next_decision is not None:
-            self.state.phase = "AWAITING_DECISION"
-            self._pending_decision = next_decision
-            self._pending_turn = {
-                "player_id": payer.player_id,
-                "decision_type": "LIQUIDATION_DECISION",
-                "rolled_double": rolled_double,
-            }
-            events.append(
-                self._build_event(
-                    "LLM_DECISION_REQUESTED",
-                    self._actor_engine(),
-                    {
-                        "decision_id": next_decision["decision_id"],
-                        "player_id": payer.player_id,
-                        "decision_type": next_decision["decision_type"],
-                    },
-                    turn_index=turn_index,
-                )
-            )
-            return next_decision
+            return self._request_decision(next_decision, events, rolled_double=rolled_double)
         return self._continue_after_debt(payer, events, rolled_double=rolled_double)
 
     def _space_index_from_key(self, space_key: str | None) -> int | None:
         if not space_key:
             return None
-        normalized = normalize_space_key(str(space_key))
-        return SPACE_INDEX_BY_KEY.get(normalized)
+        if isinstance(space_key, str) and space_key in SPACE_INDEX_BY_KEY:
+            return SPACE_INDEX_BY_KEY[space_key]
+        return SPACE_INDEX_BY_KEY.get(normalize_space_key(str(space_key)))
 
     @staticmethod
     def _house_value(space: SpaceState) -> int:
@@ -2487,105 +1660,44 @@ class Engine:
 
     def _unmortgage_cost(self, space: SpaceState) -> int:
         value = self._mortgage_value(space)
-        return int(math.ceil(value * 1.1))
+        # Replay compatibility: this treatment used float ceiling, even at exact dollar boundaries.
+        return math.ceil(value * 1.1)
 
-    def _mortgageable_space_indices(self, player: PlayerState) -> list[int]:
-        indices: list[int] = []
+    def _mortgage_options(self, player: PlayerState) -> tuple[list[int], list[int]]:
+        mortgageable, unmortgageable = [], []
+        developed = {space.group for space in self.state.board if space.group and (space.houses or space.hotel)}
         for space in self.state.board:
             if space.owner_id != player.player_id:
                 continue
             if space.mortgaged:
-                continue
-            if space.houses > 0 or space.hotel:
-                continue
-            if space.group and self._group_has_buildings(space.group):
-                continue
-            indices.append(space.index)
-        return indices
+                if player.cash >= self._unmortgage_cost(space):
+                    unmortgageable.append(space.index)
+            elif not space.houses and not space.hotel and space.group not in developed:
+                mortgageable.append(space.index)
+        return mortgageable, unmortgageable
 
-    def _unmortgageable_space_indices(self, player: PlayerState) -> list[int]:
-        indices: list[int] = []
-        for space in self.state.board:
-            if space.owner_id != player.player_id:
+    def _building_options(self, player: PlayerState) -> tuple[list[int], list[int]]:
+        buildable, sellable = [], []
+        bank = self.state.bank
+        for group, indices in GROUP_INDEXES.items():
+            if not self._has_monopoly(player.player_id, group):
                 continue
-            if not space.mortgaged:
-                continue
-            cost = self._unmortgage_cost(space)
-            if player.cash < cost:
-                continue
-            indices.append(space.index)
-        return indices
-
-    def _buildable_space_indices(self, player: PlayerState) -> list[int]:
-        indices: list[int] = []
-        for group, group_indices in GROUP_INDEXES.items():
-            if group in {"RAILROAD", "UTILITY"}:
-                continue
-            if not all(self.state.board[index].owner_id == player.player_id for index in group_indices):
-                continue
-            if self._group_has_mortgaged(group):
-                continue
-            house_cost = HOUSE_COST_BY_GROUP.get(group, 0)
-            if player.cash < house_cost:
-                continue
-            values = {index: self._house_value(self.state.board[index]) for index in group_indices}
-            min_value = min(values.values()) if values else 0
-            if min_value >= HOTEL_HOUSE_EQUIV:
-                continue
-            for index in group_indices:
-                space = self.state.board[index]
-                value = values[index]
-                if value != min_value:
-                    continue
-                if space.hotel:
-                    continue
-                if space.houses < HOUSE_LIMIT:
-                    if self.state.bank.houses_remaining <= 0:
-                        continue
-                    indices.append(index)
-                elif space.houses == HOUSE_LIMIT:
-                    if self.state.bank.hotels_remaining <= 0:
-                        continue
-                    indices.append(index)
-        return indices
-
-    def _sellable_building_space_indices(self, player: PlayerState) -> list[int]:
-        indices: list[int] = []
-        for group, group_indices in GROUP_INDEXES.items():
-            if group in {"RAILROAD", "UTILITY"}:
-                continue
-            if not all(self.state.board[index].owner_id == player.player_id for index in group_indices):
-                continue
-            values = {index: self._house_value(self.state.board[index]) for index in group_indices}
-            max_value = max(values.values()) if values else 0
-            if max_value <= 0:
-                continue
-            for index in group_indices:
-                space = self.state.board[index]
-                if values[index] != max_value:
-                    continue
-                if space.hotel:
-                    if self.state.bank.houses_remaining < HOUSE_LIMIT:
-                        continue
-                    indices.append(index)
-                elif space.houses > 0:
-                    indices.append(index)
-        return indices
+            levels = [self._house_value(self.state.board[index]) for index in indices]
+            lowest, highest = min(levels), max(levels)
+            can_build = player.cash >= HOUSE_COST_BY_GROUP.get(group, 0) and not self._group_has_mortgaged(group)
+            for index, level in zip(indices, levels):
+                if can_build and level == lowest:
+                    if level < HOUSE_LIMIT and bank.houses_remaining > 0:
+                        buildable.append(index)
+                    elif level == HOUSE_LIMIT and bank.hotels_remaining > 0:
+                        buildable.append(index)
+                if level == highest and level > 0:
+                    if level != HOTEL_HOUSE_EQUIV or bank.houses_remaining >= HOUSE_LIMIT:
+                        sellable.append(index)
+        return buildable, sellable
 
     def _apply_mortgage(self, player: PlayerState, action: dict[str, Any], events: list[Event]) -> None:
-        args = action.get("args", {})
-        space_index = self._space_index_from_key(args.get("space_key"))
-        if space_index is None:
-            raise ValueError("Unknown space_key for mortgage.")
-        space = self.state.board[space_index]
-        if space.owner_id != player.player_id:
-            raise ValueError("Cannot mortgage unowned property.")
-        if space.mortgaged:
-            raise ValueError("Property already mortgaged.")
-        if space.houses > 0 or space.hotel:
-            raise ValueError("Cannot mortgage property with buildings.")
-        if space.group and self._group_has_buildings(space.group):
-            raise ValueError("Cannot mortgage while group has buildings.")
+        space = self._validate_mortgage_action(player, action)
         value = self._mortgage_value(space)
         space.mortgaged = True
         self._apply_cash_delta(player, value, "MORTGAGE", events, turn_index=self.state.turn_index)
@@ -2593,124 +1705,60 @@ class Engine:
             self._build_event(
                 "PROPERTY_MORTGAGED",
                 self._actor_player(player.player_id),
-                {"player_id": player.player_id, "space_index": space_index, "amount": value},
+                {"player_id": player.player_id, "space_index": space.index, "amount": value},
                 turn_index=self.state.turn_index,
             )
         )
 
     def _apply_unmortgage(self, player: PlayerState, action: dict[str, Any], events: list[Event]) -> None:
-        args = action.get("args", {})
-        space_index = self._space_index_from_key(args.get("space_key"))
-        if space_index is None:
-            raise ValueError("Unknown space_key for unmortgage.")
-        space = self.state.board[space_index]
-        if space.owner_id != player.player_id:
-            raise ValueError("Cannot unmortgage unowned property.")
-        if not space.mortgaged:
-            raise ValueError("Property not mortgaged.")
-        cost = self._unmortgage_cost(space)
-        if player.cash < cost:
-            raise ValueError("Insufficient cash to unmortgage.")
+        space, cost = self._validate_unmortgage_action(player, action)
         space.mortgaged = False
         self._apply_cash_delta(player, -cost, "UNMORTGAGE", events, turn_index=self.state.turn_index)
         events.append(
             self._build_event(
                 "PROPERTY_UNMORTGAGED",
                 self._actor_player(player.player_id),
-                {"player_id": player.player_id, "space_index": space_index, "amount": cost},
+                {"player_id": player.player_id, "space_index": space.index, "amount": cost},
                 turn_index=self.state.turn_index,
             )
         )
 
-    def _apply_build_plan(self, player: PlayerState, action: dict[str, Any], events: list[Event]) -> None:
-        plan = self._parse_plan(action, "build_plan")
-        if not plan:
-            raise ValueError("Empty build plan.")
-        plan_state = self._validate_build_plan(player, plan)
-        total_cost = plan_state["total_cost"]
-        self.state.bank.houses_remaining += plan_state["bank_houses_delta"]
-        self.state.bank.hotels_remaining += plan_state["bank_hotels_delta"]
-        if total_cost > 0:
-            self._apply_cash_delta(player, -total_cost, "BUILD", events, turn_index=self.state.turn_index)
+    def _apply_building_plan(self, player: PlayerState, action: dict[str, Any], events: list[Event]) -> None:
+        building = action["action"] == "build_houses_or_hotel"
+        plan = self._parse_plan(action, "build_plan" if building else "sell_plan")
+        if building:
+            result = self._validate_build_plan(player, plan)
+            delta, reason, operation = -result["total_cost"], "BUILD", "BUILT"
+        else:
+            result = self._validate_sell_plan(player, plan)
+            delta, reason, operation = result["total_proceeds"], "SELL_BUILDING", "SOLD"
+        self.state.bank.houses_remaining += result["bank_houses_delta"]
+        self.state.bank.hotels_remaining += result["bank_hotels_delta"]
+        if delta:
+            self._apply_cash_delta(player, delta, reason, events, turn_index=self.state.turn_index)
         for item in plan:
             space = self.state.board[item["space_index"]]
             if item["kind"] == "HOUSE":
-                space.houses += item["count"]
-                events.append(
-                    self._build_event(
-                        "HOUSE_BUILT",
-                        self._actor_player(player.player_id),
-                        {
-                            "player_id": player.player_id,
-                            "space_index": space.index,
-                            "count": item["count"],
-                        },
-                        turn_index=self.state.turn_index,
-                    )
-                )
+                space.houses += item["count"] if building else -item["count"]
             else:
-                space.houses = 0
-                space.hotel = True
-                events.append(
-                    self._build_event(
-                        "HOTEL_BUILT",
-                        self._actor_player(player.player_id),
-                        {
-                            "player_id": player.player_id,
-                            "space_index": space.index,
-                            "count": item["count"],
-                        },
-                        turn_index=self.state.turn_index,
-                    )
+                space.hotel = building
+                space.houses = 0 if building else HOUSE_LIMIT
+            events.append(
+                self._build_event(
+                    f"{item['kind']}_{operation}",
+                    self._actor_player(player.player_id),
+                    {"player_id": player.player_id, "space_index": space.index, "count": item["count"]},
+                    turn_index=self.state.turn_index,
                 )
-
-    def _apply_sell_plan(self, player: PlayerState, action: dict[str, Any], events: list[Event]) -> None:
-        plan = self._parse_plan(action, "sell_plan")
-        if not plan:
-            raise ValueError("Empty sell plan.")
-        plan_state = self._validate_sell_plan(player, plan)
-        proceeds = plan_state["total_proceeds"]
-        self.state.bank.houses_remaining += plan_state["bank_houses_delta"]
-        self.state.bank.hotels_remaining += plan_state["bank_hotels_delta"]
-        if proceeds > 0:
-            self._apply_cash_delta(player, proceeds, "SELL_BUILDING", events, turn_index=self.state.turn_index)
-        for item in plan:
-            space = self.state.board[item["space_index"]]
-            if item["kind"] == "HOUSE":
-                space.houses -= item["count"]
-                events.append(
-                    self._build_event(
-                        "HOUSE_SOLD",
-                        self._actor_player(player.player_id),
-                        {
-                            "player_id": player.player_id,
-                            "space_index": space.index,
-                            "count": item["count"],
-                        },
-                        turn_index=self.state.turn_index,
-                    )
-                )
-            else:
-                space.hotel = False
-                space.houses = HOUSE_LIMIT
-                events.append(
-                    self._build_event(
-                        "HOTEL_SOLD",
-                        self._actor_player(player.player_id),
-                        {
-                            "player_id": player.player_id,
-                            "space_index": space.index,
-                            "count": item["count"],
-                        },
-                        turn_index=self.state.turn_index,
-                    )
-                )
+            )
 
     def _parse_plan(self, action: dict[str, Any], field_name: str) -> list[dict[str, Any]]:
         args = action.get("args", {})
         raw_plan = args.get(field_name)
         if not isinstance(raw_plan, list):
             raise ValueError("Invalid plan payload.")
+        if not raw_plan:
+            raise ValueError(f"Empty {field_name.removesuffix('_plan')} plan.")
         plan: list[dict[str, Any]] = []
         for item in raw_plan:
             if not isinstance(item, dict):
@@ -2720,7 +1768,7 @@ class Engine:
             count = item.get("count")
             if not isinstance(kind, str):
                 raise ValueError("Invalid building kind.")
-            if not isinstance(count, int) or count <= 0:
+            if type(count) is not int or count <= 0:
                 raise ValueError("Invalid building count.")
             space_index = self._space_index_from_key(space_key)
             if space_index is None:
@@ -2741,7 +1789,6 @@ class Engine:
         bank_houses_delta = 0
         bank_hotels_delta = 0
         total_cost = 0
-        touched_groups: set[str] = set()
 
         for item in plan:
             space = self.state.board[item["space_index"]]
@@ -2779,7 +1826,6 @@ class Engine:
                 total_cost += house_cost
             else:
                 raise ValueError("Unknown build kind.")
-            touched_groups.add(space.group)
 
             # Inventory must be available before a later hotel returns houses.
             if self.state.bank.houses_remaining + bank_houses_delta < 0:
@@ -2791,19 +1837,8 @@ class Engine:
             if max(levels) - min(levels) > 1:
                 raise ValueError("Uneven intermediate building operation; interleave purchases across the group.")
 
-        if self.state.bank.houses_remaining + bank_houses_delta < 0:
-            raise ValueError("Bank houses exhausted.")
-        if self.state.bank.hotels_remaining + bank_hotels_delta < 0:
-            raise ValueError("Bank hotels exhausted.")
         if player.cash < total_cost:
             raise ValueError("Insufficient cash to build.")
-        for group in touched_groups:
-            indices = GROUP_INDEXES.get(group, [])
-            values = [
-                HOTEL_HOUSE_EQUIV if temp[index][1] else temp[index][0] for index in indices
-            ]
-            if values and max(values) - min(values) > 1:
-                raise ValueError("Uneven building across group.")
 
         return {
             "bank_houses_delta": bank_houses_delta,
@@ -2818,7 +1853,9 @@ class Engine:
         bank_houses_delta = 0
         bank_hotels_delta = 0
         total_proceeds = 0
-        touched_groups: set[str] = set()
+        # Historical sales settle atomically. Check inventory and evenness on the
+        # final plan, unlike purchases which must be legal after every item.
+        touched_groups: dict[str, None] = {}
 
         for item in plan:
             space = self.state.board[item["space_index"]]
@@ -2849,7 +1886,7 @@ class Engine:
                 total_proceeds += house_cost // 2
             else:
                 raise ValueError("Unknown sell kind.")
-            touched_groups.add(space.group)
+            touched_groups[space.group] = None
 
         if self.state.bank.houses_remaining + bank_houses_delta < 0:
             raise ValueError("Insufficient bank houses for hotel sale.")
@@ -3031,13 +2068,16 @@ class Engine:
         player: PlayerState,
         space: SpaceState,
         events: list[Event],
+        *,
+        auction_price: int | None = None,
     ) -> None:
         if space.owner_id is not None:
             raise ValueError("Property is already owned.")
-        price = space.price or 0
+        price = auction_price if auction_price is not None else (space.price or 0)
         if player.cash < price:
+            if auction_price is not None:
+                raise ValueError("Insufficient cash for auction bid.")
             raise ValueError("Insufficient cash to buy property.")
-        player.cash -= price
         space.owner_id = player.player_id
         events.append(
             self._build_event(
@@ -3047,44 +2087,8 @@ class Engine:
                 turn_index=self.state.turn_index,
             )
         )
-        events.append(
-            self._build_event(
-                "CASH_CHANGED",
-                self._actor_player(player.player_id),
-                {"player_id": player.player_id, "delta": -price, "reason": "buy_property"},
-                turn_index=self.state.turn_index,
-            )
-        )
-
-    def _apply_auction_purchase(
-        self,
-        player: PlayerState,
-        space: SpaceState,
-        price: int,
-        events: list[Event],
-    ) -> None:
-        if space.owner_id is not None:
-            raise ValueError("Property is already owned.")
-        if player.cash < price:
-            raise ValueError("Insufficient cash for auction bid.")
-        player.cash -= price
-        space.owner_id = player.player_id
-        events.append(
-            self._build_event(
-                "PROPERTY_PURCHASED",
-                self._actor_player(player.player_id),
-                {"player_id": player.player_id, "space_index": space.index, "price": price},
-                turn_index=self.state.turn_index,
-            )
-        )
-        events.append(
-            self._build_event(
-                "CASH_CHANGED",
-                self._actor_player(player.player_id),
-                {"player_id": player.player_id, "delta": -price, "reason": "auction_bid"},
-                turn_index=self.state.turn_index,
-            )
-        )
+        reason = "auction_bid" if auction_price is not None else "buy_property"
+        self._apply_cash_delta(player, -price, reason, events, turn_index=self.state.turn_index)
 
     def _apply_cash_delta(
         self,
@@ -3162,7 +2166,10 @@ class Engine:
         target_decision = decision or self._pending_decision
         if target_decision is None:
             return ["No pending decision to validate."]
-        error = self._validate_action(action, target_decision)
+        try:
+            error = self._validate_action(action, target_decision)
+        except ValueError as exc:
+            return [str(exc)]
         return [error] if error else []
 
     def _next_active_player_id(self, current_id: str) -> str:
@@ -3216,7 +2223,7 @@ class Engine:
         if action.get("decision_id") != decision["decision_id"]:
             return "Decision id mismatch"
         allowed = {entry["action"] for entry in decision.get("legal_actions", [])}
-        if action.get("action") not in allowed:
+        if not isinstance(action.get("action"), str) or action.get("action") not in allowed:
             return "Action not legal for decision"
         action_name = action.get("action")
         player = self._find_player(str(decision.get("player_id")))
@@ -3229,64 +2236,45 @@ class Engine:
             space_index = pending_turn.get("space_index")
             if space_index is None:
                 return "Missing pending space_index"
-            if action_name == "buy_property":
-                space = self.state.board[int(space_index)]
-                if space.owner_id is not None:
-                    return "Property is already owned."
-                price = space.price or 0
-                if player.cash < price:
-                    return "Insufficient cash to buy property."
-            if action_name == "start_auction":
-                space = self.state.board[int(space_index)]
-                if space.owner_id is not None:
-                    return "Property is already owned."
+            space = self.state.board[int(space_index)]
+            if space.owner_id is not None:
+                return "Property is already owned."
+            if action_name == "buy_property" and player.cash < (space.price or 0):
+                return "Insufficient cash to buy property."
         if action_name in {"mortgage_property", "unmortgage_property"}:
             args = action.get("args")
             if not isinstance(args, dict) or "space_key" not in args:
                 return "Missing space_key"
-            try:
-                if action_name == "mortgage_property":
-                    self._validate_mortgage_action(player, action)
-                else:
-                    self._validate_unmortgage_action(player, action)
-            except ValueError as exc:
-                return str(exc)
-        if action_name == "build_houses_or_hotel":
+            if action_name == "mortgage_property":
+                self._validate_mortgage_action(player, action)
+            else:
+                self._validate_unmortgage_action(player, action)
+        if action_name in {"build_houses_or_hotel", "sell_houses_or_hotel"}:
             args = action.get("args")
-            if not isinstance(args, dict) or "build_plan" not in args:
-                return "Missing build_plan"
-            try:
-                self._validate_build_plan(player, self._parse_plan(action, "build_plan"))
-            except ValueError as exc:
-                return str(exc)
-        if action_name == "sell_houses_or_hotel":
-            args = action.get("args")
-            if not isinstance(args, dict) or "sell_plan" not in args:
-                return "Missing sell_plan"
-            try:
-                self._validate_sell_plan(player, self._parse_plan(action, "sell_plan"))
-            except ValueError as exc:
-                return str(exc)
+            building = action_name == "build_houses_or_hotel"
+            key = "build_plan" if building else "sell_plan"
+            if not isinstance(args, dict) or key not in args:
+                return f"Missing {key}"
+            plan = self._parse_plan(action, key)
+            if building:
+                self._validate_build_plan(player, plan)
+            else:
+                self._validate_sell_plan(player, plan)
         if action_name == "bid_auction":
             args = action.get("args")
             if not isinstance(args, dict) or "bid_amount" not in args:
                 return "Missing bid_amount"
             if self.state.auction is None:
                 return "No active auction"
-            try:
-                bid_amount = int(args.get("bid_amount", 0))
-            except (TypeError, ValueError):
+            if not _integer(args["bid_amount"]):
                 return "Invalid bid_amount"
+            bid_amount = int(args["bid_amount"])
             min_next_bid = self.state.auction.current_high_bid + 1
             if bid_amount < min_next_bid:
                 return "Bid below minimum"
             if player.cash < bid_amount:
                 return "Insufficient cash for bid"
-            current_bidder = None
-            if self.state.auction.active_bidders_player_ids:
-                idx = self.state.auction.current_bidder_index
-                if 0 <= idx < len(self.state.auction.active_bidders_player_ids):
-                    current_bidder = self.state.auction.active_bidders_player_ids[idx]
+            current_bidder = self.state.auction.current_bidder
             if current_bidder and current_bidder != player.player_id:
                 return "Not current bidder"
         if action_name == "drop_out":
@@ -3298,41 +2286,26 @@ class Engine:
         if action_name == "use_get_out_of_jail_card":
             if player.get_out_of_jail_cards <= 0:
                 return "No get out of jail cards available."
-        if action_name == "propose_trade":
-            if self.state.trade is not None:
+        if action_name in {"propose_trade", "counter_trade"}:
+            trade = self.state.trade
+            if action_name == "propose_trade" and trade is not None:
                 return "Trade already active"
-            args = action.get("args")
-            if not isinstance(args, dict):
-                return "Missing trade args"
-            if "to_player_id" not in args or "offer" not in args or "request" not in args:
-                return "Missing trade fields"
-            try:
-                self._validate_trade_proposal(player, action)
-            except ValueError as exc:
-                return str(exc)
-        if action_name == "counter_trade":
-            if self.state.trade is None:
+            if action_name == "counter_trade" and trade is None:
                 return "No active trade"
             args = action.get("args")
             if not isinstance(args, dict):
                 return "Missing trade args"
-            if "offer" not in args or "request" not in args:
+            if "offer" not in args or "request" not in args or (trade is None and "to_player_id" not in args):
                 return "Missing trade fields"
-            try:
-                self._validate_trade_counter(player, self.state.trade, action)
-            except ValueError as exc:
-                return str(exc)
+            self._validate_trade_exchange(player, action, trade=trade)
         if action_name in {"accept_trade", "reject_trade"}:
             if self.state.trade is None:
                 return "No active trade"
             if action_name == "accept_trade":
-                try:
-                    self._validate_trade_acceptance(self.state.trade)
-                except ValueError as exc:
-                    return str(exc)
+                self._validate_trade_acceptance(self.state.trade)
         return None
 
-    def _validate_mortgage_action(self, player: PlayerState, action: dict[str, Any]) -> None:
+    def _validate_mortgage_action(self, player: PlayerState, action: dict[str, Any]) -> SpaceState:
         args = action.get("args", {})
         space_index = self._space_index_from_key(args.get("space_key"))
         if space_index is None:
@@ -3346,8 +2319,9 @@ class Engine:
             raise ValueError("Cannot mortgage property with buildings.")
         if space.group and self._group_has_buildings(space.group):
             raise ValueError("Cannot mortgage while group has buildings.")
+        return space
 
-    def _validate_unmortgage_action(self, player: PlayerState, action: dict[str, Any]) -> None:
+    def _validate_unmortgage_action(self, player: PlayerState, action: dict[str, Any]) -> tuple[SpaceState, int]:
         args = action.get("args", {})
         space_index = self._space_index_from_key(args.get("space_key"))
         if space_index is None:
@@ -3360,37 +2334,34 @@ class Engine:
         cost = self._unmortgage_cost(space)
         if player.cash < cost:
             raise ValueError("Insufficient cash to unmortgage.")
+        return space, cost
 
-    def _validate_trade_proposal(self, player: PlayerState, action: dict[str, Any]) -> None:
-        args = action.get("args", {})
-        to_player_id = args.get("to_player_id")
-        if not isinstance(to_player_id, str):
-            raise ValueError("Missing trade counterparty.")
-        if to_player_id == player.player_id:
-            raise ValueError("Cannot trade with self.")
-        counterparty = self._find_player(to_player_id)
-        if counterparty is None or counterparty.bankrupt:
-            raise ValueError("Invalid trade counterparty.")
-        offer_bundle = self._parse_trade_bundle(args.get("offer"), field_name="offer")
-        request_bundle = self._parse_trade_bundle(args.get("request"), field_name="request")
-        self._validate_trade_bundle(offer_bundle, player, allow_cash_overdraft=False)
-        self._validate_trade_bundle(request_bundle, counterparty, allow_cash_overdraft=True)
-
-    def _validate_trade_counter(
+    def _validate_trade_exchange(
         self,
         player: PlayerState,
-        trade: TradeThread,
         action: dict[str, Any],
-    ) -> None:
+        *,
+        trade: TradeThread | None = None,
+    ) -> tuple[PlayerState, TradeExchange]:
         args = action.get("args", {})
-        offer_bundle = self._parse_trade_bundle(args.get("offer"), field_name="offer")
-        request_bundle = self._parse_trade_bundle(args.get("request"), field_name="request")
-        counterparty_id = self._trade_other_player_id(trade, player.player_id)
-        counterparty = self._find_player(counterparty_id)
-        if counterparty is None:
-            raise ValueError("Missing trade counterparty.")
-        self._validate_trade_bundle(offer_bundle, player, allow_cash_overdraft=False)
-        self._validate_trade_bundle(request_bundle, counterparty, allow_cash_overdraft=True)
+        if trade is None:
+            to_player_id = args.get("to_player_id")
+            if not isinstance(to_player_id, str):
+                raise ValueError("Missing trade counterparty.")
+            if to_player_id == player.player_id:
+                raise ValueError("Cannot trade with self.")
+            counterparty = self._find_player(to_player_id)
+            if counterparty is None or counterparty.bankrupt:
+                raise ValueError("Invalid trade counterparty.")
+        else:
+            counterparty = self._find_player(self._trade_other_player_id(trade, player.player_id))
+            if counterparty is None:
+                raise ValueError("Missing trade counterparty.")
+        offer = self._parse_trade_bundle(args.get("offer"), field_name="offer")
+        request = self._parse_trade_bundle(args.get("request"), field_name="request")
+        self._validate_trade_bundle(offer, player, allow_cash_overdraft=False)
+        self._validate_trade_bundle(request, counterparty, allow_cash_overdraft=True)
+        return counterparty, TradeExchange(player.player_id, offer, request)
 
     def _build_event(
         self,

@@ -69,7 +69,7 @@ export function BoardCenter({ job, snapshot, seats, events, eventsSynchronized =
     </Card>
   } else if (status === 'cancelled' || status === 'failed') {
     main = <Card title={status === 'cancelled' ? 'Game cancelled' : 'Game stopped by an error'} tone="stop">
-      <p className="mbc-sub">Stopped at turn {snapshot.turn_index}. The board shows the last saved position.</p>
+      {job.snapshot_kind === 'committed' ? <p className="mbc-sub">Stopped at turn {snapshot.turn_index}. The board shows the last saved position.</p> : null}
     </Card>
   } else if (status === 'finalizing' || gameOver) {
     main = <Card title="Game over" tone="end"><p className="mbc-sub">Recording the result.</p></Card>

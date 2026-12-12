@@ -9,7 +9,10 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
+from monopoly_engine.board import normalize_space_key
 from monopoly_telemetry import RunFiles
+from monopoly_telemetry.writer_jsonl import decode_json
+from monopoly_telemetry.execution_cost import generation_id_from_response, reported_amount, token_count
 
 from .action_validation import validate_action_payload
 from .openrouter_client import OpenRouterResult, is_provider_refusal
@@ -27,6 +30,10 @@ from .prompting import (
 
 DecisionLogWriter = Callable[[dict[str, Any]], Awaitable[None]]
 RulesValidator = Callable[[dict[str, Any], dict[str, Any]], list[str]]
+
+
+class DecisionStopped(Exception):
+    """The operator stopped before this menu received a valid response."""
 
 
 @dataclass(slots=True)
@@ -87,6 +94,7 @@ class SharedDecisionResolver:
         decision: dict[str, Any],
         player_config: PlayerConfig,
         log_writer: DecisionLogWriter | None,
+        stop_requested: Callable[[], bool] | None = None,
     ) -> DecisionResolutionOutcome:
         attempts: list[DecisionResolutionAttempt] = []
         artifact_attempts: list[dict[str, Any]] = []
@@ -122,65 +130,49 @@ class SharedDecisionResolver:
                 "error": result.error,
             }
 
-        def write_artifacts(outcome: DecisionResolutionOutcome) -> None:
+        def record_attempt(
+            bundle: PromptBundle, attempt_tools: list[dict[str, Any]], result: OpenRouterResult | None,
+            attempt: DecisionResolutionAttempt | None, action: dict[str, Any] | None,
+            reason: str | None, sequence_meta: dict[str, Any] | None,
+        ) -> None:
+            if self._run_files is None:
+                return
+            attempt_index = len(artifact_attempts)
+            parsed = {
+                "schema_version": "v1",
+                "decision_id": decision["decision_id"],
+                "attempt_index": attempt_index,
+                "parsed_tool_call": attempt.parsed_tool_call if attempt else None,
+                "parsed_tool_calls": attempt.parsed_tool_calls if attempt else None,
+                "validation_errors": attempt.validation_errors if attempt else ["No tools generated"],
+                "error_reason": reason,
+                "outcome": attempt.outcome if attempt else None,
+                "reason": attempt.reason if attempt else None,
+                "tool_action": action,
+                "openrouter_request_id": result.request_id if result else None,
+                "openrouter_status_code": result.status_code if result else None,
+                "openrouter_error_type": result.error_type if result else None,
+                "sequence_meta": sequence_meta,
+                "requested_model": attempt.requested_model if attempt else None,
+                "response_condition": attempt.response_condition if attempt else "standard",
+            }
+            artifact_attempts.append({
+                "decision_id": decision["decision_id"], "attempt_index": attempt_index,
+                "system_prompt": bundle.system_prompt, "user_payload": bundle.user_payload,
+                "tools": attempt_tools, "response": response_payload(result), "parsed": parsed,
+            })
+
+        def write_artifacts(outcome: DecisionResolutionOutcome | None) -> None:
             if self._run_files is None:
                 return
             for item in artifact_attempts:
-                attempt_index = int(item.get("attempt_index", 0))
-                prompt_item = item.get("prompt_bundle")
-                if not isinstance(prompt_item, PromptBundle):
-                    continue
-                attempt_item = item.get("attempt")
-                tool_action = item.get("action")
-                validation_errors = item.get("errors")
-                if not isinstance(validation_errors, list):
-                    validation_errors = []
-                error_reason = item.get("error_reason")
-                parsed = {
-                    "schema_version": "v1",
-                    "decision_id": decision["decision_id"],
-                    "attempt_index": attempt_index,
-                    "parsed_tool_call": attempt_item.parsed_tool_call
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "parsed_tool_calls": attempt_item.parsed_tool_calls
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "validation_errors": validation_errors,
-                    "error_reason": error_reason,
-                    "outcome": attempt_item.outcome
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "reason": attempt_item.reason
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "tool_action": tool_action,
-                    "openrouter_request_id": attempt_item.openrouter_request_id
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "openrouter_status_code": attempt_item.openrouter_status_code
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "openrouter_error_type": attempt_item.error_type
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "final_action": outcome.action,
-                    "retry_used": outcome.retry_used,
-                    "fallback_used": outcome.fallback_used,
-                    "fallback_reason": outcome.fallback_reason,
-                    "sequence_meta": outcome.sequence_meta,
-                    "requested_model": attempt_item.requested_model if isinstance(attempt_item, DecisionResolutionAttempt) else None,
-                    "response_condition": attempt_item.response_condition if isinstance(attempt_item, DecisionResolutionAttempt) else "standard",
-                }
-                self._run_files.write_prompt_artifacts(
-                    decision_id=decision["decision_id"],
-                    attempt_index=attempt_index,
-                    system_prompt=prompt_item.system_prompt,
-                    user_payload=prompt_item.user_payload,
-                    tools=item.get("tools", tools),
-                    response=response_payload(item.get("result")),
-                    parsed=parsed,
+                item["parsed"].update(
+                    final_action=outcome.action if outcome else None,
+                    retry_used=len(attempts) > 1,
+                    fallback_used=outcome.fallback_used if outcome else False,
+                    fallback_reason=outcome.fallback_reason if outcome else None,
                 )
+                self._run_files.write_prompt_artifacts(**item)
 
         if not tools:
             fallback_action = self._fallback_action(decision)
@@ -191,17 +183,7 @@ class SharedDecisionResolver:
                 fallback_used=True,
                 fallback_reason="unknown",
             )
-            artifact_attempts.append(
-                {
-                    "attempt_index": 0,
-                    "prompt_bundle": prompt_bundle,
-                    "result": None,
-                    "attempt": None,
-                    "action": None,
-                    "errors": ["No tools generated"],
-                    "error_reason": "no_tools",
-                }
-            )
+            record_attempt(prompt_bundle, tools, None, None, None, "no_tools", None)
             write_artifacts(outcome)
             return outcome
 
@@ -212,6 +194,8 @@ class SharedDecisionResolver:
             request_start_ms=request_start_ms, prompt_messages=prompt_bundle.messages,
             prompt_payload=prompt_bundle.user_payload, prompt_payload_raw=prompt_bundle.user_content,
         ))
+        if stop_requested and stop_requested():
+            raise DecisionStopped
         current_player = player_config
         current_bundle = prompt_bundle
         current_tools = tools
@@ -231,7 +215,8 @@ class SharedDecisionResolver:
             started = _now_ms()
             result = await self._call_completion(decision, index, kwargs, response_condition=condition)
             ended = _now_ms()
-            result = await self._with_generation_metadata(result)
+            if not stop_requested or not stop_requested():
+                result = await self._with_generation_metadata(result)
             self._write_quality_artifacts(
                 decision_id=decision["decision_id"], attempt_index=index,
                 request_text=result.request_payload_raw or json.dumps(kwargs, ensure_ascii=True, separators=(",", ":")),
@@ -244,21 +229,27 @@ class SharedDecisionResolver:
             validation_decision = decision
             if condition != "standard":
                 validation_decision = {**decision, "micro_prompt_condition": "no_private_thought"}
-            action, errors, reason, sequence_meta = self._build_action_from_attempt(validation_decision, attempt)
+            infrastructure_failure = not result.ok and result.error_type != "invalid_json"
+            if infrastructure_failure:
+                # There is no model response to grade, and no action will be applied.
+                reason: str | None = result.error_type or "unknown"
+                _mark_attempt(attempt, "infrastructure_failure", reason)
+                action, errors, sequence_meta = None, attempt.validation_errors, None
+            else:
+                action, errors, reason, sequence_meta = self._build_action_from_attempt(validation_decision, attempt)
             sequence_meta = {**(sequence_meta or {}), "response_policy": policy_manifest(),
                 "response_condition": condition,
                 "requested_model": current_player.openrouter_model_id,
                 "returned_model": (result.response_json or {}).get("model"),
                 "model_fallback_used": current_player.openrouter_model_id != player_config.openrouter_model_id}
-            artifact_attempts.append({"attempt_index": index, "prompt_bundle": current_bundle,
-                "tools": current_tools, "result": result, "attempt": attempt, "action": action,
-                "errors": list(attempt.validation_errors), "error_reason": reason})
-            infrastructure_failure = not result.ok and result.error_type != "invalid_json"
+            record_attempt(current_bundle, current_tools, result, attempt, action, reason, sequence_meta)
+            # Commit valid in-flight responses. An operator stop must not launch
+            # a corrective attempt or invent a fallback for an invalid one.
+            if (errors or infrastructure_failure) and stop_requested and stop_requested():
+                write_artifacts(None)
+                raise DecisionStopped
             if infrastructure_failure:
-                outcome = self._build_decision_outcome(action=self._fallback_action(decision), attempts=attempts,
-                    retry_used=index > 0, fallback_used=True, fallback_reason=_map_openrouter_error(result.error_type),
-                    sequence_meta=sequence_meta)
-                write_artifacts(outcome)
+                write_artifacts(None)
                 raise RuntimeError(f"Infrastructure failure; no game action applied: {result.error_type}: {result.error}")
             if not errors:
                 outcome = self._build_decision_outcome(action=action or self._fallback_action(decision), attempts=attempts,
@@ -311,7 +302,7 @@ class SharedDecisionResolver:
             physical_attempt = 0
             while path.exists():
                 remaining_paths.discard(path)
-                saved = json.loads(path.read_text(encoding="utf-8"))
+                saved = decode_json(path.read_bytes())
                 if saved["request_hash"] != request_hash:
                     raise RuntimeError("Recovered request differs from durable call intent")
                 if saved.get("status") == "received":
@@ -351,7 +342,7 @@ class SharedDecisionResolver:
             return result
         if not _needs_generation_lookup(response_json):
             return result
-        generation_id = _generation_id(response_json)
+        generation_id = generation_id_from_response(response_json)
         if generation_id is None:
             return result
         get_generation = getattr(self._openrouter, "get_generation", None)
@@ -512,7 +503,7 @@ class SharedDecisionResolver:
         if response_json is None:
             errors.append(result.error or "OpenRouter error")
         else:
-            assistant_content = response_json.get("choices", [{}])[0].get("message", {}).get("content")
+            assistant_content = (_first_message(response_json) or {}).get("content")
             tool_calls, parse_error = parse_tool_calls(response_json)
             if parse_error:
                 errors.append(parse_error)
@@ -531,7 +522,8 @@ class SharedDecisionResolver:
             prompt_messages=prompt_messages,
             prompt_payload=prompt_payload,
             prompt_payload_raw=prompt_payload_raw,
-            raw_response=response_json,
+            # A failed completion may still carry billable usage. Only parse tools on success.
+            raw_response=result.response_json,
             assistant_content=assistant_content,
             parsed_tool_call=first_tool_call,
             parsed_tool_calls=tool_calls,
@@ -549,9 +541,7 @@ class SharedDecisionResolver:
     def _build_action_from_attempt(
         self,
         decision: dict[str, Any],
-        attempt: Any,
-        *,
-        check_rules: bool = True,
+        attempt: DecisionResolutionAttempt,
     ) -> tuple[dict[str, Any] | None, list[str], str | None, dict[str, Any] | None]:
         # A provider may return a complete-looking tool call before refusing.
         # Refusal takes precedence over parsing, schema checks and game legality.
@@ -587,7 +577,7 @@ class SharedDecisionResolver:
             attempt.validation_errors.extend(errors)
             _mark_attempt(attempt, "malformed", "unexpected_private_thought" if "Unexpected private_thought in action-only response" in errors else _malformed_reason_from_errors(errors))
             return action, errors, "malformed", None
-        if check_rules and self._rules_validator is not None:
+        if self._rules_validator is not None:
             rule_errors = self._rules_validator(decision, action)
             if rule_errors:
                 attempt.validation_errors.extend(rule_errors)
@@ -816,30 +806,6 @@ class SharedDecisionResolver:
             }
         )
 
-    def _build_request_payload_raw(
-        self,
-        *,
-        model: str,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
-        tool_choice: str | dict[str, Any] | None,
-        parallel_tool_calls: bool | None,
-        reasoning: dict[str, Any] | None,
-        provider: dict[str, Any] | None,
-    ) -> str:
-        payload: dict[str, Any] = {"model": model, "messages": messages}
-        if tools is not None:
-            payload["tools"] = tools
-        if tool_choice is not None:
-            payload["tool_choice"] = tool_choice
-        if parallel_tool_calls is not None:
-            payload["parallel_tool_calls"] = parallel_tool_calls
-        if reasoning is not None:
-            payload["reasoning"] = reasoning
-        if provider is not None:
-            payload["provider"] = provider
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
-
     def _write_quality_artifacts(
         self,
         *,
@@ -850,15 +816,12 @@ class SharedDecisionResolver:
     ) -> None:
         if self._run_files is None:
             return
-        try:
-            self._run_files.write_quality_artifacts(
-                decision_id=decision_id,
-                attempt_index=attempt_index,
-                request_text=request_text,
-                response_text=response_text,
-            )
-        except OSError:
-            raise
+        self._run_files.write_quality_artifacts(
+            decision_id=decision_id,
+            attempt_index=attempt_index,
+            request_text=request_text,
+            response_text=response_text,
+        )
 
 
 def _owns_call_records(client: Any) -> bool:
@@ -867,20 +830,6 @@ def _owns_call_records(client: Any) -> bool:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
-
-
-def _map_openrouter_error(error_type: str | None) -> str:
-    mapping = {
-        "no_api_key": "no_api_key",
-        "http_429": "openrouter_http_429",
-        "http_5xx": "openrouter_http_5xx",
-        "http_4xx": "openrouter_http_4xx",
-        "network_error": "openrouter_network_error",
-        "invalid_json": "invalid_tool_call",
-    }
-    if error_type is None:
-        return "unknown"
-    return mapping.get(error_type, "unknown")
 
 
 def _mark_attempt(
@@ -942,18 +891,29 @@ def _illogical_reason_from_errors(errors: list[str]) -> str:
     return "rules_invalid"
 
 
+def _first_message(response: dict[str, Any]) -> dict[str, Any] | None:
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get("message")
+    return message if isinstance(message, dict) else {}
+
+
 def parse_tool_calls(response_json: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | None]:
     if is_provider_refusal(response_json):
         return None, "Provider refused the response"
-    choices = response_json.get("choices", [])
-    if not choices:
+    message = _first_message(response_json)
+    if message is None:
         return None, "No choices in response"
-    message = choices[0].get("message", {})
     tool_calls = message.get("tool_calls") or []
     if tool_calls:
+        if not isinstance(tool_calls, list):
+            return None, "No tool call found"
         parsed_calls: list[dict[str, Any]] = []
         for idx, call in enumerate(tool_calls):
-            func = call.get("function", {})
+            func = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(func, dict):
+                return None, f"Tool call #{idx} missing function.name"
             name = func.get("name")
             if not isinstance(name, str) or not name.strip():
                 return None, f"Tool call #{idx} missing function.name"
@@ -961,6 +921,8 @@ def parse_tool_calls(response_json: dict[str, Any]) -> tuple[list[dict[str, Any]
         return parsed_calls, None
     function_call = message.get("function_call")
     if function_call:
+        if not isinstance(function_call, dict):
+            return None, "function_call missing name"
         name = function_call.get("name")
         if not isinstance(name, str) or not name.strip():
             return None, "function_call missing name"
@@ -983,8 +945,8 @@ def tool_call_to_action(
     arguments = tool_call.get("arguments")
     if isinstance(arguments, str):
         try:
-            args_payload = json.loads(arguments)
-        except json.JSONDecodeError:
+            args_payload = decode_json(arguments)
+        except (ValueError, RecursionError):
             return None, "Tool call arguments are not valid JSON"
     elif isinstance(arguments, dict):
         args_payload = arguments
@@ -1043,7 +1005,7 @@ def _normalize_kind(value: Any) -> Any:
 
 def _normalize_space_key_value(value: Any) -> Any:
     if isinstance(value, str):
-        return value.strip().replace(" ", "_").replace("-", "_").upper()
+        return normalize_space_key(value)
     return value
 
 
@@ -1155,20 +1117,8 @@ def _canonicalize_action_args(
 ) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(args_payload, dict):
         return {}, []
-    if action_name in {
-        "ROLL_DICE",
-        "buy_property",
-        "start_auction",
-        "drop_out",
-        "accept_trade",
-        "reject_trade",
-        "pay_jail_fine",
-        "use_get_out_of_jail_card",
-        "roll_for_doubles",
-        "end_turn",
-        "declare_bankruptcy",
-    }:
-        return {}, []
+    # Keep unrecognized fields, including arguments on zero-argument actions.
+    # The protocol schema rejects them before any action reaches the engine.
     if action_name == "bid_auction":
         return _canonicalize_object_keys(args_payload, allowed_keys={"bid_amount"}, context=action_name)
     if action_name in {"mortgage_property", "unmortgage_property"}:
@@ -1232,19 +1182,6 @@ def _needs_generation_lookup(response_json: dict[str, Any]) -> bool:
     return not any(isinstance(value, (int, float)) for value in native_fields)
 
 
-def _generation_id(response_json: dict[str, Any]) -> str | None:
-    for key in ("id", "generation_id"):
-        value = response_json.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
-    metadata = response_json.get("openrouter_metadata")
-    if isinstance(metadata, dict):
-        value = metadata.get("generation_id")
-        if isinstance(value, str) and value.strip():
-            return value
-    return None
-
-
 def _attach_generation_metadata(
     response_json: dict[str, Any],
     generation_result: OpenRouterResult,
@@ -1278,41 +1215,33 @@ def _generation_data_from_result(generation_result: OpenRouterResult) -> dict[st
 def _merge_generation_usage(response_json: dict[str, Any], generation_data: dict[str, Any]) -> None:
     usage_value = response_json.get("usage")
     usage = dict(usage_value) if isinstance(usage_value, dict) else {}
-    _set_missing_number(usage, "prompt_tokens", generation_data.get("tokens_prompt"))
-    _set_missing_number(usage, "completion_tokens", generation_data.get("tokens_completion"))
-    if not isinstance(usage.get("total_tokens"), (int, float)):
-        total_tokens = generation_data.get("total_tokens")
-        if not isinstance(total_tokens, (int, float)):
-            prompt_tokens = usage.get("prompt_tokens")
-            completion_tokens = usage.get("completion_tokens")
-            if isinstance(prompt_tokens, (int, float)) and isinstance(completion_tokens, (int, float)):
-                total_tokens = int(prompt_tokens) + int(completion_tokens)
-        _set_missing_number(usage, "total_tokens", total_tokens)
-    _set_missing_number(usage, "cost", generation_data.get("total_cost") or generation_data.get("usage"))
-
     native_value = usage.get("native_tokens")
     native = dict(native_value) if isinstance(native_value, dict) else {}
-    _set_missing_number(native, "prompt_tokens", generation_data.get("native_tokens_prompt"))
-    _set_missing_number(native, "completion_tokens", generation_data.get("native_tokens_completion"))
-    if not isinstance(native.get("total_tokens"), (int, float)):
-        native_prompt = native.get("prompt_tokens")
-        native_completion = native.get("completion_tokens")
-        if isinstance(native_prompt, (int, float)) and isinstance(native_completion, (int, float)):
-            native["total_tokens"] = int(native_prompt) + int(native_completion)
-    _set_missing_number(usage, "reasoning_tokens", generation_data.get("native_tokens_reasoning"))
-    _set_missing_number(usage, "cached_tokens", generation_data.get("native_tokens_cached"))
+    for counts, prefix in ((usage, ""), (native, "native_")):
+        for field in ("prompt", "completion"):
+            _backfill(counts, f"{field}_tokens", generation_data.get(f"{prefix}tokens_{field}"))
+        _backfill(counts, "total_tokens", generation_data.get(f"{prefix}total_tokens"))
+        prompt = token_count(counts.get("prompt_tokens"))
+        completion = token_count(counts.get("completion_tokens"))
+        if prompt is not None and completion is not None:
+            _backfill(counts, "total_tokens", prompt + completion)
+    _backfill(usage, "reasoning_tokens", generation_data.get("native_tokens_reasoning"))
+    _backfill(usage, "cached_tokens", generation_data.get("native_tokens_cached"))
+    # A free generation is a reported charge. Only missing data needs a fallback.
+    cost = reported_amount(response_json.get("cost"), response_json.get("total_cost"),
+                           generation_data.get("total_cost"), generation_data.get("usage"))
+    _backfill(usage, "cost", cost)
+    _backfill(response_json, "total_cost", generation_data.get("total_cost"))
+    _backfill(response_json, "cost", cost)
     if native:
         usage["native_tokens"] = native
     if usage:
         response_json["usage"] = usage
-    _set_missing_number(response_json, "total_cost", generation_data.get("total_cost"))
-    _set_missing_number(response_json, "cost", generation_data.get("total_cost") or generation_data.get("usage"))
 
 
-def _set_missing_number(target: dict[str, Any], key: str, value: Any) -> None:
-    if isinstance(target.get(key), (int, float)):
-        return
-    if isinstance(value, (int, float)):
+def _backfill(target: dict[str, Any], key: str, value: Any) -> None:
+    valid = reported_amount if key in {"cost", "total_cost"} else token_count
+    if valid(target.get(key)) is None and valid(value) is not None:
         target[key] = value
 
 

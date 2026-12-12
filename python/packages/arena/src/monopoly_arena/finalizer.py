@@ -20,6 +20,19 @@ from .job_store import JobStore, encode
 from .worker import make_runner, writer_lock
 
 
+def _generate_analysis(staging: Path) -> None:
+    import importlib.util
+    script = Path(__file__).resolve().parents[5] / "scripts" / "standardize_saved_games.py"
+    spec = importlib.util.spec_from_file_location("cloud_analysis", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Analysis module unavailable")
+    module: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.SAVED_ROOT = staging.parent
+    module.GLOBAL_ARCHIVE_ROOT = staging.parent / "archive"
+    module.generate_analysis(staging)
+
+
 async def finalize(store: JobStore, job_id: str) -> None:
     job = store.job(job_id)
     if store.rows("SELECT * FROM exports WHERE scope='job' AND scope_id=?", (job_id,)):
@@ -80,16 +93,7 @@ async def finalize(store: JobStore, job_id: str) -> None:
         frozen = {table: store.rows(f"SELECT * FROM {table} WHERE job_id=?", (job_id,)) for table in ("jobs", "executions", "commits", "calls", "pauses")}
         if completed:
             try:
-                import importlib.util
-                script = Path(__file__).resolve().parents[5] / "scripts" / "standardize_saved_games.py"
-                spec = importlib.util.spec_from_file_location("cloud_analysis", script)
-                if spec is None or spec.loader is None:
-                    raise RuntimeError("Analysis module unavailable")
-                module: Any = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                module.SAVED_ROOT = staging.parent
-                module.GLOBAL_ARCHIVE_ROOT = staging.parent / "archive"
-                module.generate_analysis(staging)
+                _generate_analysis(staging)
                 analysis_status = "completed"
             except Exception as exc:
                 if storage_full(exc):

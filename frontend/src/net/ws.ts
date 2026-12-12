@@ -1,37 +1,22 @@
 import type { Event, StateSnapshot } from '@/net/contracts'
 
-export type HelloPayload = {
-  schema_version: 'v1'
-  server_time_ms: number
-  run_id: string | null
-}
-
-export type ErrorPayload = {
-  schema_version: 'v1'
-  message: string
-  details: unknown | null
-}
-
-type WsEnvelope =
-  | { type: 'HELLO'; payload: HelloPayload }
-  | { type: 'SNAPSHOT'; payload: StateSnapshot }
-  | { type: 'EVENT'; payload: Event }
-  | { type: 'ERROR'; payload: ErrorPayload }
+import type { LocalMessage, LocalRunStatus } from '@contracts/local'
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected'
 
-export type WsHandlers = {
-  onHello?: (payload: HelloPayload) => void
-  onSnapshot?: (payload: StateSnapshot) => void
-  onEvent?: (payload: Event) => void
-  onError?: (payload: ErrorPayload) => void
-  onStatusChange?: (status: ConnectionStatus, error?: string) => void
+type WsHandlers = {
+  onRunStatus: (data: LocalRunStatus) => void
+  onSnapshot: (payload: StateSnapshot) => void
+  onEvent: (payload: Event) => void
+  onStatusChange: (status: ConnectionStatus, error?: string) => void
 }
 
 const DEV_PORTS = new Set(['5173', '4173'])
+const envBase = import.meta.env?.VITE_API_BASE
+// The cloud archive has GET endpoints for local runs and scenarios only.
+export const readOnlyCloud = import.meta.env?.VITE_MB_MODE === 'cloud' && (!envBase || /^\/api\/?$/.test(envBase))
 
 export const getApiBaseUrl = (): string => {
-  const envBase = import.meta.env.VITE_API_BASE as string | undefined
   if (envBase) {
     return envBase.replace(/\/$/, '')
   }
@@ -43,92 +28,62 @@ export const getApiBaseUrl = (): string => {
   return `${protocol}://${hostname}:${port}`
 }
 
-export const getWsUrl = (): string => {
-  const envUrl = import.meta.env.VITE_WS_URL as string | undefined
-  if (envUrl) {
-    return envUrl
-  }
-  const base = getApiBaseUrl().replace(/^http/, 'ws')
-  return `${base}/ws`
-}
+/** Subscribe until unmount. A stale socket must never mark its replacement offline. */
+export function subscribeLive({ onRunStatus, onSnapshot, onEvent, onStatusChange }: WsHandlers) {
+  const url = new URL(import.meta.env.VITE_WS_URL || getApiBaseUrl().replace(/^http/, 'ws') + '/ws', window.location.href)
+  url.searchParams.set('status', '1')
+  let socket: WebSocket
+  let timer: number | undefined
+  let failures = 0
 
-export class WsClient {
-  private ws: WebSocket | null = null
-  private retry = 0
-  private reconnectTimer: number | null = null
-  private shouldReconnect = true
+  function connect() {
+    onStatusChange('connecting')
+    socket = new WebSocket(url)
+    let live = false
+    let openedAt = 0
 
-  private readonly url: string;
-  private readonly handlers: WsHandlers;
-
-  constructor(url: string, handlers: WsHandlers) {
-    this.url = url;
-    this.handlers = handlers;
-  }
-
-  connect(): void {
-    this.shouldReconnect = true
-    this.handlers.onStatusChange?.('connecting')
-    this.ws = new WebSocket(this.url)
-    this.ws.onopen = () => {
-      this.retry = 0
-      this.handlers.onStatusChange?.('connected')
+    function offline(error?: string) {
+      live = false
+      onStatusChange('disconnected', error)
     }
-    this.ws.onmessage = (event) => {
+
+    socket.onopen = () => {
+      openedAt = Date.now()
+      live = true
+      onStatusChange('connected')
+    }
+    socket.onmessage = event => {
+      let message: LocalMessage
       try {
-        const parsed = JSON.parse(event.data) as WsEnvelope
-        switch (parsed.type) {
-          case 'HELLO':
-            this.handlers.onHello?.(parsed.payload)
-            break
-          case 'SNAPSHOT':
-            this.handlers.onSnapshot?.(parsed.payload)
-            break
-          case 'EVENT':
-            this.handlers.onEvent?.(parsed.payload)
-            break
-          case 'ERROR':
-            this.handlers.onError?.(parsed.payload)
-            break
-          default:
-            break
-        }
+        message = JSON.parse(event.data)
       } catch {
-        this.handlers.onStatusChange?.('disconnected', 'Malformed message')
+        return offline('Malformed message')
+      }
+      if (!message?.payload) return offline('Malformed message')
+      switch (message.type) {
+        case 'STATUS': onRunStatus(message.payload); break
+        case 'SNAPSHOT': onSnapshot(message.payload); break
+        case 'EVENT': onEvent(message.payload); break
+        case 'ERROR': return offline(message.payload.message)
+        default: return
+      }
+      if (!live) {
+        live = true
+        onStatusChange('connected')
       }
     }
-    this.ws.onclose = () => {
-      this.handlers.onStatusChange?.('disconnected')
-      if (this.shouldReconnect) {
-        this.scheduleReconnect()
-      }
-    }
-    this.ws.onerror = () => {
-      this.handlers.onStatusChange?.('disconnected', 'WebSocket error')
+    socket.onerror = () => offline('WebSocket error')
+    socket.onclose = () => {
+      offline()
+      if (openedAt && Date.now() - openedAt > 10000) failures = 0
+      timer = window.setTimeout(connect, Math.min(500 * 2 ** failures++, 5000))
     }
   }
 
-  close(): void {
-    this.shouldReconnect = false
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer)
-      this.reconnectTimer = null
-    }
-    if (this.ws) {
-      this.ws.close()
-      this.ws = null
-    }
-  }
-
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) {
-      return
-    }
-    const delay = Math.min(500 * 2 ** this.retry, 5000)
-    this.retry += 1
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null
-      this.connect()
-    }, delay)
+  connect()
+  return () => {
+    window.clearTimeout(timer)
+    socket.onopen = socket.onclose = socket.onmessage = socket.onerror = null
+    socket.close()
   }
 }

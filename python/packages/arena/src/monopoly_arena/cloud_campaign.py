@@ -9,22 +9,24 @@ from typing import Any
 
 from monopoly_telemetry.writer_jsonl import atomic_write
 from .execution_policy import MODELS, VERSION
-from .job_store import JobStore, encode, CampaignClosed
+from .job_store import JobBatch, JobStore, encode
 from .player_config import default_provider_for_model
 from .response_policy import policy_manifest
 from .worker import build_identity
 
 
 def player_specs(models: list[str] | None = None, effort: str = "medium") -> list[dict[str, Any]]:
-    models = models or MODELS
+    if models is None:
+        models = MODELS
     if len(models) != 4 or any(model not in MODELS for model in models) or effort not in {"low", "medium", "high"}:
         raise ValueError("Choose four supported models and low, medium, or high effort")
     return [{"player_id": f"p{i+1}", "name": model.split("/")[1], "openrouter_model_id": model,
              "reasoning": {"effort": effort}, "provider": default_provider_for_model(model)} for i, model in enumerate(models)]
 
 
-def run_config(seed: int, run_id: str, models: list[str] | None = None, effort: str = "medium", max_turns: int | None = None) -> dict[str, Any]:
-    return {**build_identity(), "seed": seed, "run_id": run_id, "players": player_specs(models, effort),
+def run_config(seed: int, run_id: str, models: list[str] | None = None, effort: str = "medium",
+               max_turns: int | None = None, *, identity: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {**(identity or build_identity()), "seed": seed, "run_id": run_id, "players": player_specs(models, effort),
             "max_turns": max_turns, "max_trade_exchanges": 20, "max_auction_actions": 200,
             "execution_policy_version": VERSION, "response_policy": policy_manifest()}
 
@@ -67,20 +69,33 @@ def freeze(store: JobStore, config: dict[str, Any]) -> dict[str, Any]:
         atomic_write(store.root / "campaigns" / campaign_id / "campaign.json", raw.encode())
         atomic_write(store.root / "campaigns" / campaign_id / "preflight.json", encode(preflight).encode())
         from .research_registry import research_dir
-        hashes = {name: hashlib.sha256((research_dir() / name).read_bytes()).hexdigest() for name in ("monopoly_long_v1_model_rosters.json", "monopoly_long_v1_seed_registry.json")}
+        sources = ("monopoly_long_v1_model_rosters.json", "monopoly_long_v1_seed_registry.json", "seed_exclusions.json")
+        hashes = {name: hashlib.sha256((research_dir() / name).read_bytes()).hexdigest() for name in sources}
         atomic_write(store.root / "campaigns" / campaign_id / "freeze_manifest.json", encode({**identity, "registry_sha256": hashes, "config_sha256": digest}).encode())
     store.audit("freeze", {"campaign_id": campaign_id, "config_sha256": digest})
     return store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))[0]
 
 
-def insert_cells(db: Any, campaign_id: str, seeds: list[int], order_seed: int, start: int) -> None:
+def planned_cells(campaign_id: str, seeds: list[int], order_seed: int, start: int = 0) -> list[dict[str, Any]]:
+    """Use the same cell identity, rotation and rank for review, freeze and amendments."""
     matrix = [(seed, MODELS[offset:] + MODELS[:offset]) for seed in seeds for offset in range(4)]
     order = list(range(len(matrix)))
     random.Random(order_seed).shuffle(order)
-    ranks = {index: rank+start for rank, index in enumerate(order)}
+    ranks = {index + start: rank + start for rank, index in enumerate(order)}
+    cells = []
     for index, (seed, models) in enumerate(matrix, start):
-        run_id = f"{campaign_id}-{index}-{hashlib.sha256(encode([seed, models, None]).encode()).hexdigest()[:10]}"
-        db.execute("INSERT INTO cells(campaign_id,cell_index,run_id,seed,seat_order_json,execution_rank,status) VALUES(?,?,?,?,?,?,'queued')", (campaign_id, index, run_id, seed, encode(models), ranks[index-start]))
+        suffix = hashlib.sha256(encode([seed, models, None]).encode()).hexdigest()[:10]
+        cells.append({"campaign_id": campaign_id, "cell_index": index, "run_id": f"{campaign_id}-{index}-{suffix}",
+                      "seed": seed, "execution_rank": ranks[index], "models_by_seat": models, "status": "planned_not_started"})
+    return cells
+
+
+def insert_cells(db: Any, campaign_id: str, seeds: list[int], order_seed: int, start: int) -> None:
+    db.executemany(
+        "INSERT INTO cells(campaign_id,cell_index,run_id,seed,seat_order_json,execution_rank,status) VALUES(?,?,?,?,?,?,'queued')",
+        ((campaign_id, cell["cell_index"], cell["run_id"], cell["seed"], encode(cell["models_by_seat"]), cell["execution_rank"])
+         for cell in planned_cells(campaign_id, seeds, order_seed, start)),
+    )
 
 
 def amend(store: JobStore, campaign_id: str, seeds: list[int], reason: str) -> None:
@@ -88,37 +103,41 @@ def amend(store: JobStore, campaign_id: str, seeds: list[int], reason: str) -> N
         raise ValueError("An amendment needs a reason and distinct unsigned 32-bit seeds")
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        config = db.execute("SELECT config_json FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
+        config = db.execute("SELECT config_json,status FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
         if not config:
             raise KeyError(campaign_id)
+        if config["status"] not in {"frozen", "running", "paused"}:
+            raise ValueError("Only an open, frozen campaign can be amended")
         old = db.execute("SELECT seed FROM cells WHERE campaign_id=?", (campaign_id,)).fetchall()
         if set(seeds) & {r[0] for r in old}:
             raise ValueError("Seed already registered")
         start = len(old)
-        insert_cells(db, campaign_id, seeds, json.loads(config[0])["execution_order_seed"], start)
+        insert_cells(db, campaign_id, seeds, json.loads(config["config_json"])["execution_order_seed"], start)
         index = db.execute("SELECT COUNT(*) FROM campaign_amendments WHERE campaign_id=?", (campaign_id,)).fetchone()[0]
         db.execute("INSERT INTO campaign_amendments VALUES(?,?,?,?,?,?)", (campaign_id, index, reason, encode({"add_seeds": seeds}), encode(list(range(start, start+4*len(seeds)))), time.time()))
 
 
-def create_cell_job(store: JobStore, cell: dict[str, Any]) -> dict[str, Any]:
-    campaign = store.rows("SELECT git_sha,image_digest FROM campaigns WHERE campaign_id=?", (cell["campaign_id"],))[0]
+def create_cell_job(store: JobStore | JobBatch, cell: dict[str, Any], *,
+                    identity: dict[str, Any] | None = None) -> dict[str, Any]:
+    return store.create_job(
+        run_config(cell["seed"], cell["run_id"], json.loads(cell["seat_order_json"]), identity=identity),
+        kind="campaign", key=f"cell:{cell['campaign_id']}:{cell['cell_index']}",
+        campaign_id=cell["campaign_id"], cell_index=cell["cell_index"], rank=cell["execution_rank"],
+    )
+
+
+def enqueue_cells(batch: JobBatch, campaign_id: str | None = None) -> None:
+    cells = batch.db.execute("""SELECT cells.*,git_sha,image_digest FROM cells JOIN campaigns USING(campaign_id)
+        WHERE campaigns.status='running' AND cells.job_id IS NULL AND cells.status='queued'
+        AND (? IS NULL OR cells.campaign_id=?) ORDER BY cells.execution_rank""",
+        (campaign_id, campaign_id)).fetchall()
+    if not cells:
+        return
     identity = build_identity()
-    if any(campaign[key] != identity.get(key) for key in ("git_sha", "image_digest")):
-        raise ValueError("The app version changed. Create a new campaign before starting games.")
-    job = store.create_job(run_config(cell["seed"], cell["run_id"], json.loads(cell["seat_order_json"])), kind="campaign", key=f"cell:{cell['campaign_id']}:{cell['cell_index']}", campaign_id=cell["campaign_id"], cell_index=cell["cell_index"], rank=cell["execution_rank"])
-    store.execute("UPDATE cells SET job_id=? WHERE campaign_id=? AND cell_index=? AND job_id IS NULL", (job["job_id"], cell["campaign_id"], cell["cell_index"]))
-    return job
-
-
-def enqueue_cells(store: JobStore) -> None:
-    cells = store.rows("SELECT cells.* FROM cells JOIN campaigns USING(campaign_id) WHERE campaigns.status='running' AND cells.job_id IS NULL AND cells.status='queued' ORDER BY cells.execution_rank")
     for cell in cells:
-        campaign = store.rows("SELECT git_sha,image_digest FROM campaigns WHERE campaign_id=?", (cell["campaign_id"],))[0]
-        identity = build_identity()
-        if any(campaign[key] != identity.get(key) for key in ("git_sha", "image_digest")):
-            store.execute("UPDATE cells SET not_started_reason='code_identity_mismatch' WHERE campaign_id=? AND cell_index=?", (cell["campaign_id"], cell["cell_index"]))
+        if any(cell[key] != identity.get(key) for key in ("git_sha", "image_digest")):
+            if cell["not_started_reason"] != "code_identity_mismatch":
+                batch.db.execute("""UPDATE cells SET not_started_reason='code_identity_mismatch'
+                    WHERE campaign_id=? AND cell_index=?""", (cell["campaign_id"], cell["cell_index"]))
             continue
-        try:
-            create_cell_job(store, cell)
-        except CampaignClosed:
-            continue
+        create_cell_job(batch, dict(cell), identity=identity)

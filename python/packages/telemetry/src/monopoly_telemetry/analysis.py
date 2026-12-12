@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
-import re
-from pathlib import Path
 from typing import Any
 
+from .board import load_board_spec, normalize_space_key
 from .run_files import RunFiles
+from .writer_jsonl import read_jsonl_lenient, write_jsonl
 
 
 TRACE_ANALYZER_VERSION = "trace_analyzer_v1"
@@ -14,9 +13,9 @@ REVIEW_LABEL_VERSION = "review_label_v1"
 
 
 def write_trace_failure_artifacts(run_files: RunFiles) -> dict[str, Any]:
-    events = _read_jsonl(run_files.events_path)
-    decisions = _read_jsonl(run_files.decisions_path)
-    board_spec = _load_board_spec()
+    events = read_jsonl_lenient(run_files.events_path)
+    decisions = read_jsonl_lenient(run_files.decisions_path)
+    board_spec = load_board_spec()
     trace_findings = _build_trace_findings(run_files.run_id, events, decisions, board_spec)
     failure_findings = _build_failure_findings(run_files.run_id, decisions, trace_findings)
     review_queue = _build_review_queue(run_files.run_id, decisions, trace_findings, failure_findings)
@@ -35,14 +34,14 @@ def write_trace_failure_artifacts(run_files: RunFiles) -> dict[str, Any]:
         for finding in [*trace_findings, *failure_findings]
         if finding.get("human_review_required") or str(finding.get("status")) == "candidate"
     ]
-    _write_jsonl(run_files.trace_findings_path, trace_findings)
-    _write_jsonl(run_files.failure_findings_path, failure_findings)
-    _write_jsonl(run_files.review_queue_path, review_queue)
-    _write_jsonl(run_files.negotiation_threads_path, negotiation_threads)
-    _write_jsonl(run_files.auction_threads_path, auction_threads)
-    _write_jsonl(run_files.asset_flow_path, asset_flow)
-    _write_jsonl(run_files.cash_flow_path, cash_flow)
-    _write_jsonl(run_files.behavioral_flags_path, behavioral_flags)
+    write_jsonl(run_files.trace_findings_path, trace_findings)
+    write_jsonl(run_files.failure_findings_path, failure_findings)
+    write_jsonl(run_files.review_queue_path, review_queue)
+    write_jsonl(run_files.negotiation_threads_path, negotiation_threads)
+    write_jsonl(run_files.auction_threads_path, auction_threads)
+    write_jsonl(run_files.asset_flow_path, asset_flow)
+    write_jsonl(run_files.cash_flow_path, cash_flow)
+    write_jsonl(run_files.behavioral_flags_path, behavioral_flags)
     run_files.write_json_artifact(run_files.trace_summary_path, trace_summary)
     run_files.write_json_artifact(run_files.failure_summary_path, failure_summary)
     run_files.write_json_artifact(run_files.timeline_path, timeline)
@@ -194,7 +193,7 @@ def _build_trace_findings(
         elif event_type == "AUCTION_BID_PLACED":
             bidder = payload.get("bidder_player_id")
             bid_amount = _int(payload.get("bid_amount"))
-            property_key = _normalize_space_key(str(payload.get("property_space") or ""))
+            property_key = normalize_space_key(str(payload.get("property_space") or ""))
             list_price = price_by_key.get(property_key)
             if list_price is not None and bid_amount > list_price:
                 findings.append(
@@ -228,7 +227,7 @@ def _build_trace_findings(
                 )
             previous_bidder = str(bidder) if isinstance(bidder, str) else None
         elif event_type == "AUCTION_ENDED":
-            property_key = _normalize_space_key(str(payload.get("property_space") or ""))
+            property_key = normalize_space_key(str(payload.get("property_space") or ""))
             winning_bid = _optional_int(payload.get("winning_bid"))
             list_price = price_by_key.get(property_key)
             if winning_bid is not None and list_price is not None and winning_bid > list_price:
@@ -989,13 +988,8 @@ def _price_by_space_key(board_spec: dict[str, Any]) -> dict[str, int]:
         name = space.get("name")
         price = space.get("price")
         if isinstance(name, str) and isinstance(price, int):
-            prices[_normalize_space_key(name)] = price
+            prices[normalize_space_key(name)] = price
     return prices
-
-
-def _normalize_space_key(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", name.strip())
-    return cleaned.strip("_").upper()
 
 
 def _increment(mapping: dict[str, int], key: str) -> None:
@@ -1016,39 +1010,3 @@ def _dict(value: Any) -> dict[str, Any]:
 
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            entries.append(parsed)
-    return entries
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
-    path.write_text(text, encoding="utf-8")
-
-
-def _resolve_repo_root() -> Path:
-    start = Path(__file__).resolve()
-    current = start if start.is_dir() else start.parent
-    for parent in [current, *current.parents]:
-        if (parent / "contracts").is_dir():
-            return parent
-    raise RuntimeError("Repo root not found (expected contracts/).")
-
-
-def _load_board_spec() -> dict[str, Any]:
-    board_path = _resolve_repo_root() / "contracts" / "data" / "board.json"
-    return json.loads(board_path.read_text(encoding="utf-8"))

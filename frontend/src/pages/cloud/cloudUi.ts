@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { budgetLabel } from '@/domain/spend'
 import { CLOUD_API, cloudRequest, type CampaignCell, type CloudCampaign, type CloudExport, type CloudJob } from '@/net/jobs'
-import type { ResumeAllResult } from '@contracts/cloud'
+import type { CampaignTile, ResumeAllResult } from '@contracts/cloud'
 
 /** Bulk recovery never overrides manual holds; retain the server's reasons in the UI. */
 export async function retryEligibleGames(): Promise<string> {
@@ -14,31 +15,49 @@ export async function retryEligibleGames(): Promise<string> {
 }
 
 /** Polls a cloud endpoint. `replace` accepts a mutation response and discards older in-flight polls. */
-export function usePoll<T>(path: string) {
-  const [data, setData] = useState<T | null>(null)
-  const [error, setError] = useState('')
+export function usePoll<T>(path: string | null, delay = 0) {
+  const [page, setPage] = useState<{ path: string | null; data: T | null; error: string }>()
   const [nonce, setNonce] = useState(0)
   const generation = useRef(0)
   useEffect(() => {
-    let active = true
+    if (!path) return
+    const controller = new AbortController()
+    const { signal } = controller
     let timer: ReturnType<typeof setTimeout>
+    let loading = false
     const load = async () => {
+      if (loading || document.hidden) return
+      loading = true
       const gen = generation.current
       try {
-        const value = await cloudRequest<T>(path)
-        if (active && gen === generation.current) { setData(value); setError('') }
+        const data = await cloudRequest<T>(path, undefined, signal)
+        if (!signal.aborted && gen === generation.current) setPage({ path, data, error: '' })
       } catch (e) {
-        if (active && gen === generation.current) setError(errorText(e))
+        if (!signal.aborted && gen === generation.current) {
+          setPage(old => ({ path, data: old?.path === path ? old.data : null, error: errorText(e) }))
+        }
       } finally {
-        if (active) timer = setTimeout(load, 5000)
+        loading = false
+        if (!signal.aborted && !document.hidden) timer = setTimeout(load, 5000)
       }
     }
-    void load()
-    return () => { active = false; clearTimeout(timer) }
-  }, [path, nonce])
+    const onVisibility = () => {
+      clearTimeout(timer)
+      if (!document.hidden) void load()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    if (delay) timer = setTimeout(load, delay)
+    else void load()
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [path, delay, nonce])
   const refresh = useCallback(() => { generation.current += 1; setNonce(n => n + 1) }, [])
-  const replace = useCallback((value: T) => { generation.current += 1; setData(value); setError('') }, [])
-  return { data, error, refresh, replace }
+  const replace = useCallback((data: T) => { generation.current += 1; setPage({ path, data, error: '' }) }, [path])
+  const current = page?.path === path ? page : null
+  return { data: current?.data ?? null, error: current?.error ?? '', refresh, replace }
 }
 
 export function errorText(e: unknown) {
@@ -50,17 +69,16 @@ export function needsConnectionCheck(text: string) {
   return /preflight|connection check|model connection/i.test(text)
 }
 
-export interface ModelInfo { name: string; lab: string; mark: string; color: string; ink: string }
-export const MODEL_INFO: Record<string, ModelInfo> = {
-  'anthropic/claude-opus-5.5': { name: 'Claude Opus 5.5', lab: 'Anthropic', mark: 'A', color: '#ff6b1a', ink: '#0a0a0a' },
-  'openai/gpt-6.1-sol': { name: 'GPT-6.1 Sol', lab: 'OpenAI', mark: 'O', color: '#00e639', ink: '#0a0a0a' },
-  'google/gemini-4-argon': { name: 'Gemini 4 Argon', lab: 'Google', mark: 'G', color: '#3a0fff', ink: '#ffffff' },
-  'x-ai/grok-4.7': { name: 'Grok 4.7', lab: 'xAI', mark: 'X', color: '#f5007a', ink: '#ffffff' },
+const MODEL_INFO: Record<string, { name: string; lab: string }> = {
+  'anthropic/claude-opus-5.5': { name: 'Claude Opus 5.5', lab: 'Anthropic' },
+  'openai/gpt-6.1-sol': { name: 'GPT-6.1 Sol', lab: 'OpenAI' },
+  'google/gemini-4-argon': { name: 'Gemini 4 Argon', lab: 'Google' },
+  'x-ai/grok-4.7': { name: 'Grok 4.7', lab: 'xAI' },
 }
 export const ROSTER = Object.keys(MODEL_INFO)
 
-export function modelInfo(id: string): ModelInfo {
-  return MODEL_INFO[id] ?? { name: id.split('/').pop() ?? id, lab: id.split('/')[0] ?? '', mark: (id.split('/').pop() ?? '?')[0].toUpperCase(), color: '#e8e7e4', ink: '#0a0a0a' }
+export function modelInfo(id: string) {
+  return MODEL_INFO[id] ?? { name: id.split('/').pop() || id || 'Unknown model', lab: id.split('/')[0] }
 }
 
 export type Tone = 'idle' | 'live' | 'done' | 'warn' | 'bad'
@@ -80,10 +98,11 @@ export function jobStatus(status: string | null | undefined): [string, Tone] {
 }
 
 /** A cell's game status. The embedded game is the freshest source when the server sends it. */
-export function cellJobStatus(cell: CampaignCell) {
+type Tile = CampaignTile & Pick<CampaignCell, 'game'>
+export function cellJobStatus(cell: Tile) {
   return cell.game?.status ?? (cell.job_id ? cell.job_status : cell.status === 'cancelled' ? 'cancelled' : null)
 }
-export function cellJobId(cell: CampaignCell) {
+export function cellJobId(cell: Tile) {
   return cell.game?.job_id ?? cell.job_id
 }
 
@@ -94,12 +113,12 @@ export function waitingText(status: string | null | undefined) {
   return 'Board appears after the first saved move.'
 }
 
-export function cellStatus(cell: CampaignCell): [string, Tone] {
+export function cellStatus(cell: Tile): [string, Tone] {
   if (!cellJobId(cell) && cell.not_started_reason === 'code_identity_mismatch') return ['Blocked: code changed', 'bad']
   return jobStatus(cellJobStatus(cell))
 }
 
-export function campaignStatus(campaign: CloudCampaign): [string, Tone] {
+export function campaignStatus(campaign: Pick<CloudCampaign, 'status' | 'readiness'> & { cells: Tile[] }): [string, Tone] {
   const counts = cellCounts(campaign.cells)
   if (campaign.status === 'draft') return ['Draft file', 'idle']
   if (campaign.status === 'done') return counts.stopped ? ['Done, some stopped', 'warn'] : ['Finished', 'done']
@@ -111,8 +130,8 @@ export function campaignStatus(campaign: CloudCampaign): [string, Tone] {
 }
 
 /** Finished means completed. Stopped means failed or cancelled. Waiting means a game exists but hasn't got a slot yet. */
-export function cellCounts(cells: CampaignCell[]) {
-  const counts = { total: cells.length, finished: 0, playing: 0, paused: 0, waiting: 0, notStarted: 0, stopped: 0, active: 0, done: false }
+export function cellCounts(cells: Tile[]) {
+  const counts = { total: cells.length, finished: 0, playing: 0, paused: 0, waiting: 0, notStarted: 0, stopped: 0, active: 0 }
   for (const cell of cells) {
     const status = cellJobStatus(cell)
     if (status === 'completed') counts.finished += 1
@@ -123,7 +142,6 @@ export function cellCounts(cells: CampaignCell[]) {
     else counts.playing += 1
   }
   counts.active = counts.waiting + counts.playing + counts.paused
-  counts.done = counts.total > 0 && counts.finished + counts.stopped === counts.total
   return counts
 }
 
@@ -136,7 +154,7 @@ export function playerModels(config: { players: { player_id: string; openrouter_
   return Object.fromEntries(config.players.map(p => [p.player_id, p.openrouter_model_id]))
 }
 
-export function jobTitle(job: CloudJob) {
+export function jobTitle(job: Pick<CloudJob, 'kind' | 'cell_index'>) {
   if (job.kind === 'smoke') return 'Model test'
   if (job.kind === 'single') return 'Single game'
   return typeof job.cell_index === 'number' ? `Campaign game ${job.cell_index + 1}` : 'Campaign game'
@@ -167,17 +185,10 @@ export const ACTION_LABELS: Record<string, string> = { start: 'Start game', paus
 export const EFFORTS = ['low', 'medium', 'high'] as const
 export type Effort = typeof EFFORTS[number]
 
-export function money(value: number) {
-  return `$${value.toFixed(2)}`
-}
-
-/** Parses the optional spend-pause field. Empty means no threshold. */
-export function parseBudget(text: string): { value: number | null; problem: string } {
-  const trimmed = text.trim().replace(/^\$/, '')
-  if (!trimmed) return { value: null, problem: '' }
-  const value = Number(trimmed)
-  if (!Number.isFinite(value) || value <= 0) return { value: null, problem: 'Enter an amount above $0, or leave it empty for no pause.' }
-  return { value, problem: '' }
+export function recordedCost(cost: CloudJob['cost']) {
+  const value = cost.known_total
+  const label = `$${value > 0 && value < 0.01 ? value : value.toFixed(2)}`
+  return label + (cost.unknown_calls || cost.missing_calls ? ' (incomplete)' : '')
 }
 
 /** One-line summary of a game's settings: effort, turn limit and spend pause. */
@@ -186,10 +197,9 @@ export function settingsLine(config: { players: { reasoning: { effort: string } 
   return [
     `${capitalize(efforts.join('/'))} effort`,
     config.max_turns == null ? 'Full game, no turn limit' : `${config.max_turns} turn limit`,
-    config.cost_budget == null ? 'No spend pause' : `Pauses at ${money(config.cost_budget)} recorded spend`,
+    config.cost_budget == null ? 'No per-game spend pause' : `Pauses at ${budgetLabel(config.cost_budget)} per game`,
   ].join(' · ')
 }
-
 
 /** Where a job belongs in the workspace: model tests, standalone games, or a campaign. */
 export function jobHome(job: Pick<CloudJob, 'kind' | 'campaign_id'>): { href: string; label: string } {
@@ -250,7 +260,6 @@ export function newestFirst<T extends { created_at?: number }>(items: T[]) {
 }
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled'])
-/** Why a game's download isn't offered yet. Null when it is ready. */
 /** True when the server reports the export bundle could not be built. */
 export function exportFailed(job: Pick<CloudJob, 'export_status'>) {
   return job.export_status === 'failed' || job.export_status === 'error'
