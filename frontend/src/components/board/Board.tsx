@@ -104,7 +104,7 @@ export const Board = ({
                         {centerContent ?? (
                             <div className="z-10 flex h-full w-full max-w-full items-center justify-center">
                                 <img
-                                    src={`${import.meta.env.BASE_URL}logo2.png`}
+                                    src={`${import.meta.env.BASE_URL}logo2.webp`}
                                     alt="Monopoly Bench"
                                     className="h-auto max-h-[60%] w-auto max-w-[70%] object-contain"
                                 />

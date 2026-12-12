@@ -552,7 +552,7 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
     async def frontend(path: str, request: Request):
         if path.startswith("api/") or not (dist / "index.html").exists():
             raise HTTPException(404)
-        if Path(path).suffix in {".png", ".svg", ".ico", ".webmanifest"}:
+        if Path(path).suffix in {".png", ".webp", ".svg", ".ico", ".webmanifest"}:
             # Revalidate unversioned files with the session on every visit.
             response = await static.get_response(path, request.scope)
             response.headers["Cache-Control"] = "private, no-cache"
