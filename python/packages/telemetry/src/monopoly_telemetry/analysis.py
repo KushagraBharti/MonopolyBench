@@ -69,9 +69,8 @@ def _preserve_reviews(files: RunFiles, queue: list[Row], tables: dict[str, list[
         automatic = row.get("origin") in ("trace_analyzer_v2", TRACE_ANALYZER_VERSION)
         if automatic and key not in labeled:
             continue
-        if key in labeled:
-            referenced.update(row.get("finding_ids", []))
-            referenced.update(row.get("failure_ids", []))
+        referenced.update(row.get("finding_ids", []))
+        referenced.update(row.get("failure_ids", []))
         if key not in generated:
             queue.append(row)
         elif not automatic or any(row.get(k) != generated[key].get(k) for k in (
@@ -85,14 +84,14 @@ def _preserve_reviews(files: RunFiles, queue: list[Row], tables: dict[str, list[
     if referenced:
         for name in ("trace_findings", "failure_findings"):
             current = {f["finding_id"]: f for f in tables[name] if f["finding_id"] in referenced}
-            if not current:
-                continue
             for old in iter_jsonl_strict(getattr(files, name + "_path")):
-                new = current.pop(old["finding_id"], None)
-                if new is not None and old != new:
-                    raise ValueError("A labeled finding would point to different evidence.")
+                finding_id = old.get("finding_id")
+                if not isinstance(finding_id, str):
+                    raise ValueError("Invalid identity in saved findings.")
+                if finding_id in referenced and old != current.pop(finding_id, None):
+                    raise ValueError("A saved review would point to different evidence.")
             if current:
-                raise ValueError("Missing original evidence for a labeled finding.")
+                raise ValueError("Missing original evidence for a saved review.")
 
 
 def trace_tables(logs: ResearchLogs, review_paths: dict[str, str]) -> dict[str, list[Row]]:

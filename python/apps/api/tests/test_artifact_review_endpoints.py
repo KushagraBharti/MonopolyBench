@@ -1,5 +1,5 @@
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from threading import Event
 
 import pytest
@@ -101,7 +101,7 @@ def test_finalization_cannot_erase_a_concurrent_manual_review(tmp_path, client, 
             assert publishing.wait(5)
             post = pool.submit(client.post, url, json=item)
             assert submitting.wait(5)
-            with pytest.raises(TimeoutError):
+            with pytest.raises(FutureTimeout):
                 post.result(timeout=0.1)
         finally:
             resume.set()
@@ -123,6 +123,19 @@ def test_finalization_cannot_erase_a_concurrent_manual_review(tmp_path, client, 
     }).is_success
     analysis.write_trace_failure_artifacts(files)
     saved = {p: p.read_bytes() for p in (files.review_queue_path, files.review_labels_path, files.trace_findings_path)}
+    # A new projection can omit a finding entirely. Keeping only the old
+    # queue row would still erase the evidence behind the confirmed label.
+    project = analysis.trace_tables
+
+    def without_finding(*args):
+        return {**project(*args), "trace_findings": [], "review_queue": []}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(analysis, "trace_tables", without_finding)
+        with pytest.raises(ValueError, match="different evidence"):
+            analysis.write_trace_failure_artifacts(files)
+    assert all(path.read_bytes() == data for path, data in saved.items())
+
     # Same positional finding ID, same turn and player, different underlying event.
     event = json.loads(files.events_path.read_bytes())
     files.events_path.write_text(json.dumps(dict(event, event_id="replacement")) + "\n")
