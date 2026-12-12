@@ -16,7 +16,7 @@ from . import ledger
 from .design import MAX_STEPS, display
 from .funding import HISTORICAL_USD, check_routes, interpret, money, require, unique_object
 from .game import Position
-from .prepare import ROOT, checksum, digest, encode, private_root, publish, verify
+from .prepare import ROOT, checksum, digest, encode, private_root, publish, reviewed_pilot, verify
 
 
 @dataclass
@@ -116,13 +116,14 @@ def starting_cost(folder, config, accepted, opening=None):
         previous = money(opening) if opening is not None else HISTORICAL_USD
         require(previous >= HISTORICAL_USD, "Cannot discard previous expenditure")
         return previous, set()
-    require(accepted, "Review and accept the sealed pilot ledger before confirmation")
+    require(accepted, "Review and accept the sealed pilot report before confirmation")
     pilot = folder.parent / "pilot"
     prior, plan, plan_sha = load(pilot)
     require(plan["config"] == config, "Route change requires a new protocol")
+    ledger_sha = reviewed_pilot(pilot, accepted, plan["design_sha256"])
     path = pilot / "collection/ledger.sqlite"
     with ledger.locked(path, plan_sha) as db:
-        require(ledger.is_closed(db) == "complete" and checksum(path) == accepted, "Pilot incomplete or changed")
+        require(ledger.is_closed(db) == "complete" and checksum(path) == ledger_sha, "Pilot incomplete or changed")
         account, reason = walk(db, prior, plan)
         require(reason == "complete" and not account.held, "Unverified pilot")
         return money(plan["prior_usd"]) + account.charges, account.generations
@@ -156,6 +157,7 @@ def load(folder):
     plan = json.loads(raw, object_pairs_hook=unique_object)
     check_routes(plan["config"])
     require(raw == encode(plan) + b"\n" and plan["design_sha256"] == design_sha
+            and plan["pilot_sha256"] == design["record"]["accepted_pilot"]
             and plan["httpx"] == httpx.__version__, "Plan, environment or design mismatch")
     require(Path(financing.__file__).resolve() == ROOT / "python/packages/arena/src/monopoly_arena/financing.py",
             "Use the gateway in this checkout")
@@ -203,7 +205,7 @@ def main():
         if action == "freeze":
             cmd.add_argument("--routes", type=Path, required=True)
             cmd.add_argument("--prior-usd", help="Reconciled cumulative spend plus holds before this pilot")
-            cmd.add_argument("--accept-pilot", help="Reviewed pilot's closed ledger SHA-256")
+            cmd.add_argument("--accept-pilot", help="Reviewed pilot's report manifest SHA-256")
         if action == "send":
             cmd.add_argument("--approve-plan", required=True, help="Frozen SHA-256, only after authorization")
             cmd.add_argument("--max-requests", type=int, help="Pause after this many new model requests")

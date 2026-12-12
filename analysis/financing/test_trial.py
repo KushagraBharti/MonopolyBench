@@ -98,6 +98,38 @@ class Trial(unittest.TestCase):
                                   product(design.ARMS, design.ORDERS, design.REPEATS))
             with self.assertRaises(FileExistsError):
                 prepare.publish(folder / "design.json", {})
+            # A power loss before publication can resume only the same commitment.
+            interrupted = folder.parent / "interrupted"
+            saved = []
+            with patch.object(prepare, "draw", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                prepare.prepare(interrupted, "pilot", on_commit=saved.append)
+            phase = interrupted / "pilot"
+            with self.assertRaisesRegex(ValueError, "commitment"):
+                prepare.recover(phase, "a" * 64)
+            with patch.object(prepare.secrets, "token_hex", side_effect=AssertionError):
+                self.assertEqual(prepare.recover(phase, saved[0]), digest)
+            # A rejected slot retains the accepted prefix, even across source changes.
+            def exhausted(*_):
+                yield case
+                raise ValueError("fixture proposal ceiling")
+
+            aborted = folder.parent / "aborted"
+            with patch.object(prepare, "draw", exhausted), self.assertRaisesRegex(ValueError, "proposal ceiling"):
+                prepare.prepare(aborted, "pilot")
+            failure = aborted / "pilot/failed.json"
+            with self.assertRaisesRegex(ValueError, "Refusing"):
+                prepare.recover(failure.parent, saved[0])
+            # The fixture sampler always returns the same board. Importing the
+            # earlier attempt must therefore make this later one inadmissible.
+            later = folder.parent / "later"
+            prior = prepare.checksum(failure)
+            with self.assertRaisesRegex(ValueError, "Contaminated"):
+                prepare.prepare(later, "pilot", carry=[(failure, prior)])
+            copy = later / "pilot/parents" / f"{prior}.json"
+            self.assertEqual(prepare.checksum(copy), prior)
+            copy.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "Prior design"):
+                prepare.frozen_record(later / "pilot")
             rows.pop()
             (folder / "design.json").write_bytes(prepare.encode(data) + b"\n")
             with self.assertRaisesRegex(ValueError, "schedule"):
