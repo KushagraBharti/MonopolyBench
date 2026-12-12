@@ -41,7 +41,7 @@ Across all 28 saved games the 12,469 usage rows match recorded attempt identitie
 
 ### Software measurements
 
-Seven repetitions after one warm-up per mode on an Apple M5 Pro, macOS 27.3, CPython 3.14.7. Alternating order, one fresh process per measurement. Values show the median and full range. Peak resident memory includes the worker interpreter. [Recorded samples](research_export_timings.jsonl) and [measurement code](../scripts/profile_saved_exports.py) are included. Reproduce from a checkout with history and the Python workspace dependencies.
+Seven repetitions after one warm-up per mode on an Apple M5 Pro, macOS 27.3, CPython 3.14.7. Alternating order, one fresh process per measurement. Values show the median and full range. Peak resident memory includes the worker interpreter. [Recorded samples](research_export_timings.jsonl) and [measurement code](../scripts/profile_saved_exports.py) are included. Use revision `25cb1fe153cf6dd9ad8c7c4de539f33ee605c4af` with history and the Python workspace dependencies for the exact software fixture. Later versions add fields to the trade record.
 
 ```sh
 mkdir -p output/mpl
@@ -63,11 +63,23 @@ The last three rows time one export of the same hand-written unit fixture includ
 
 Input counts cover complete reads of the event, action and decision journals, excluding snapshots and other inputs. Product sizes are final logical file lengths before outer packaging. No inference, API, MCP, worker RPC or network traffic is required for these offline jobs. The worker rejects Python socket connections and datagram sends. No claims about physical disk traffic, provider latency or live download sizes follow from these measurements.
 
+## Negotiation tactics v2
+
+Use [the offline command](../analysis/analysis_automated.md#focused-exports) with a new destination. The [analyzer](../scripts/analyze_negotiation_tactics.py) answers how often a **recorded participant's submitted offers** contain specified features. Participant IDs define the groups even when display names change. Requested and reported models, attempt numbers, event IDs and public message IDs remain on the offers. Multiple seats sharing a participant model contribute to its pooled count. An observed difference could reflect the positions reached, speaker opportunities, seats, opponents or routes.
+
+1. Use each completed source once. The two railway collections contain 526 initial proposals and 394 counters. The eight earlier games contain 571 and 139. The archived pre-resume prefix of frontier 172 would add 49 proposals and six counters to its own completed run. Never glob all nested journals into a cohort. The analyzer rejects repeated directories, repeated run IDs, dangling starts and incomplete joins. It flags a missing game end. These checks cannot discover every renamed or edited copy.
+2. Join each submission to the exact emitting resolution, applied action, speaker and bundle. Check published text against the explicit message event. A refusal resolved by an alternate model still belongs to that participant's seat. A deterministic fallback cannot support an authored offer. Unknown properties stop valuation. Join episode and offer IDs with `run_id`, since IDs may recur across sources.
+3. Use the initiator's perspective for changes in the exchange and compare a speaker to their own previous offer for concessions. Net ask is list value requested minus supplied, including cash and a configurable 50 per jail card. A 10-unit fall is a 10-unit face-value concession. It has no implication for surplus or continuation value. A change in deeds can leave the net ask unchanged. Exact repetition requires identical bundles after sorting. Expiry credits nobody with acceptance. A pending final offer is censored.
+4. Count each tag once per offer and once per episode containing it. The pooled frequency is the sum of qualifying offers divided by the sum of all offers. Its episode counterpart uses distinct episodes in which the model submitted terms. The separate eligible columns restrict language tags to observed nonempty messages and changes to prior same-speaker comparisons. Zero means no hits with observations. Blank means no denominator. Each known participant gets every tag row, including participants with zero submissions. A tie for the most frequent language tag lists every leader.
+5. The codebook records literal case-insensitive expressions after collapsing whitespace. These English phrases miss paraphrases, other languages and context such as negation. Treat every match as a lead. The structural names `INITIAL_OFFER` and `CASH_AND_ASSETS` replace claims about anchoring or sweetening. `REPEATED_TERMS` and `EQUAL_NET_ASK` separate unchanged terms from equal amounts. Raw model responses and private reasoning stay out of the text export.
+
+Based on file sizes for the 28 sources, two reads of events and decisions used 1,180,644,882 logical bytes. One pass including actions uses 597,872,000 bytes, 49.4% less, excluding small board and optional roster inputs. These are file-length calculations. The historical headline analyses have their own code and definitions.
+
 ## Offline regression checks
 
 ```sh
 T=python/packages/telemetry/tests
-MB_TEST_MODE=1 python/.venv/bin/python -B -m pytest -q "$T/test_snapshot_persistence.py::test_write_trace_failure_artifacts_from_logs" "$T/test_expanded_metrics.py"
+MB_TEST_MODE=1 python/.venv/bin/python -B -m pytest -q "$T/test_snapshot_persistence.py::test_write_trace_failure_artifacts_from_logs" "$T/test_expanded_metrics.py" "$T/test_negotiation_tactics_script.py"
 ```
 
-One hand-built log includes reused auction and exchange keys, a counter, a failed retry and a malformed tail. It checks that they stay distinct and that the bad source cannot overwrite the queue. A hand-balanced ledger covers nested shocks, the two forms of bankruptcy, transfer fees, a counter with unchanged terms and paired purchase debits. A changed action or dollar fails publication. No saved run, engine, LLM or service is required.
+One hand-built log includes reused auction and exchange keys, a counter, a failed retry and a malformed tail. It checks that they stay distinct and that the bad source cannot overwrite the queue. A hand-balanced ledger covers nested shocks, both forms of bankruptcy, transfer fees, unchanged counter terms and paired purchase debits. It also checks the archive against the tables, including an unlinked physical charge. A changed action, dollar or repeated charge fails publication. The negotiation fixture combines two formerly separate checks. It distinguishes 1/3 pooled from 1/2 averaged, one tagged episode from two occurrences, and no observations from no hits. It rejects repeated identities, altered public text and unpriced deeds. No saved run, engine, LLM or service is required.

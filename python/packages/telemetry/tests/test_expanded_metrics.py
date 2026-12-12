@@ -49,13 +49,14 @@ def _make_saved_game(saved: Path) -> Path:
     for amount in (30, -33, 30):
         pledge("A", 1, amount)
 
-    trade = {"initiator_player_id": "A", "counterparty_player_id": "B"}
-    deed, money = {"cash": 0, "properties": ["MEDITERRANEAN_AVENUE"]}, {"cash": 60, "properties": []}
+    trade = {"initiator_player_id": "A", "counterparty_player_id": "B", "max_exchanges": 20}
+    deed = {"cash": 0, "properties": ["MEDITERRANEAN_AVENUE"], "get_out_of_jail_cards": 0}
+    money = {"cash": 60, "properties": [], "get_out_of_jail_cards": 0}
     emit("LLM_DECISION_REQUESTED", decision_id="d", player_id="A")
     emit("LLM_PRIVATE_THOUGHT", "A", player_id="A", decision_id="d", thought="do not print")
-    proposal = emit("TRADE_PROPOSED", "A", **trade, offer=deed, request=money)
-    emit("TRADE_COUNTERED", "B", **trade, offer=money, request=deed)
-    emit("TRADE_ACCEPTED", "A", **trade, offer=money, request=deed)
+    proposal = emit("TRADE_PROPOSED", "A", **trade, exchange_index=0, offer=deed, request=money)
+    emit("TRADE_COUNTERED", "B", **trade, exchange_index=1, offer=money, request=deed)
+    emit("TRADE_ACCEPTED", "A", **trade, exchange_index=1, offer=money, request=deed)
     cash("B", -60, "TRADE_CASH")
     cash("A", 60, "TRADE_CASH")
     emit("PROPERTY_TRANSFERRED", from_player_id="A", to_player_id="B", space_index=1, mortgaged=True)

@@ -8,10 +8,9 @@ import json
 from pathlib import Path
 import statistics
 from tempfile import TemporaryDirectory
-from typing import Any
 
 from .board import Holdings, load_board_spec, normalize_space_key
-from .research_logs import ResearchLogs, Row, episodes, read_document, read_logs, write_csv
+from .research_logs import ResearchLogs, Row, episodes, read_document, read_logs, trades, write_csv
 from .summary import DEFAULT_STARTING_CASH
 
 EXPANDED_METRICS_VERSION = "expanded_game_metrics_v2"
@@ -118,29 +117,12 @@ def write_metrics(logs: ResearchLogs, summary: Row, output: Path, *, source: str
     return result
 
 
-def _bundle(bundle: Row) -> tuple[Any, ...]:
-    return bundle["cash"], tuple(sorted(bundle["properties"])), bundle.get("get_out_of_jail_cards", 0)
-
-
 def _trades(events: list[Row]) -> Iterator[Row]:
-    for i, (thread, stop) in enumerate(episodes(events, "TRADE_PROPOSED"), 1):
+    for i, (thread, stop, revisions) in enumerate(trades(events), 1):
         first, last = thread[0], thread[-1]
         p = first["payload"]
         initiator, other = p["initiator_player_id"], p["counterparty_player_id"]
-        offers = [e for e in thread if e["type"] in {"TRADE_PROPOSED", "TRADE_COUNTERED"}]
-        revisions = 0
-        previous = None
-        for n, event in enumerate(offers):
-            author = event["actor"]["player_id"]
-            if author != (other if n % 2 else initiator):
-                raise ValueError(f"{event['event_id']}: inconsistent proposer")
-            terms = event["payload"]
-            # The current author supplies 'offer'. Compare both sides in the
-            # original proposer's orientation, ignoring list order within a bundle.
-            side = (_bundle(terms["offer"]), _bundle(terms["request"]))
-            current = side if author == initiator else side[::-1]
-            revisions += int(previous is not None and previous != current)
-            previous = current
+        offers = thread if stop else thread[:-1]
         final = offers[-1]
         yield {
             "trade_id": f"trade-{i:04d}", "initiator_player_id": initiator, "counterparty_player_id": other,
