@@ -437,6 +437,7 @@ class LlmRunner:
             player_config=player_config,
             log_writer=log_writer,
             stop_requested=lambda: self._stop_reason is not None,
+            wait_for_resume=self._await_resume,
         )
 
     def _rules_validator(self, decision: dict[str, Any], action: dict[str, Any]) -> list[str]:
