@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field as data_field
 from datetime import datetime, timezone
 import hashlib
 import itertools
 import json
-import math
 import random
 import re
 from pathlib import Path
-from statistics import mean, median, stdev
+from statistics import mean, median
 from typing import Any
 
 from monopoly_telemetry import build_experiment_manifest
@@ -21,6 +20,7 @@ from monopoly_telemetry.writer_jsonl import atomic_write_text, iter_jsonl_strict
 
 from .batch_findings import failure_leaderboard
 from .batch_reports import BatchReports
+from .batch_statistics import METRICS_VERSION, seed_stats
 from .paths import artifact_id
 from .player_config import PlayerConfig
 
@@ -306,6 +306,7 @@ def write_batch_dynamic_artifacts(
     budget_stop_reason: str | None,
     reports: BatchReports | None = None,
 ) -> None:
+    samples = _samples(run_entries)
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(paths["run_index"], json.dumps({"schema_version": "v1", "runs": run_entries}, separators=(",", ":")))
@@ -316,8 +317,8 @@ def write_batch_dynamic_artifacts(
     traces = reports.findings.report("trace")
     results = [_result_entry(entry) for entry in run_entries]
     write_jsonl(paths["results"], results)
-    leaderboard = _leaderboard(run_entries)
-    model_cards = _write_model_cards(paths["model_cards_dir"], run_entries, leaderboard, failures["models"])
+    leaderboard = _leaderboard(samples)
+    model_cards = _write_model_cards(paths["model_cards_dir"], samples, leaderboard, failures["models"])
     _write_json(paths["leaderboard"], leaderboard)
     _write_json(paths["scorecard_summary"], _scorecard_summary(run_entries, leaderboard))
     _write_json(paths["category_breakdown"], _category_breakdown(run_entries))
@@ -693,57 +694,87 @@ def _result_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _leaderboard(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    by_model: dict[str, dict[str, Any]] = {}
+@dataclass
+class _ModelSample:
+    games: list[dict[str, Any]] = data_field(default_factory=list)
+    seats: list[dict[str, Any]] = data_field(default_factory=list)
+    usage: list[dict[str, Any]] = data_field(default_factory=list)
+
+
+def _samples(run_entries: list[dict[str, Any]]) -> dict[str, _ModelSample]:
+    """Group once for cards and rankings. Charge one participant receipt per game."""
+    samples: dict[str, _ModelSample] = {}
+    seen: set[str] = set()
     for entry in run_entries:
-        charged_models: set[str] = set()
-        scorecard = _dict(entry.get("scorecard"))
-        for player in _list(scorecard.get("players")):
+        run_id = entry.get("run_id")
+        if not isinstance(run_id, str) or not run_id or run_id in seen:
+            raise ValueError(f"Missing or repeated batch run ID: {run_id}")
+        seen.add(run_id)
+        if entry.get("status") != "completed":
+            continue
+        for name in ("scorecard", "usage", "cost_report"):
+            if _dict(entry.get(name)).get("run_id", run_id) != run_id:
+                raise ValueError(f"{run_id}: {name} belongs to another game")
+        usage = _dict(entry.get("usage"))
+        report = _dict(entry.get("cost_report"))
+        charged: set[str] = set()
+        for player in _list(_dict(entry.get("scorecard")).get("players")):
             if not isinstance(player, dict):
-                continue
+                raise ValueError(f"{run_id}: invalid scorecard player")
             model_id = str(player.get("openrouter_model_id") or "unknown")
-            row = by_model.setdefault(
-                model_id,
-                {
-                    "model_id": model_id,
-                    "model_display_name": player.get("model_display_name"),
-                    "game_count": 0,
-                    "win_count": 0,
-                    "final_net_worth_values": [],
-                    "rank_values": [],
-                    "total_cost": 0.0,
-                    "seat_indices": [],
-                },
-            )
-            row["game_count"] += 1
-            row["win_count"] += 1 if player.get("winner") else 0
-            _append_number(row["final_net_worth_values"], player.get("final_net_worth_estimate"))
-            _append_number(row["rank_values"], player.get("final_rank"))
-            _append_number(row["seat_indices"], player.get("seat_index"))
-            if model_id not in charged_models:
-                _add_cost_for_model(row, entry, model_id)
-                charged_models.add(model_id)
-    rows = []
-    for row in by_model.values():
-        final_values = row.pop("final_net_worth_values")
-        rank_values = row.pop("rank_values")
-        seat_indices = row.pop("seat_indices")
-        row["win_rate"] = row["win_count"] / row["game_count"] if row["game_count"] else 0
-        row["average_final_net_worth"] = mean(final_values) if final_values else None
-        row["median_final_net_worth"] = median(final_values) if final_values else None
-        row["final_net_worth_ci95"] = _mean_ci95(final_values)
-        row["average_rank"] = mean(rank_values) if rank_values else None
-        row["rank_distribution"] = _distribution(rank_values)
-        row["win_rate_ci95"] = _proportion_ci95(row["win_count"], row["game_count"])
-        row["seats_played"] = sorted(set(seat_indices))
-        row["cost_adjusted_score"] = (
-            row["average_final_net_worth"] / row["total_cost"]
-            if row["average_final_net_worth"] is not None and row["total_cost"] is not None and row["total_cost"] > 0
-            else None
-        )
-        rows.append(row)
+            if model_id not in samples:
+                samples[model_id] = _ModelSample()
+            sample = samples[model_id]
+            sample.seats.append({**player, "_run_id": run_id, "_run_dir": entry.get("run_dir"), "_seed": entry.get("seed")})
+            if model_id in charged:
+                continue
+            charged.add(model_id)
+            sample.games.append(entry)
+            receipt = _dict(_dict(usage.get("by_model")).get(model_id))
+            billed = _dict(_dict(report.get("by_model")).get(model_id))
+            cost = nonnegative_amount(receipt.get("cost"))
+            if not receipt and not billed and token_count(usage.get("attempt_count")) == 0 and _run_actual_cost(entry) == 0:
+                receipt = {"decision_count": 0, "total_tokens": 0}
+                cost = 0.0
+            elif cost != nonnegative_amount(billed.get("cost")):
+                cost = None
+            sample.usage.append({**receipt, "cost": cost})
+    return samples
+
+
+def _ranking_row(model_id: str, sample: _ModelSample) -> dict[str, Any]:
+    seats = sample.seats
+    wins = seed_stats(((p["_seed"], int(p["winner"]) if type(p.get("winner")) is bool else None)
+                       for p in seats), binary=True)
+    worth = seed_stats((p["_seed"], first_number(p.get("final_net_worth_estimate"))) for p in seats)
+    ranks = _numeric_values(seats, "final_rank")
+    costs = [row["cost"] for row in sample.usage]
+    total_cost = round(sum(costs), 10) if None not in costs else None
+    return {
+        "model_id": model_id, "model_display_name": seats[0].get("model_display_name"),
+        "metrics_version": METRICS_VERSION, "outcome_unit": "seat", "cluster_unit": "seed",
+        "game_count": len(sample.games), "seat_count": len(seats),
+        "seed_count": len({e["seed"] for e in sample.games if type(e.get("seed")) is int}),
+        "missing_seed_game_count": sum(type(e.get("seed")) is not int for e in sample.games),
+        "win_count": sum(p.get("winner") is True for p in seats),
+        "win_rate": wins["mean"] if not wins["missing_count"] else None,
+        "win_rate_ci95": wins["ci95"], "win_rate_method": wins["interval_method"],
+        "effective_seed_count": wins["effective_seed_count"] if not wins["missing_count"] else None,
+        "average_final_net_worth": worth["mean"], "median_final_net_worth": worth["median"],
+        "final_net_worth_ci95": worth["ci95"], "final_net_worth_method": worth["interval_method"],
+        "final_net_worth_count": worth["count"], "seats_with_outcome": wins["count"],
+        "average_rank": mean(ranks) if ranks else None, "rank_distribution": _distribution(ranks),
+        "seats_played": sorted({p["seat_index"] for p in seats if type(p.get("seat_index")) is int}),
+        "total_cost": total_cost, "games_with_cost": len(costs) - costs.count(None),
+        "cost_adjusted_score": worth["mean"] / total_cost if worth["mean"] is not None and total_cost else None,
+    }
+
+
+def _leaderboard(samples: dict[str, _ModelSample]) -> dict[str, Any]:
+    rows = [_ranking_row(model, sample) for model, sample in samples.items()]
     rows.sort(
         key=lambda item: (
+            item.get("win_rate") is not None,
             item.get("win_rate") or 0,
             item.get("average_final_net_worth") or 0,
             -(item.get("total_cost") or 0),
@@ -752,7 +783,8 @@ def _leaderboard(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     )
     return {
         "schema_version": "v1",
-        "leaderboard_version": "leaderboard_v1",
+        "leaderboard_version": "leaderboard_v2",
+        "metrics_version": METRICS_VERSION,
         "rankings": rows,
         "ranking_modes": {
             "primary": "winner_then_average_final_net_worth",
@@ -801,22 +833,20 @@ def _category_breakdown(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _statistical_summary(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
-    turn_counts: list[int] = []
-    costs: list[float] = []
-    for entry in run_entries:
-        summary = _dict(entry.get("summary"))
-        turn_count = summary.get("turn_count")
-        if isinstance(turn_count, int):
-            turn_counts.append(turn_count)
-        actual_cost = _run_actual_cost(entry)
-        if actual_cost is not None:
-            costs.append(actual_cost)
+    games = [entry for entry in run_entries if entry.get("status") == "completed"]
+    costs = []
+    tokens = []
+    for entry in games:
+        count, valid = _run_token_usage(entry)
+        tokens.append((entry.get("seed"), count if valid else None))
+        costs.append((entry.get("seed"), _run_actual_cost(entry) if batch_cost_coverage([entry]) == "complete" else None))
     return {
-        "schema_version": "v1",
-        "statistical_summary_version": "statistical_summary_v1",
-        "turn_count": _stats(turn_counts),
-        "actual_cost": _stats(costs),
-        "total_tokens": _stats([count for count, valid in map(_run_token_usage, run_entries) if valid]),
+        "schema_version": "v1", "statistical_summary_version": "statistical_summary_v2",
+        "metrics_version": METRICS_VERSION, "outcome_unit": "completed_game", "cluster_unit": "seed",
+        "game_count": len(games), "excluded_run_count": len(run_entries) - len(games),
+        "turn_count": seed_stats((e.get("seed"), token_count(_dict(e.get("summary")).get("turn_count"))) for e in games),
+        "actual_cost": seed_stats(costs),
+        "total_tokens": seed_stats(tokens),
     }
 
 
@@ -1073,14 +1103,14 @@ def _batch_review_queue(run_entries: list[dict[str, Any]]) -> Iterator[dict[str,
 
 def _write_model_cards(
     model_cards_dir: Path,
-    run_entries: list[dict[str, Any]],
+    samples: dict[str, _ModelSample],
     leaderboard: dict[str, Any],
     failures: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     model_cards_dir.mkdir(parents=True, exist_ok=True)
     by_model = {row["model_id"]: row for row in failures}
-    cards = [_model_card(model_id, run_entries, leaderboard, by_model.get(model_id, {}))
-             for model_id in _model_ids(run_entries)]
+    rankings = {row["model_id"]: row for row in leaderboard["rankings"]}
+    cards = [_model_card(model, samples[model], rankings[model], by_model.get(model, {})) for model in sorted(samples)]
     written: list[dict[str, Any]] = []
     for card in cards:
         safe_id = safe_model_card_id(str(card["model_id"]))
@@ -1099,46 +1129,21 @@ def _write_model_cards(
 
 
 def _model_card(
-    model_id: str, run_entries: list[dict[str, Any]], leaderboard: dict[str, Any], findings: dict[str, Any],
+    model_id: str, sample: _ModelSample, leaderboard_row: dict[str, Any], findings: dict[str, Any],
 ) -> dict[str, Any]:
-    player_rows: list[dict[str, Any]] = []
-    model_run_entries: list[dict[str, Any]] = []
-    for entry in run_entries:
-        scorecard = _dict(entry.get("scorecard"))
-        matched = [
-            {**player, "_run_id": entry.get("run_id"), "_run_dir": entry.get("run_dir")}
-            for player in _list(scorecard.get("players"))
-            if isinstance(player, dict) and str(player.get("openrouter_model_id") or "unknown") == model_id
-        ]
-        if matched:
-            model_run_entries.append(entry)
-            player_rows.extend(matched)
-    usage_rows = _usage_for_model(run_entries, model_id)
+    player_rows, model_run_entries, usage_rows = sample.seats, sample.games, sample.usage
     latency_values = _numeric_values(player_rows, "average_decision_latency_ms")
     final_net_worth = _numeric_values(player_rows, "final_net_worth_estimate")
     ranks = _numeric_values(player_rows, "final_rank")
     turns_survived = _numeric_values(player_rows, "turns_survived")
-    leaderboard_row = next(
-        (
-            row
-            for row in _list(leaderboard.get("rankings"))
-            if isinstance(row, dict) and str(row.get("model_id") or "unknown") == model_id
-        ),
-        {},
-    )
-    total_decisions = sum(int(row.get("decision_count") or 0) for row in usage_rows)
-    total_cost = (
-        sum(float(row["cost"]) for row in usage_rows)
-        if usage_rows and all(nonnegative_amount(row.get("cost")) is not None for row in usage_rows)
-        else None
-    )
+    total_decisions = _sum_usage_field(usage_rows, "decision_count")
+    total_cost = leaderboard_row["total_cost"]
     total_tokens = _sum_usage_field(usage_rows, "total_tokens")
     prompt_tokens = _sum_usage_field(usage_rows, "prompt_tokens")
     completion_tokens = _sum_usage_field(usage_rows, "completion_tokens")
     reasoning_tokens = _sum_usage_field(usage_rows, "reasoning_tokens")
     cached_tokens = _sum_usage_field(usage_rows, "cached_tokens")
-    wins = sum(1 for row in player_rows if row.get("winner"))
-    bankruptcy_count = sum(1 for row in player_rows if row.get("bankrupt"))
+    bankruptcies = [row["bankrupt"] for row in player_rows if type(row.get("bankrupt")) is bool]
     # Automatic actions and baseline decisions have no model response.
     valid_first_response_count = (
         sum(int(row["valid_first_response_count"]) for row in player_rows)
@@ -1150,6 +1155,7 @@ def _model_card(
     return {
         "schema_version": "v1",
         "model_card_version": "model_card_v1",
+        "metrics_version": METRICS_VERSION,
         "model_id": model_id,
         "model_display_name": leaderboard_row.get("model_display_name"),
         "openrouter_route": model_id,
@@ -1165,15 +1171,12 @@ def _model_card(
             "status": "unchanged",
             "markdown_private_thought_policy": "links_only_no_private_thought_excerpts",
         },
-        "seed_set": sorted({entry.get("seed") for entry in model_run_entries if entry.get("seed") is not None}),
-        "seat_coverage": sorted(
-            {
-                int(row["seat_index"])
-                for row in player_rows
-                if isinstance(row.get("seat_index"), int)
-            }
-        ),
-        "full_game_count": len(player_rows),
+        "seed_set": sorted({entry["seed"] for entry in model_run_entries if type(entry.get("seed")) is int}),
+        "seat_coverage": leaderboard_row["seats_played"],
+        "full_game_count": len(model_run_entries),
+        "seat_count": len(player_rows),
+        "seed_count": leaderboard_row["seed_count"],
+        "missing_seed_game_count": leaderboard_row["missing_seed_game_count"],
         "micro_scenario_count": 0,
         "decisions": {
             "total_decisions": total_decisions,
@@ -1202,21 +1205,24 @@ def _model_card(
             "reasoning_tokens": reasoning_tokens,
             "cached_tokens": cached_tokens,
             "total_cost": round(total_cost, 10) if total_cost is not None else None,
-            "cost_per_game": round(total_cost / len(player_rows), 10) if player_rows and total_cost is not None else None,
+            "games_with_cost": leaderboard_row["games_with_cost"],
+            "cost_per_game": round(total_cost / len(model_run_entries), 10) if total_cost is not None else None,
             "cost_per_decision": round(total_cost / total_decisions, 10) if total_decisions and total_cost is not None else None,
             "cost_per_score_point": (
                 round(total_cost / sum(final_net_worth), 10)
-                if total_cost is not None and final_net_worth and sum(final_net_worth) != 0
+                if total_cost is not None and len(final_net_worth) == len(player_rows) and sum(final_net_worth) != 0
                 else None
             ),
         },
         "performance": {
-            "win_rate": wins / len(player_rows) if player_rows else None,
+            **{key: leaderboard_row[key] for key in (
+                "win_rate", "win_rate_ci95", "win_rate_method", "seats_with_outcome",
+                "average_final_net_worth", "median_final_net_worth", "final_net_worth_count",
+                "final_net_worth_ci95", "final_net_worth_method", "effective_seed_count", "outcome_unit", "cluster_unit",
+            )},
             "average_rank": mean(ranks) if ranks else None,
             "median_rank": median(ranks) if ranks else None,
-            "bankruptcy_rate": bankruptcy_count / len(player_rows) if player_rows else None,
-            "average_final_net_worth": mean(final_net_worth) if final_net_worth else None,
-            "median_final_net_worth": median(final_net_worth) if final_net_worth else None,
+            "bankruptcy_rate": mean(bankruptcies) if len(bankruptcies) == len(player_rows) else None,
             "average_turns_survived": mean(turns_survived) if turns_survived else None,
             "primary_score": leaderboard_row.get("average_final_net_worth"),
         },
@@ -1241,8 +1247,9 @@ def _model_card(
         },
         "caveats": [
             "Finding counts describe recorded diagnostics. Compare only like versions and inspect coverage.",
-            "Private thoughts are not quoted in markdown by default; inspect replay/review artifacts for full text.",
-            "OpenRouter usage fields are null or zero when OpenRouter did not return actual accounting data.",
+            "Results cover completed scored games. Batch spending includes failed attempts and incomplete games.",
+            "Intervals assume independent seeds and fixed seat counts. Shared seeds count once across games.",
+            "Missing participant receipts leave cost per game unavailable.",
         ],
         "artifact_links": [
             {
@@ -1280,7 +1287,9 @@ def _model_card_markdown(card: dict[str, Any]) -> str:
             "## Performance",
             "",
             f"- Full games: {card.get('full_game_count')}",
-            f"- Win rate: {performance.get('win_rate')}",
+            f"- Occupied seats: {card.get('seat_count')}",
+            f"- Distinct known seeds: {card.get('seed_count')} ({card.get('missing_seed_game_count')} games missing seeds)",
+            f"- Win rate per seat: {performance.get('win_rate')}",
             f"- Average rank: {performance.get('average_rank')}",
             f"- Average final net worth: {performance.get('average_final_net_worth')}",
             f"- Bankruptcy rate: {performance.get('bankruptcy_rate')}",
@@ -1293,6 +1302,7 @@ def _model_card_markdown(card: dict[str, Any]) -> str:
             f"- Fallback rate: {decisions.get('fallback_rate')}",
             f"- Total tokens: {usage.get('total_tokens')}",
             f"- Total cost: {usage.get('total_cost')}",
+            f"- Cost per completed game: {usage.get('cost_per_game')}",
             f"- Cost per decision: {usage.get('cost_per_decision')}",
             "",
             "## Recorded diagnostics by source version",
@@ -1310,29 +1320,14 @@ def _model_card_markdown(card: dict[str, Any]) -> str:
     )
 
 
-def _model_ids(run_entries: list[dict[str, Any]]) -> list[str]:
-    seen: set[str] = set()
-    for entry in run_entries:
-        scorecard = _dict(entry.get("scorecard"))
-        for player in _list(scorecard.get("players")):
-            if isinstance(player, dict):
-                seen.add(str(player.get("openrouter_model_id") or "unknown"))
-    return sorted(seen)
-
-
-def _usage_for_model(run_entries: list[dict[str, Any]], model_id: str) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for entry in run_entries:
-        usage = _dict(entry.get("usage"))
-        by_model = _dict(usage.get("by_model"))
-        row = by_model.get(model_id)
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
-
-
-def _sum_usage_field(rows: list[dict[str, Any]], field: str) -> int:
-    return sum(int(row.get(field) or 0) for row in rows if isinstance(row.get(field), (int, float)))
+def _sum_usage_field(rows: list[dict[str, Any]], field: str) -> int | None:
+    total = 0
+    for row in rows:
+        value = token_count(row.get(field))
+        if value is None:
+            return None
+        total += value
+    return total
 
 
 def _sum_player_fields(rows: list[dict[str, Any]], fields: list[str]) -> dict[str, int | float]:
@@ -1350,7 +1345,7 @@ def _representative_run(
     *,
     winner: bool,
 ) -> dict[str, Any] | None:
-    matching_rows = [row for row in player_rows if bool(row.get("winner")) == winner]
+    matching_rows = [row for row in player_rows if row.get("winner") is winner]
     if not matching_rows:
         return None
     selected = max(matching_rows, key=lambda row: row.get("final_net_worth_estimate") or 0)
@@ -1435,38 +1430,6 @@ def _artifact_manifest_entry(
     return entry
 
 
-def _stats(values: list[int] | list[float]) -> dict[str, Any]:
-    if not values:
-        return {"count": 0, "mean": None, "median": None, "min": None, "max": None, "ci95": None}
-    return {
-        "count": len(values),
-        "mean": mean(values),
-        "median": median(values),
-        "min": min(values),
-        "max": max(values),
-        "ci95": _mean_ci95(values),
-    }
-
-
-def _mean_ci95(values: list[Any]) -> dict[str, float] | None:
-    numbers = [float(value) for value in values if isinstance(value, (int, float))]
-    if not numbers:
-        return None
-    avg = mean(numbers)
-    if len(numbers) == 1:
-        return {"lower": avg, "upper": avg, "margin": 0.0}
-    margin = 1.96 * stdev(numbers) / math.sqrt(len(numbers))
-    return {"lower": avg - margin, "upper": avg + margin, "margin": margin}
-
-
-def _proportion_ci95(successes: int, total: int) -> dict[str, float] | None:
-    if total <= 0:
-        return None
-    p = successes / total
-    margin = 1.96 * math.sqrt((p * (1 - p)) / total)
-    return {"lower": max(0.0, p - margin), "upper": min(1.0, p + margin), "margin": margin}
-
-
 def _distribution(values: list[Any]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for value in values:
@@ -1476,29 +1439,8 @@ def _distribution(values: list[Any]) -> dict[str, int]:
     return counts
 
 
-def _add_cost_for_model(row: dict[str, Any], entry: dict[str, Any], model_id: str) -> None:
-    cost_report = _dict(entry.get("cost_report"))
-    by_model = _dict(cost_report.get("by_model"))
-    model_cost = _dict(by_model.get(model_id))
-    amount = nonnegative_amount(model_cost.get("cost"))
-    if amount is None:
-        row["total_cost"] = None
-    elif row["total_cost"] is not None:
-        row["total_cost"] += amount
-
-
-def _append_number(target: list[Any], value: Any) -> None:
-    if isinstance(value, (int, float)):
-        target.append(value)
-
-
 def _numeric_values(rows: list[dict[str, Any]], field: str) -> list[float]:
-    values: list[float] = []
-    for row in rows:
-        value = row.get(field)
-        if isinstance(value, (int, float)):
-            values.append(float(value))
-    return values
+    return [value for row in rows if (value := first_number(row.get(field))) is not None]
 
 
 def _dict(value: Any) -> dict[str, Any]:

@@ -466,9 +466,29 @@ def test_legacy_empty_cost_requires_confirmed_zero_calls(attempt_count, should_s
     assert batch_cost_coverage(entries) == ("partial_or_missing" if should_stop else "complete")
 
 
+def test_seed_intervals_keep_seat_weights_without_replicating_information():
+    from math import log, sqrt
+
+    from monopoly_arena.batch_statistics import seed_stats
+
+    seats = [(1, 1), (1, 0), (2, 0)]
+    result = seed_stats(seats, binary=True)
+    assert result["mean"] == 1 / 3
+    assert result["ci95"]["margin"] == pytest.approx(sqrt(log(40) * 5 / 18))
+    assert seed_stats(seats * 3, binary=True)["ci95"] == result["ci95"]
+    assert seed_stats(seats + [(None, 0)], binary=True)["ci95"] is None
+    assert seed_stats([(s, 0) for s in range(50)], binary=True)["ci95"]["upper"] > 0
+    # Fifty independent seed means, half 0 and half 2. CR1 standard error = 1/7.
+    games = [(s, 2 * (s % 2)) for s in range(50)]
+    assert seed_stats(games * 2)["ci95"]["margin"] == pytest.approx(1.96 / 7)
+    assert seed_stats(games + [(0, 0)])["ci95"] is None
+    assert seed_stats(games + [(50, None)])["ci95"] is None
+
+
 def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(tmp_path):
     from monopoly_arena.batch_artifacts import batch_paths, should_stop_for_budget, write_batch_dynamic_artifacts
     from monopoly_arena.batch_reports import BatchReports
+    from monopoly_arena.schema_registry import schema_validator
     entries = []
     failure = {"finding_id": "x", "finding_type": "timeout", "severity": "high", "player_id": "p1",
                "model_id": "m-2026", "failure_taxonomy_version": "legacy", "trace_analyzer_version": "first"}
@@ -479,8 +499,8 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
         (run / "trace_findings.jsonl").write_text('{"model_id":"m","finding_type":"trade","severity":"low"}\n')
         group = {"cost": 2.0, "decision_count": 2}
         entries.append({"run_id": run.name, "run_dir": str(run), "run_index": index,
-            "status": "completed", "scorecard": {"scorecard_version": "scorecard_v4", "players": [
-            {"player_id": p, "openrouter_model_id": "m", "final_net_worth_estimate": 1000,
+            "status": "completed", "seed": 42, "scorecard": {"scorecard_version": "scorecard_v4", "players": [
+            {"player_id": p, "openrouter_model_id": "m", "winner": p == "p1", "final_net_worth_estimate": 1000,
              "decision_count": 3, "valid_first_response_count": int(p == "p1")} for p in ["p1", "p2"]]},
             "usage": {"attempt_count": 1, "cost_coverage": "complete", "by_model": {"m": group}, "totals": {
                 "input_tokens": 0 if index == 0 else None, "output_tokens": 0 if index == 0 else None,
@@ -498,6 +518,15 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
                 json.loads(paths["usage_summary"].read_text()))
 
     rank, card, summary = publish()
+    validator = schema_validator("benchmark_artifact.schema.json#/$defs/modelCard")
+    validator.validate(card)
+    assert rank["game_count"] == card["full_game_count"] == 2
+    assert rank["seat_count"] == card["seat_count"] == 4
+    assert rank["seed_count"] == card["seed_count"] == 1
+    assert card["usage"]["cost_per_game"] == 2.0
+    assert rank["win_rate"] == card["performance"]["win_rate"] == 0.5
+    assert rank["win_rate_ci95"] is card["performance"]["win_rate_ci95"] is None
+    assert json.loads(paths["statistical_summary"].read_text())["actual_cost"]["ci95"] is None
     assert rank["total_cost"] == card["usage"]["total_cost"] == summary["actual_cost"] == 4.0
     assert summary["cost_report"]["cost_coverage"] == "complete"
     assert summary["cost_report"]["by_model"]["m"]["cost"] == 4.0
@@ -513,6 +542,19 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
     assert [by_run[key]["input_tokens"] for key in ("game-0", "game-1")] == [0, 7]
     assert [by_run[key]["output_tokens"] for key in ("game-0", "game-1")] == [0, 9]
     assert not should_stop_for_budget({"cost_budget": 50}, entries)
+
+    entries.append(entries[0])
+    with pytest.raises(ValueError, match="repeated batch run ID"):
+        publish()
+    entries.pop()
+    entries[1]["seed"] = 43
+    original = entries[1]["usage"]["by_model"].pop("m")
+    rank, card, _ = publish()
+    validator.validate(card)
+    assert card["usage"]["games_with_cost"] == 1
+    assert rank["total_cost"] is card["usage"]["cost_per_game"] is card["decisions"]["total_decisions"] is None
+    assert card["performance"]["win_rate_ci95"] == rank["win_rate_ci95"] is not None
+    entries[1]["usage"]["by_model"]["m"] = original
 
     # A refreshed game changes source version and withdraws its cost total.
     entries[1]["cost_report"].update(total_actual_cost=None, known_cost_subtotal=0.75)

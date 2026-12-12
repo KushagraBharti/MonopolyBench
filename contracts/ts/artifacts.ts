@@ -395,9 +395,16 @@ export interface BatchArtifactIndex {
   }[];
 }
 
+type SeedInterval = { lower: number; upper: number; margin: number } | null;
+
 export interface ModelCard {
   schema_version: "v1";
   model_card_version: "model_card_v1";
+  metrics_version?: "seed_blocks_v2";
+  full_game_count?: number;
+  seat_count?: number;
+  seed_count?: number;
+  missing_seed_game_count?: number;
   model_id: string;
   benchmark_version: string;
   scoring_version?: string | null;
@@ -405,13 +412,18 @@ export interface ModelCard {
   trace_analyzer_version?: string;
   prompt_pipeline: PromptPipelineMarker & Record<string, unknown>;
   decisions?: {
-    total_decisions: number;
+    total_decisions: number | null;
     valid_first_response_count: number | null;
     valid_first_response_rate: number | null;
     [key: string]: unknown;
   };
-  usage: Record<string, unknown>;
-  performance: Record<string, unknown>;
+  usage: Record<string, unknown> & { games_with_cost?: number; cost_per_game?: number | null };
+  performance: Record<string, unknown> & {
+    outcome_unit?: "seat";
+    cluster_unit?: "seed";
+    win_rate_ci95?: SeedInterval;
+    final_net_worth_ci95?: SeedInterval;
+  };
   behavior: Record<string, unknown> & {
     failure_taxonomy_counts?: Record<string, number>;
     failure_sources?: {
