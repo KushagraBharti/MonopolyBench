@@ -70,7 +70,10 @@ class Auth:
         response = await call_next(request)
         # Only successful, content-hashed Vite bundles outlive this page.
         bundle = response.status_code == 200 and re.fullmatch(r"/assets/[\w.-]+-[\w-]{8}\.(js|css)", path)
-        response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if bundle else "no-store"
+        if bundle:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers.setdefault("Cache-Control", "no-store")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         return response

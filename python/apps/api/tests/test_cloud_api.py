@@ -48,6 +48,8 @@ def test_only_versioned_public_bundles_are_reusable(cloud, tmp_path, monkeypatch
     (assets / "index-B5vTMDc5.js").write_bytes(source)
     (assets / "index.js").write_bytes(source)
     (assets.parent / "index.html").write_text("app")
+    image = assets.parent / "logo2.png"
+    image.write_bytes(b"first logo")
     monkeypatch.setattr(jobs_api, "resolve_repo_root", lambda: tmp_path)
     with TestClient(create_cloud_app(tmp_path), base_url="https://testserver") as client:
         bundle = client.get("/assets/index-B5vTMDc5.js", headers={"Accept-Encoding": "gzip"})
@@ -55,7 +57,14 @@ def test_only_versioned_public_bundles_are_reusable(cloud, tmp_path, monkeypatch
         assert "immutable" in bundle.headers["cache-control"]
         assert client.get("/assets/index.js").headers["cache-control"] == "no-store"
         assert client.get("/assets/missing-B5vTMDc5.js").headers["cache-control"] == "no-store"
+        assert client.get("/logo2.png", follow_redirects=False).status_code == 303
         client.post("/api/auth/login", json={"password": "password"})
+        first = client.get("/logo2.png")
+        assert first.headers["cache-control"] == "private, no-cache"
+        check = {"If-None-Match": first.headers["etag"]}
+        assert client.get("/logo2.png", headers=check).status_code == 304
+        image.write_bytes(b"replacement logo")
+        assert client.get("/logo2.png", headers=check).content == b"replacement logo"
         for path in ("/", "/api/dashboard?view=cards"):
             assert client.get(path).headers["cache-control"] == "no-store"
 

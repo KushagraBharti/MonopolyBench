@@ -500,19 +500,20 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         await live(websocket, job_id, store, auth, hub)
 
     dist = resolve_repo_root() / "frontend" / "dist"
+    static = StaticFiles(directory=dist, check_dir=False)
     if (dist / "assets").exists():
         # Leave session data, live streams and byte-range downloads untouched.
         app.mount("/assets", GZipMiddleware(StaticFiles(directory=dist / "assets"), compresslevel=4), name="assets")
 
     @app.get("/{path:path}")
-    def frontend(path: str):
+    async def frontend(path: str, request: Request):
         if path.startswith("api/") or not (dist / "index.html").exists():
             raise HTTPException(404)
         if Path(path).suffix in {".png", ".svg", ".ico", ".webmanifest"}:
-            asset = dist / path
-            if not asset.resolve().is_relative_to(dist.resolve()) or not asset.is_file():
-                raise HTTPException(404)
-            return FileResponse(asset)
+            # Revalidate unversioned files with the session on every visit.
+            response = await static.get_response(path, request.scope)
+            response.headers["Cache-Control"] = "private, no-cache"
+            return response
         return FileResponse(dist / "index.html")
 
     return app
