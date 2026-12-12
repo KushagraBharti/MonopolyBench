@@ -32,19 +32,6 @@ const BOARD_SPEC = boardSpecJson as unknown as BoardSpec;
 
 export const BOARD_TILES: ReadonlyArray<BoardTile> = BOARD_SPEC.spaces;
 
-export const GROUP_ORDER: ReadonlyArray<GroupKey> = [
-  'BROWN',
-  'LIGHT_BLUE',
-  'PINK',
-  'ORANGE',
-  'RED',
-  'YELLOW',
-  'GREEN',
-  'DARK_BLUE',
-];
-
-export const SPECIAL_GROUP_ORDER: ReadonlyArray<GroupKey> = ['RAILROAD', 'UTILITY'];
-
 export const GROUP_LABELS: Record<GroupKey, string> = {
   BROWN: 'Brown',
   LIGHT_BLUE: 'Light Blue',
@@ -64,27 +51,6 @@ export const BOARD_TILES_BY_INDEX: Record<number, BoardTile> = BOARD_TILES.reduc
     return acc;
   },
   {} as Record<number, BoardTile>
-);
-
-export const GROUP_TILE_INDEXES: Record<GroupKey, number[]> = BOARD_TILES.reduce(
-  (acc, tile) => {
-    if (tile.group) {
-      acc[tile.group].push(tile.index);
-    }
-    return acc;
-  },
-  {
-    BROWN: [],
-    LIGHT_BLUE: [],
-    PINK: [],
-    ORANGE: [],
-    RED: [],
-    YELLOW: [],
-    GREEN: [],
-    DARK_BLUE: [],
-    RAILROAD: [],
-    UTILITY: [],
-  } as Record<GroupKey, number[]>
 );
 
 export const normalizeGroupKey = (group: string | null | undefined): GroupKey | null => {
@@ -126,5 +92,3 @@ export const getGroupDisplayName = (group: GroupKey): string => {
 
 export const GO_INDEX = 0;
 export const JAIL_INDEX = 10;
-export const FREE_PARKING_INDEX = 20;
-export const GO_TO_JAIL_INDEX = 30;

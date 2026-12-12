@@ -1,6 +1,5 @@
 import { getApiBaseUrl } from '@/net/ws';
 import type {
-  ArtifactIndex,
   BatchArtifact,
   BatchArtifactIndex,
   BatchDetail,
@@ -85,9 +84,6 @@ export const fetchRun = (runId: string): Promise<RunDetail> =>
 
 export const fetchModel = (modelId: string): Promise<ModelDetail> =>
   apiGet(`/models/${encodeURIComponent(modelId)}`);
-
-export const fetchRunArtifacts = (runId: string): Promise<ArtifactIndex> =>
-  apiGet(`/runs/${encodeURIComponent(runId)}/artifacts`);
 
 export const fetchRunArtifact = <T = unknown>(runId: string, artifactName: string): Promise<RunArtifact<T>> =>
   apiGet(`/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactName)}`);

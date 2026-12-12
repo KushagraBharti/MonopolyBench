@@ -1,4 +1,5 @@
 import type { Event, Player, Space, StateSnapshot } from '@/net/contracts'
+import { selectOwnedSpaces } from '@/domain/monopoly/selectors'
 import type { CloudJob } from '@/net/jobs'
 import { getPlayerColor } from '@/domain/monopoly/colors'
 import { capitalize, modelInfo } from '../cloudUi'
@@ -16,8 +17,6 @@ export type Seat = {
   holdings: Space[]
 }
 
-const OWNABLE = new Set<Space['kind']>(['PROPERTY', 'RAILROAD', 'UTILITY'])
-
 /** Seats in configured order. Identity comes from config; cash, jail and ownership from the snapshot. */
 export function buildSeats(job: CloudJob, snapshot: StateSnapshot | null): Seat[] {
   const counts = new Map<string, number>()
@@ -33,7 +32,7 @@ export function buildSeats(job: CloudJob, snapshot: StateSnapshot | null): Seat[
       label: (counts.get(p.openrouter_model_id) ?? 0) > 1 ? `${modelName} (seat ${i + 1})` : modelName,
       color: getPlayerColor(p.player_id),
       player: byId.get(p.player_id) ?? null,
-      holdings: (snapshot?.board ?? []).filter(s => s.owner_id === p.player_id && OWNABLE.has(s.kind)).sort((a, b) => a.index - b.index),
+    holdings: selectOwnedSpaces(snapshot, p.player_id),
     }
   })
 }

@@ -116,20 +116,6 @@ export type MicroLeaderboard = {
   category_breakdown: Record<string, Partial<Record<MicroScenario['category'], number>>>
 }
 
-export type MicroBatchDetail = {
-  batch_id: string
-  config: {
-    batch_id: string
-    suite_id: string
-    model_ids: string[]
-    prompt_condition: string
-    scenario_ids: string[]
-  }
-  leaderboard: MicroLeaderboard
-  results: Record<string, unknown>[]
-  failures: Record<string, unknown>[]
-}
-
 const expectOk = async <T>(response: Response): Promise<T> => {
   if (!response.ok) {
     const errorText = await response.text()
@@ -153,13 +139,6 @@ export const fetchMicroScenario = async (
 export const fetchMicroSuites = async (apiBase = getApiBaseUrl()): Promise<MicroSuite[]> => {
   const payload = await expectOk<{ suites: MicroSuite[] }>(await fetch(`${apiBase}/micro/suites`))
   return payload.suites
-}
-
-export const fetchMicroSuite = async (
-  suiteId: string,
-  apiBase = getApiBaseUrl()
-): Promise<MicroSuite> => {
-  return expectOk<MicroSuite>(await fetch(`${apiBase}/micro/suites/${suiteId}`))
 }
 
 export const runMicroScenario = async (
@@ -399,20 +378,6 @@ export const runMicroBatch = async (
       body: JSON.stringify(payload),
     })
   )
-}
-
-export const fetchMicroBatch = async (
-  batchId: string,
-  apiBase = getApiBaseUrl()
-): Promise<MicroBatchDetail> => {
-  return expectOk<MicroBatchDetail>(await fetch(`${apiBase}/micro/batches/${batchId}`))
-}
-
-export const fetchMicroBatchLeaderboard = async (
-  batchId: string,
-  apiBase = getApiBaseUrl()
-): Promise<MicroLeaderboard> => {
-  return expectOk<MicroLeaderboard>(await fetch(`${apiBase}/micro/batches/${batchId}/leaderboard`))
 }
 
 export const legalActionArgKeys = (action: LegalAction): string[] => {

@@ -14,6 +14,7 @@ def test_headless_run_200_turns() -> None:
         {"player_id": "p3", "name": "P3"},
     ]
     engine = Engine(seed=99, players=players, run_id="run-long", max_turns=200, ts_step_ms=1)
+    assert engine.get_snapshot()["run_id"] == "run-long"
     events = collect_events(engine)
     assert events
     assert engine.state.turn_index <= 200

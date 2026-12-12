@@ -127,7 +127,7 @@ Batch evaluation supports fixed seed cohorts, stable model rosters, Latin-square
 ### Technologies and external dependencies
 
 - **Simulation and research:** Python, Pydantic, JSON Schema, Pytest
-- **API and streaming:** FastAPI, Uvicorn, WebSockets, orjson
+- **API and streaming:** FastAPI, Uvicorn, WebSockets
 - **Model gateway:** OpenRouter
 - **Frontend:** React, TypeScript, Vite, Zustand, Tailwind CSS
 - **Tooling:** uv, Node.js, npm, Ruff, mypy

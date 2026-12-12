@@ -4,7 +4,7 @@
  * stay structural: board-felt sidebar, game-piece tokens for models, property-square
  * tiles for campaign progress, and a title-deed card for the campaign summary.
  */
-.cloud-shell, .cloud-login, .cloud-modal {
+.cloud-shell, .cloud-login {
   --ink: #0a0a0a;
   --paper: #f4f3f0;
   --card: #ffffff;
@@ -23,7 +23,6 @@
 .cloud-shell { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 100vh; background: var(--paper); color: var(--ink); font-family: Inter, system-ui, sans-serif; font-size: 15px; line-height: 1.5; }
 .cloud-shell :where(a) { text-decoration: underline; text-underline-offset: 3px; }
 .cloud-shell :where(a, button, summary, input, select):focus-visible,
-.cloud-modal :where(a, button, input, select):focus-visible,
 .cloud-login :where(button, input):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .cloud-shell h1 { font-size: 32px; line-height: 1.15; font-weight: 800; letter-spacing: -0.02em; }
 .cloud-shell h1:focus { outline: none; }
@@ -177,7 +176,7 @@
 .cb-wizard-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 48px; align-items: start; }
 .cb-form, .cb-review { max-width: 640px; }
 .cb-field { display: block; border: 0; padding: 0; margin: 0 0 28px; min-width: 0; }
-.cb-field > label, .cb-field > legend, .cloud-modal .cb-field { font-weight: 700; font-size: 16px; }
+.cb-field > label, .cb-field > legend { font-weight: 700; font-size: 16px; }
 .cb-field > legend { padding: 0; }
 .cb-field > .cb-hint { margin: 2px 0 10px; font-weight: 400; }
 .cb-input { display: block; width: 100%; margin-top: 6px; padding: 10px 12px; border: 2px solid var(--ink); border-radius: 4px; background: var(--card); font: inherit; font-weight: 500; }
@@ -218,13 +217,7 @@
 .cb-deed dd { order: 2; font-weight: 800; }
 .cb-deed footer { margin: 6px 8px 4px; padding-top: 10px; border-top: 2px solid var(--ink); text-align: center; font-size: 13px; font-style: italic; color: var(--muted); }
 
-/* Test-models dialog */
-.cloud-modal { margin: auto; background: var(--paper); color: var(--ink); border: 2px solid var(--ink); border-radius: 6px; box-shadow: 6px 6px 0 var(--ink); padding: 28px; max-width: min(560px, calc(100vw - 32px)); width: 100%; max-height: 90vh; overflow: auto; font-family: Inter, system-ui, sans-serif; }
-.cloud-modal::backdrop { background: #0009; }
-.cloud-modal h2 { font-size: 22px; font-weight: 800; margin-bottom: 6px; }
-.cloud-modal > .cb-hint { margin-bottom: 18px; }
-.cloud-modal .cb-field { margin-bottom: 14px; }
-.cloud-close { float: right; min-height: 36px; padding: 4px 12px; font-size: 20px; }
+/* Game setup review */
 .cb-test-row { display: grid; gap: 4px; margin: 12px 0; padding: 12px; background: var(--card); border: 2px solid var(--ink); border-radius: 4px; }
 
 /* Game detail */

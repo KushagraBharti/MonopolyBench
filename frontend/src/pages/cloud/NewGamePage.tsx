@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { useId, useRef, useState, type FormEvent } from 'react'
 import { cloudRequest, type CloudJob, type GamePreparation, type GamePrepareRequest } from '@/net/jobs'
 import { BudgetField, BudgetNote, SeatTokens, Shell, Token } from './CloudShell'
 import { EFFORTS, capitalize, errorText, modelInfo, parseBudget, ROSTER, settingsLine, type Effort } from './cloudUi'
@@ -39,7 +39,7 @@ function toRequest(mode: Mode, form: Form): GamePrepareRequest {
  * Two-step setup for games outside a campaign: choose settings, review the prepared games, then start explicitly.
  * Single games play to the end by default; model tests are short and capped at 10 turns.
  */
-export function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs: CloudJob[]) => void; onCancel: () => void }) {
+function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs: CloudJob[]) => void; onCancel: () => void }) {
   const [form, setForm] = useState<Form>({ seats: ROSTER, effort: 'medium', fullGame: true, turns: mode === 'smoke' ? 5 : 200, budget: '', count: 1 })
   const [step, setStep] = useState<'setup' | 'review'>('setup')
   const [prepared, setPrepared] = useState<Prepared | null>(null)
@@ -170,16 +170,4 @@ export function NewGamePage({ mode = 'single' }: { mode?: Mode }) {
       <GameSetup mode="single" onCancel={() => window.location.assign('/games')} onStarted={jobs => window.location.assign(jobs[0] ? `/games/${jobs[0].job_id}` : '/games')} />
     </div>
   </Shell>
-}
-
-/** Short capped games that check models respond. Separate from research campaigns. */
-export function TestModelsDialog({ close, onLaunched }: { close: () => void; onLaunched: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  useEffect(() => { dialog.current?.showModal() }, [])
-  return <dialog ref={dialog} onCancel={close} aria-labelledby="test-title" className="cloud-modal">
-    <button className="cb-btn cb-btn-ghost cloud-close" onClick={close} aria-label="Close">×</button>
-    <h2 id="test-title">Test models</h2>
-    <p className="cb-hint">Short games of 5 to 10 turns, to check that models respond. They are excluded from research and are separate from campaigns.</p>
-    <GameSetup mode="smoke" onCancel={close} onStarted={() => { onLaunched(); close() }} />
-  </dialog>
 }
