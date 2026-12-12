@@ -121,7 +121,23 @@ def private_root(root):
     return root
 
 
-def prepare(root, phase, exclude=()):
+def carried_keys(path, expected):
+    """Import only exclusions from a previously sealed design, without executing its code."""
+    raw = path.read_bytes()
+    if digest(raw) != expected:
+        raise ValueError("Prior design differs from its independently recorded SHA-256")
+    old = json.loads(raw)
+    if old["schema"] != PROTOCOL or not old["cases"]:
+        raise ValueError("Incompatible exclusion source")
+    result = set(old["record"]["excluded"])
+    for case in old["cases"]:
+        if len(case["deeds"]) != 10:
+            raise ValueError("Unexpected prior holdings")
+        result.update(identities(case["deeds"], case["common_pledge"]))
+    return result
+
+
+def prepare(root, phase, exclude=(), carry=()):
     root = private_root(root)
     folder = root / phase
     excluded, parents = set(), []
@@ -131,6 +147,9 @@ def prepare(root, phase, exclude=()):
         previous, parent = verify(path)
         excluded.update(checked_keys(previous["cases"], previous["record"]["excluded"]))
         parents.append(parent)
+    for filename, expected in carry:
+        excluded.update(carried_keys(Path(filename), expected))
+        parents.append(expected)
     record = {"seed": secrets.token_hex(32), "phase": phase, "excluded": sorted(excluded),
               "parents": sorted(set(parents)), "revision": revision(),
               "python": platform.python_version(), "sources": sources()}
@@ -147,6 +166,8 @@ def main():
     create.add_argument("root", type=Path)
     create.add_argument("--phase", required=True, choices=PHASES)
     create.add_argument("--exclude", type=Path, action="append", default=[], help="Earlier phase directory")
+    create.add_argument("--carry", nargs=2, action="append", default=[], metavar=("DESIGN_JSON", "SHA256"),
+                        help="Exclude a sealed design made with older code in the same format")
     check = subs.add_parser("verify")
     check.add_argument("folder", type=Path)
     args = parser.parse_args()
@@ -155,7 +176,7 @@ def main():
             print(f"{phase}  {count} portfolios, {count * CELLS} trajectories, "
                   f"at most {count * CELLS * MAX_STEPS} requests per route")
     elif args.action == "draw":
-        print("Design SHA-256", prepare(args.root, args.phase, args.exclude))
+        print("Design SHA-256", prepare(args.root, args.phase, args.exclude, args.carry))
     else:
         print("Verified design SHA-256", verify(args.folder)[1])
 
