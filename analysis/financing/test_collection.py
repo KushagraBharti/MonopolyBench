@@ -137,7 +137,16 @@ class Collection(unittest.TestCase):
             result = report.report(folder, identity)
             self.assertEqual(result, report.report(folder, identity, check=True))
             design, digest = prepare.verify(folder)
-            prepare.reviewed_pilot(folder, identity, digest)
+            self.assertEqual(prepare.reviewed_pilot(folder, result, digest), identity)
+            with self.assertRaisesRegex(ValueError, "reviewed manifest"):
+                prepare.reviewed_pilot(folder, identity, digest)
+            confirmation = folder.parent / "confirm"
+            prior, generations = collect.starting_cost(confirmation, CONFIG, result)
+            self.assertEqual(prior, Decimal("8.37") + Decimal(".01") * len(posts))
+            self.assertEqual(len(generations), len(posts))
+            # This fixture always proposes the exact same board on both phases.
+            with patch.dict(prepare.PHASES, confirm=1), self.assertRaisesRegex(ValueError, "Contaminated"):
+                prepare.prepare(folder.parent, "confirm", accepted=result)
             summary = json.loads((folder / "analysis/summary.json").read_bytes())
             r = summary["routes"]["sol"]
             self.assertEqual(r["usage"]["attempts"], len(posts))
@@ -174,7 +183,7 @@ class Collection(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs"):
                 report.report(folder, identity, check=True)
             with self.assertRaisesRegex(ValueError, "Changed pilot evidence"):
-                prepare.reviewed_pilot(folder, identity, digest)
+                prepare.reviewed_pilot(folder, result, digest)
 
         # Newcombe, Table III (method 10) supplies a numerical check independent of our code.
         self.assertEqual([round(v, 2) for v in paired_score(20, 12, 2, 16)], [5.62, 32.92])

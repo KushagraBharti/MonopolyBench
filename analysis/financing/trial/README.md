@@ -27,7 +27,7 @@ python/.venv/bin/ruff check analysis/financing python/packages/arena/src/monopol
 
 ## Commands reserved for an authorized operator
 
-The following commands **create study inputs**. Set `R` to a new path under ignored `output/`, `OPENING` to the reconciled prior USD amount and `CAP` to the reviewed cumulative ceiling including that opening amount. Carry any earlier unused draws with repeated `--exclude PATH_TO_PHASE`. For a previous source revision in the same format, use `--carry PATH_TO_DESIGN_JSON EXTERNALLY_RECORDED_SHA256` and retain the original design. The operator cannot discover abandoned runs on other machines.
+The following commands **create study inputs**. Set `R` to a new path under ignored `output/`, `OPENING` to the reconciled prior USD amount and `CAP` to the reviewed cumulative ceiling including that opening amount. Carry earlier draws from the same revision with repeated `--exclude PATH_TO_PHASE`. For a previous source revision, use `--carry PATH_TO_DESIGN_JSON EXTERNALLY_RECORDED_SHA256`. Keep every original. The new phase stores private copies of the specified exclusion sources under `parents/` and rechecks them during verification. These files never enter requests or the review ZIP. The operator cannot discover abandoned runs on other machines.
 
 ```sh
 "$P" -B -m "$T.prepare" draw "$R" --phase pilot
@@ -36,7 +36,9 @@ The following commands **create study inputs**. Set `R` to a new path under igno
 "$P" -B -m "$T.collect" status "$R/pilot"
 ```
 
-Review the private `draw.json`, `design.json` and `collection/plan.json`. Save the design and plan digests independently with the approval. Never transmit these materials to a respondent. Publish no unreleased portfolios, raw responses, account data or generation IDs.
+The first command prints a commitment after writing `draw.json` and **before** selecting any case. Save it separately. Review the private `draw.json`, `design.json` and `collection/plan.json`. Save the design and plan digests independently with the approval. Never transmit these materials to a respondent. Publish no unreleased portfolios, raw responses, account data or generation IDs.
+
+If the process dies with only the commitment, restore its exact checkout, Python version and parent files. Set `DRAW` to the recorded commitment. Use `"$P" -B -m "$T.prepare" recover "$R/pilot" --draw-sha256 "${DRAW:?}"` to finish that same draw. Substitute `confirm` for an interrupted confirmation. Recovery refuses a changed source, completed design, collection, report or failure. If the draw fails a scientific check, stop. Retain `failed.json`, including any accepted prefix, and its printed digest. Only a future amended protocol may use `--carry PATH_TO_FAILED_JSON SHA256` to exclude those cases. Never select another seed to rescue a failed phase.
 
 **Paid operation.** Only after approval of that phase and plan, supply `OPENROUTER_API_KEY` in the process environment and set `PLAN` to the approved plan SHA-256. The test environment variable must be absent. The first network action checks all pinned routes. The operator checks again at restart and hourly, with the full pricing responses preserved locally. For a pause add `--max-requests N`. Omit it to finish. Repeat the same command after interruption.
 
@@ -77,7 +79,7 @@ Inspect the events, applied actions, engine decisions, original request and repl
 
 ## Confirmation
 
-Only after complete pilot closure, verified analysis, review of raw pilot failures and a decision to keep the protocol unchanged, set `PILOT` to the reviewed pilot ledger digest. The draw checks the sealed pilot files. Human review and permission remain separate. Reconcile spending. Set `CAP` to the separately authorized cumulative ceiling. Use the same root, source and configuration.
+Only after complete pilot closure, verified analysis, review of raw pilot failures and a decision to keep the protocol unchanged, set `PILOT` to the **report SHA-256** printed by the pilot's `grade` and `verify` commands. This is the digest of `analysis/manifest.json`. It binds the reviewed files to the pilot design, collection plan and closed ledger. The draw checks all of these before selecting confirmation cases. Human review and permission remain separate. Reconcile spending. Set `CAP` to the separately authorized cumulative ceiling. Use the same root, source and configuration.
 
 ```sh
 "$P" -B -m "$T.prepare" draw "$R" --phase confirm --accept-pilot "${PILOT:?}"

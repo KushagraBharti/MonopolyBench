@@ -119,7 +119,6 @@ def draw(seed, phase, excluded):
     pairs = list(exchanges(prices))
     seen = prior_holdings() | set(excluded)
     rng = Random(seed)
-    cases = []
     for index in range(PHASES[phase]):
         stratum = STRATA[index % len(STRATA)]
         for attempt in range(1, 100_001):
@@ -130,11 +129,10 @@ def draw(seed, phase, excluded):
             if seen & keys:
                 continue
             seen.update(keys)
-            cases.append(dict(case, proposals=attempt))
+            yield dict(case, proposals=attempt)
             break
         else:
             raise ValueError(f"No admissible portfolio at slot {index}. Retain the seed and stop.")
-    return cases
 
 
 def schedule(cases, seed):
