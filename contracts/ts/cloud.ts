@@ -79,7 +79,7 @@ export interface CloudPreflightState { passed: boolean; created_at?: number }
 /** GET /api/status */
 export interface CloudStatus {
   demo: boolean; account_stop: unknown; drain?: boolean; free_disk: number; active_workers: number
-  cost: { known_total: number }; preflight: CloudPreflightState | null
+  cost: ExecutionCost; preflight: CloudPreflightState | null
 }
 /** GET /api/jobs?view=cards. Older servers return the same page without workspace. */
 export interface JobCards {

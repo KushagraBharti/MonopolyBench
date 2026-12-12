@@ -3,7 +3,7 @@ import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob } fr
 import type { CampaignCards, CampaignDetailCards } from '@contracts/cloud'
 import { BoardThumbnail } from '@/components/board/BoardThumbnail'
 import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
-import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, money, needsConnectionCheck, newestFirst, playerModels, settingsLine, usePoll, waitingText, when } from './cloudUi'
+import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, money, needsConnectionCheck, newestFirst, playerModels, recordedCost, settingsLine, usePoll, waitingText, when } from './cloudUi'
 
 export function CampaignsRoute() {
   const id = window.location.pathname.split('/')[2]
@@ -121,7 +121,7 @@ function CampaignDetailPage({ id }: { id: string }) {
   return <Shell>
     <div className="cb-page">
       <a className="cb-back" href="/campaigns">Campaigns</a>
-      <header className="cb-page-head">
+      <header className="cb-page-head cb-campaign-head">
         <div><h1>{campaignName(campaign)}</h1><StatusPill label={label} tone={tone} /></div>
         {campaign.status !== 'draft' ? <section className="cb-export-bar" aria-labelledby="snapshot-title">
           <h2 id="snapshot-title" className="cb-sr">Campaign download</h2>
@@ -133,7 +133,7 @@ function CampaignDetailPage({ id }: { id: string }) {
           <p className="cb-meta" role="status" aria-live="polite">{busy === 'export' ? 'Packaging the finished games and the campaign manifest…'
             : freshId || (exportId && latest?.export_id === exportId) ? 'Snapshot ready to download.'
             : latest ? `Latest snapshot ${when(latest.created_at)} · ${fileSize(latest.bytes)}` : ''}</p>
-          <p className="cb-hint">A snapshot holds the finished games available when it’s prepared, plus the campaign manifest. Games still playing or not started aren’t included in full.</p>
+          <p className="cb-hint">Includes the campaign manifest and all games finished so far.</p>
           {exportError ? <p className="cb-error" role="alert">Couldn’t prepare the snapshot: {exportError}</p> : null}
         </section> : null}
       </header>
@@ -141,30 +141,24 @@ function CampaignDetailPage({ id }: { id: string }) {
         ? <Notice tone="done" title="Campaign saved" role="status"><p>No games have started. Start them all below, or start a single game from its card.</p></Notice> : null}
       {error ? <p className="cb-error" role="alert">{error}</p> : null}
 
-      <section className="cb-control" aria-labelledby="progress-title">
+      <section className={finished ? 'cb-card cb-campaign-result' : 'cb-control'} aria-labelledby="progress-title">
         <div className="cb-control-progress">
           <h2 id="progress-title" className="cb-count"><strong>{counts.finished}</strong> of {counts.total} games finished</h2>
-          <GameTiles cells={campaign.cells} />
+          {finished ? null : <GameTiles cells={campaign.cells} />}
           <Facts rows={[
-            ['Playing', counts.playing],
-            ['Waiting for a slot', counts.waiting],
+            ...(finished ? [['Boards', boards.size]] : [['Playing', counts.playing], ['Waiting for a slot', counts.waiting]]) as [string, number][],
             ...(counts.paused ? [['Paused', counts.paused] as [string, number]] : []),
-            ['Not started', counts.notStarted],
+            ...(!finished || counts.notStarted ? [['Not started', counts.notStarted] as [string, number]] : []),
             ...(counts.stopped ? [['Stopped (failed or cancelled)', counts.stopped] as [string, number]] : []),
-            ['At the same time', String(campaign.config?.concurrency ?? '—')],
-            ['Spend pause', budget == null ? 'None' : `${money(budget)} across campaign`],
+            ['Concurrency', String(campaign.config?.concurrency ?? '—')],
+            ['Campaign spend pause', budget == null ? 'None' : money(budget)],
           ]} />
         </div>
-        <div className="cb-control-actions">
+        {!finished && <div className="cb-control-actions">
           {campaign.status === 'draft' ? <>
             <p>This campaign comes from a repository file. Freezing records it for running and needs a passing model connection check from the last 6 hours.</p>
             <button className="cb-btn cb-btn-secondary" disabled={Boolean(busy)} onClick={() => void act('freeze')}>{busy === 'freeze' ? 'Freezing…' : 'Freeze campaign'}</button>
-          </> : finished ? (campaign.status === 'cancelled'
-              ? <p>This campaign was cancelled. {counts.finished} {counts.finished === 1 ? 'game' : 'games'} finished before that.</p>
-              : counts.stopped
-                ? <p>No games are left to start. {counts.finished} finished and {counts.stopped} stopped (failed or cancelled).</p>
-                : <p className="cb-ok">All games have finished.</p>)
-            : <>
+          </> : <>
               {campaign.status === 'running' || (campaign.status === 'frozen' && counts.active > 0) ? <>
                 <p>The campaign is active. Pausing stops every game at its next safe point and keeps waiting games from launching. A model request already in flight may finish first.</p>
                 <button className="cb-btn cb-btn-secondary" disabled={Boolean(busy)} onClick={() => void act('pause')}>{busy === 'pause' ? 'Pausing…' : 'Pause campaign'}</button>
@@ -200,12 +194,27 @@ function CampaignDetailPage({ id }: { id: string }) {
             <p className="cb-error">{actionError}</p>
             {needsConnectionCheck(actionError) && !reasons.some(needsConnectionCheck) ? <CheckConnections onDone={() => refresh()} /> : null}
           </div> : null}
-        </div>
+        </div>}
       </section>
 
       {ordered.length ? <section className="cb-section cb-section-wide" aria-labelledby="games-title">
-        <h2 id="games-title">Games</h2>
-        <p className="cb-hint">Open any game to watch its board live. You can also start, pause, resume or cancel games one at a time.</p>
+        <div className="cb-game-finder">
+          <h2 id="games-title">Games</h2>
+          {ordered.length > 4 && <form onSubmit={event => {
+            event.preventDefault()
+            const target = new FormData(event.currentTarget).get('game')
+            const title = document.getElementById(`cell-${target}`)
+            title?.focus({ preventScroll: true })
+            title?.scrollIntoView({ block: 'start' })
+          }}>
+            <select className="cb-input" name="game" aria-label="Jump to game">
+              {ordered.map(cell => <option key={cell.cell_index} value={cell.cell_index}>
+                Game {cell.cell_index + 1} · {cellStatus(cell)[0]}
+              </option>)}
+            </select>
+            <button type="submit" className="cb-btn cb-btn-secondary">Go</button>
+          </form>}
+        </div>
         <div className="cb-cell-grid">
           {ordered.map(cell => <CellCard key={cell.cell_index} cell={cell} board={boards.get(cell.seed)} campaignPath={path} canStart={canStart} campaignBusy={Boolean(busy)} onCampaign={replace} onChanged={refresh} />)}
         </div>
@@ -282,7 +291,7 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
   }
 
   return <article className="cb-card cb-cell" aria-labelledby={`cell-${cell.cell_index}`}>
-    <header><h3 id={`cell-${cell.cell_index}`}>Game {number}{board ? <small> · Board {board}</small> : null}</h3><StatusPill label={statusLabel} tone={statusTone} /></header>
+    <header><h3 id={`cell-${cell.cell_index}`} tabIndex={-1}>Game {number}{board ? <small> · Board {board}</small> : null}</h3><StatusPill label={statusLabel} tone={statusTone} /></header>
     {watchHref ? <a className="cb-job-board" href={watchHref} tabIndex={-1} aria-hidden="true">
       {game?.snapshot ? <BoardThumbnail snapshot={game.snapshot} active={game.status === 'running' || game.status === 'paused'} playerModels={playerModels(game.config)} />
         : <div className="cloud-placeholder">{waitingText(game?.status ?? cell.job_status)}</div>}
@@ -292,14 +301,14 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
       turn != null ? `Turn ${turn}` : null,
       game.elapsed_seconds != null ? `${duration(game.elapsed_seconds)} elapsed` : null,
       game.progress_age_seconds != null && game.status === 'running' ? `last move ${duration(game.progress_age_seconds)} ago` : null,
-      `recorded cost ${money(game.cost.known_total)}`,
+      `recorded cost ${recordedCost(game.cost)}`,
     ].filter(Boolean).join(' · ')}</p> : null}
     {game ? <p className="cb-meta">{settingsLine(game.config)}</p> : null}
     {game?.pause_reason && game.status === 'paused' ? <p className="cb-flag" data-tone="warn">Paused: {game.pause_reason.replace(/_/g, ' ')}</p> : null}
     {cell.rerun_count ? <p className="cb-meta">Technical rerun {cell.rerun_count}×</p> : null}
     {!jobId && cell.not_started_reason && cell.not_started_reason !== 'code_identity_mismatch' ? <p className="cb-meta">{cell.not_started_reason.replace(/_/g, ' ')}</p> : null}
     <div className="cloud-actions">
-      {watchHref ? <a className="cb-btn cb-btn-secondary" href={watchHref}>Watch board</a> : null}
+      {watchHref ? <a className="cb-btn cb-btn-secondary" href={watchHref}>{game?.status === 'running' ? 'Watch board' : 'Open board'}</a> : null}
       {actions.map(action => {
         const blocked = action === 'start' && !canStart
         return <button key={action} className={`cb-btn ${action === 'cancel' ? 'cb-btn-danger' : action === 'start' ? 'cb-btn-secondary' : 'cb-btn-ghost'}`}

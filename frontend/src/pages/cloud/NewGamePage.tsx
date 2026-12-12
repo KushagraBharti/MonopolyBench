@@ -2,7 +2,7 @@ import { useId, useRef, useState, type FormEvent } from 'react'
 import { cloudRequest, type GamePrepareRequest } from '@/net/jobs'
 import type { GameReview, GameLinks } from '@contracts/cloud'
 import { BudgetField, BudgetNote, SeatTokens, Shell, Token } from './CloudShell'
-import { EFFORTS, capitalize, errorText, modelInfo, parseBudget, ROSTER, settingsLine, type Effort } from './cloudUi'
+import { EFFORTS, capitalize, errorText, modelInfo, money, parseBudget, ROSTER, settingsLine, type Effort } from './cloudUi'
 
 type Mode = 'single' | 'smoke'
 const MAX_SINGLE_TURNS = 10000
@@ -98,7 +98,7 @@ function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs
     </section> : <section className="cb-section">
       <h3>Billing</h3>
       <p>{mode === 'single' ? 'The game is' : 'Test games are'} paid from your existing provider funding: your OpenRouter balance, or your own provider accounts for any keys connected to OpenRouter. This app makes no purchases. Cost depends on the models, how long the game runs and how much they reason.</p>
-      {prepared.request.cost_budget != null ? <p>{mode === 'single' ? 'The game pauses' : 'Each test game pauses'} once its recorded spend reaches ${prepared.request.cost_budget.toFixed(2)}. This is not a hard cap.</p> : <p>No spend pause is set.</p>}
+      {prepared.request.cost_budget != null ? <p>{mode === 'single' ? 'The game pauses' : 'Each test game pauses'} once its recorded spend reaches {money(prepared.request.cost_budget)}. In-flight requests can exceed this threshold.</p> : <p>No spend pause is set.</p>}
       <BudgetNote />
     </section>}
     <p className="cb-hint">{mode === 'single' ? 'A single game is not a balanced research campaign: seats don’t rotate and it isn’t paired with other boards. Its moves, prompts and replay files are still saved like any other game.' : 'Test games are excluded from research. Their files are still saved.'}</p>

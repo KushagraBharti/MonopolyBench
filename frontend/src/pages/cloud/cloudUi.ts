@@ -187,7 +187,11 @@ export const EFFORTS = ['low', 'medium', 'high'] as const
 export type Effort = typeof EFFORTS[number]
 
 export function money(value: number) {
-  return `$${value.toFixed(2)}`
+  return `$${value > 0 && value < 0.01 ? value : value.toFixed(2)}`
+}
+
+export function recordedCost(cost: CloudJob['cost']) {
+  return money(cost.known_total) + (cost.unknown_calls || cost.missing_calls ? ' (incomplete)' : '')
 }
 
 /** Parses the optional spend-pause field. Empty means no threshold. */
@@ -205,7 +209,7 @@ export function settingsLine(config: { players: { reasoning: { effort: string } 
   return [
     `${capitalize(efforts.join('/'))} effort`,
     config.max_turns == null ? 'Full game, no turn limit' : `${config.max_turns} turn limit`,
-    config.cost_budget == null ? 'No spend pause' : `Pauses at ${money(config.cost_budget)} recorded spend`,
+    config.cost_budget == null ? 'No per-game spend pause' : `Pauses at ${money(config.cost_budget)} per game`,
   ].join(' · ')
 }
 

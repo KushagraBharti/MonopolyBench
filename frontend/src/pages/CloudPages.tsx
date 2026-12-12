@@ -4,7 +4,7 @@ import type { JobCards } from '@contracts/cloud'
 import { JobControls } from './cloud/JobControls'
 import { BoardThumbnail } from '@/components/board/BoardThumbnail'
 import { Facts, Notice, SeatTokens, Shell, StatusPill } from './cloud/CloudShell'
-import { campaignName, downloadWait, duration, errorText, jobStatus, jobTitle, modelInfo, playerModels, retryEligibleGames, settingsLine, usePoll, waitingText } from './cloud/cloudUi'
+import { campaignName, downloadWait, duration, errorText, jobStatus, jobTitle, modelInfo, playerModels, recordedCost, retryEligibleGames, settingsLine, usePoll, waitingText } from './cloud/cloudUi'
 import './cloud.css'
 
 export function LoginPage() {
@@ -52,7 +52,7 @@ function JobCard({ job, campaignNames, onChanged }: { job: CloudJob; campaignNam
       <Facts rows={[
         ['Run ID', <code>{job.run_id}</code>],
         ['Seed', <code>{job.config.seed}</code>],
-        ['Recorded cost', `$${job.cost.known_total.toFixed(2)}${job.cost.unknown_calls + job.cost.missing_calls > 0 ? ' (incomplete)' : ''}`],
+        ['Recorded cost', recordedCost(job.cost)],
         ['Replay check', job.replay_status || 'Pending'],
         ['Download', job.export_status === 'ready' ? <a href={`${CLOUD_API}/jobs/${job.job_id}/export`}>Ready</a> : job.export_status || 'Pending'],
         ['Recovery', job.repaired ? 'Repaired' : job.recovered ? 'Recovered' : 'None'],
@@ -132,7 +132,7 @@ export function JobListPage({ kind }: { kind: ListKind }) {
       <details className="cb-disclosure cb-disclosure-small" onToggle={e => setShowWorkspace(e.currentTarget.open)}>
         <summary>Workspace details</summary>
         {statusError ? <p className="cb-error" role="alert">{statusError}</p> : details
-          ? <Facts rows={[['Playing now', details.active_workers], ['Recorded spend, all runs', `$${details.cost.known_total.toFixed(2)}`], ['Free disk', `${(details.free_disk / 1e9).toFixed(1)} GB`], ['New games', details.drain ? 'Paused for maintenance' : 'Accepted']]} />
+          ? <Facts rows={[['Playing now', details.active_workers], ['Recorded spend, all runs', recordedCost(details.cost)], ['Free disk', `${(details.free_disk / 1e9).toFixed(1)} GB`], ['New games', details.drain ? 'Paused for maintenance' : 'Accepted']]} />
           : <p role="status">Loading workspace details…</p>}
       </details>
     </div>

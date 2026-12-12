@@ -7,7 +7,7 @@ import type { StateSnapshot } from '@/net/contracts'
 import { DeedTable } from './DeedTable'
 import type { Seat } from './gameModel'
 import { Facts } from '../CloudShell'
-import { downloadWait, errorText, exportFailed, fileSize, modelInfo, settingsLine } from '../cloudUi'
+import { downloadWait, errorText, exportFailed, fileSize, modelInfo, recordedCost, settingsLine } from '../cloudUi'
 
 export const DRAWER_TABS = ['Deeds', 'Overview', 'Decisions', 'Artifacts', 'Replay', 'Analysis'] as const
 export type DrawerTab = typeof DRAWER_TABS[number]
@@ -72,7 +72,7 @@ export function ResearchDrawer({ job, snapshot, seats, open, tab, onTab, onClose
         ['Run ID', <code>{job.run_id}</code>],
         ['Seed', <code>{job.config.seed}</code>],
         ['Code version', <code>{job.config.git_sha || '—'}</code>],
-        ['Recorded cost', `$${job.cost.known_total.toFixed(2)}${job.cost.unknown_calls + job.cost.missing_calls > 0 ? ' (some calls unreported)' : ''}`],
+        ['Recorded cost', recordedCost(job.cost)],
         ['Model calls', String(job.cost.calls)],
         ['Replay check', job.replay_status || 'Pending'],
         ['Download', exportReady ? 'Ready' : job.export_status || 'Pending'],
