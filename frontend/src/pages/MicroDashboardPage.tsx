@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { MicroHeader, ModelFields } from './MicroControls'
+import { CATEGORY_ORDER, formatLabel, initialModel, MICRO_PROMPT_CONDITION } from './microSetup'
 import { NeoBadge, NeoButton } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
 import type { MicroLeaderboard, MicroResult, MicroScenario, MicroScenarioCard } from '@/net/contracts'
@@ -36,38 +37,6 @@ function applyDelta(previous: ScenarioResponse, delta: { type: string; text?: st
   return previous
 }
 
-const CATEGORY_ORDER: ScenarioCategory[] = [
-  'BUY_OR_AUCTION',
-  'AUCTION',
-  'TRADE_PROPOSE',
-  'TRADE_RESPONSE',
-  'BUILD_OR_MORTGAGE',
-  'LIQUIDATION',
-  'JAIL',
-  'POST_TURN_STRATEGY',
-]
-
-const reasoningOptions = ['low', 'medium', 'high'] as const
-const MICRO_PROMPT_CONDITION = 'live_game'
-
-const formatLabel = (value: string): string =>
-  value
-    .replace(/_/g, ' ')
-    .toLowerCase()
-    .replace(/\b\w/g, (char) => char.toUpperCase())
-
-const PageLink = ({ href, label, active }: { href: string; label: string; active: boolean }) => (
-  <a
-    href={href}
-    className={cn(
-      'inline-flex min-h-8 items-center rounded-[2px] border-[1.5px] border-black px-3 py-1 text-[10px] font-black uppercase transition-all duration-100',
-      active ? 'bg-black text-white shadow-none' : 'bg-white text-black shadow-neo-sm hover:-translate-y-px hover:shadow-neo'
-    )}
-  >
-    {label}
-  </a>
-)
-
 const categoryTone = (category: ScenarioCategory): string => {
   const tones: Record<ScenarioCategory, string> = {
     BUY_OR_AUCTION: 'bg-neo-yellow/25',
@@ -84,10 +53,10 @@ const categoryTone = (category: ScenarioCategory): string => {
 
 function ScenarioText({ scenario, checked = false }: { scenario: MicroScenarioCard; checked?: boolean }) {
   return <span className="min-w-0 flex-1">
-    <span className="block text-[11px] font-black uppercase leading-tight">{scenario.title}</span>
-    <span className={cn('mt-1 block text-[10px] leading-snug', checked ? 'text-white/70' : 'text-gray-600')}>{scenario.description}</span>
-    <span className={cn('mt-1 block font-mono text-[9px]', checked ? 'text-white/55' : 'text-gray-600')}>
-      {scenario.difficulty} / {scenario.scoring_mode}
+    <span className="block text-xs font-black uppercase leading-tight">{scenario.title}</span>
+    <span className={cn('mt-1 block text-xs leading-snug', checked ? 'text-white/70' : 'text-gray-600')}>{scenario.description}</span>
+    <span className={cn('mt-1 block text-[11px]', checked ? 'text-white/80' : 'text-gray-600')}>
+      {scenario.difficulty} · {scenario.scoring_mode}
       {scenario.research_metadata && <span className="mt-1 block">{scenario.research_metadata.target_capability.replace(/_/g, ' ')}</span>}
     </span>
   </span>
@@ -120,17 +89,6 @@ const ScenarioCheckbox = ({
   </button>
 )
 
-const FieldLabel = ({ children }: { children: ReactNode }) => (
-  <span className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">{children}</span>
-)
-
-const FieldShell = ({ children }: { children: ReactNode }) => (
-  <label className="block min-w-0">{children}</label>
-)
-
-const inputClass =
-  'mt-1 h-10 w-full min-w-0 rounded-[3px] border-2 border-black bg-white px-3 text-[12px] font-semibold shadow-neo-sm outline-none transition-shadow focus:shadow-neo'
-
 const CollapsibleOutput = ({
   title,
   value,
@@ -138,7 +96,7 @@ const CollapsibleOutput = ({
   onToggle,
 }: {
   title: string
-  value: string
+  value: ReactNode
   expanded: boolean
   onToggle: () => void
 }) => (
@@ -146,13 +104,14 @@ const CollapsibleOutput = ({
     <button
       type="button"
       onClick={onToggle}
+      aria-expanded={expanded}
       className="flex w-full items-center justify-between gap-3 border-b border-black/10 px-3 py-2 text-left"
     >
       <span className="text-[10px] font-black uppercase tracking-[0.18em] text-gray-500">{title}</span>
       <span className="text-base font-black leading-none">{expanded ? '↑' : '↓'}</span>
     </button>
     {expanded ? (
-      <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed text-gray-700 brutal-scroll">
+      <pre className="micro-transcript max-h-56 overflow-y-auto whitespace-pre-wrap break-words p-3 font-mono text-[11px] leading-relaxed text-gray-700 brutal-scroll">
         {value || 'No text captured yet.'}
       </pre>
     ) : null}
@@ -176,9 +135,8 @@ export const MicroDashboardPage = () => {
   const blockedCount = scenarios.length - eligible.length
   const [expandedCategories, setExpandedCategories] = useState<Set<ScenarioCategory>>(new Set(readOnlyCloud ? CATEGORY_ORDER : CATEGORY_ORDER.slice(0, 3)))
   const [selectedScenarioIds, setSelectedScenarioIds] = useState<Set<string>>(new Set())
-  const [modelId, setModelId] = useState('openai/gpt-5.4-mini')
-  const [displayName, setDisplayName] = useState('Micro Agent')
-  const [reasoningEffort, setReasoningEffort] = useState<(typeof reasoningOptions)[number]>('low')
+  const [setup, setSetup] = useState(initialModel)
+  const { modelId, displayName, reasoningEffort } = setup
   const [configExpanded, setConfigExpanded] = useState(true)
   const [reasoningExpanded, setReasoningExpanded] = useState(true)
   const [outputExpanded, setOutputExpanded] = useState(true)
@@ -385,10 +343,16 @@ export const MicroDashboardPage = () => {
   const responseEntries = Object.entries(responses)
   const batchCompleted = responseEntries.filter(([, response]) => response.status !== 'running').length
   const failed = responseEntries.filter(([, response]) => response.status === 'error')
-  const responseText = (field: 'reasoning' | 'output') => responseEntries
-    .filter(([, response]) => response[field])
-    .map(([id, response]) => batchTotal ? `### ${id}\n${response[field]}` : response[field])
-    .join('\n\n')
+  const responseText = (field: 'reasoning' | 'output') => {
+    const entries = responseEntries.filter(([, response]) => response[field])
+    if (!entries.length) return null
+    // Keep finished scenarios in their own text blocks while later waves stream.
+    return entries.map(([id, response]) => (
+      <span key={id} className="block mb-3 last:mb-0">
+        {batchTotal ? `### ${id}\n` : ''}{response[field]}
+      </span>
+    ))
+  }
 
   const toggleScenarioResponse = (scenarioId: string) => {
     setExpandedScenarioResponses((current) => ({
@@ -398,44 +362,24 @@ export const MicroDashboardPage = () => {
   }
 
   return (
-    <div className="h-screen overflow-y-auto bg-[#f6f4ef] text-black brutal-scroll">
+    <div className="micro-page h-dvh overflow-y-auto bg-neo-bg text-black brutal-scroll">
       <div className="bench-backdrop fixed opacity-70" />
       <div className="relative mx-auto flex min-h-screen w-full max-w-[96rem] flex-col px-3 py-3 sm:px-5 lg:px-7">
-        <header className="flex flex-col gap-3 rounded-[8px] border-2 border-black bg-white/95 px-4 py-3 shadow-neo md:flex-row md:items-center md:justify-between">
-          <div>
-            <div className="text-xl font-black uppercase tracking-normal">
-              Monopoly<span className="ml-0.5 text-neo-pink">Bench</span>
-            </div>
-            <div className="mt-1 text-[10px] font-black uppercase tracking-[0.24em] text-gray-500">
-              Micro Decision Console
-            </div>
-          </div>
-          <nav className="flex flex-wrap items-center gap-2">
-            <PageLink href="/" label={readOnlyCloud ? 'Workspace' : 'Live'} active={false} />
-            <PageLink href="/micro" label="Micro" active />
-            <PageLink href="/micro/detail" label="Detail" active={false} />
-          </nav>
-        </header>
+        <MicroHeader />
 
         <main className="flex flex-1 flex-col gap-5 py-5">
           {catalog.error && <LoadState {...catalog} label="catalog" />}
           {readOnlyCloud ? <section className="neo-card p-4">
             <h1 className="text-xl font-black uppercase">{loading ? 'Loading catalog…' : `${scenarios.length} scenarios`}</h1>
             <p className="mt-1 text-sm">This catalog is read-only in the cloud. Choose a scenario to inspect its board and legal actions.</p>
-          </section> : <section className="mx-auto w-full max-w-[70rem] rounded-[8px] border-2 border-black bg-white/96 p-4 shadow-neo-lg sm:p-5 lg:p-6">
-            <div className="flex flex-col gap-5 xl:flex-row xl:items-start">
+          </section> : <section id="setup" className="mx-auto w-full max-w-[70rem] scroll-mt-3 rounded-lg border-2 border-black bg-white p-3 shadow-neo-lg sm:p-5">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:gap-6">
               <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-[10px] font-black uppercase tracking-[0.25em] text-gray-500">Run Config</div>
-                    <h1 className="mt-1 text-2xl font-black uppercase leading-tight tracking-normal sm:text-3xl">
-                      {targetLabel}
-                    </h1>
-                  </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h1 className="text-xl font-black uppercase leading-tight sm:text-2xl">{targetLabel}</h1>
                   <div className="flex flex-wrap items-center gap-2">
-                    <NeoBadge variant="warning">{modelId}</NeoBadge>
-                    <NeoBadge variant="info">live_game</NeoBadge>
-                    <NeoBadge variant="neutral">{reasoningEffort}</NeoBadge>
+                    {!configExpanded && <NeoBadge variant="neutral">{modelId} · {reasoningEffort}</NeoBadge>}
+                    <NeoBadge className="hidden sm:inline-flex" variant="info" title="Uses the same decision prompt as a full game">live_game</NeoBadge>
                     {batchTotal ? <NeoBadge variant="info">{batchCompleted}/{batchTotal}</NeoBadge> : null}
                     {streamStatus ? <NeoBadge variant="warning">{streamStatus}</NeoBadge> : null}
                     <button
@@ -450,65 +394,14 @@ export const MicroDashboardPage = () => {
                   </div>
                 </div>
 
-                {configExpanded ? (
-                  <>
-                    <div className="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-                      <FieldShell>
-                        <FieldLabel>Suite</FieldLabel>
-                        <select value={suiteId} disabled={isRunning} onChange={event => {
-                          handleClear()
-                          setSuiteId(event.target.value)
-                        }} className={inputClass}>
-                          {suiteIds.map((item) => (
-                            <option key={item} value={item}>
-                              {item}
-                            </option>
-                          ))}
-                        </select>
-                      </FieldShell>
-
-                      <FieldShell>
-                        <FieldLabel>Reasoning</FieldLabel>
-                        <select
-                          value={reasoningEffort}
-                          disabled={isRunning}
-                          onChange={(event) => setReasoningEffort(event.target.value as (typeof reasoningOptions)[number])}
-                          className={inputClass}
-                        >
-                          {reasoningOptions.map((item) => (
-                            <option key={item} value={item}>
-                              {item}
-                            </option>
-                          ))}
-                        </select>
-                      </FieldShell>
-                    </div>
-
-                    <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
-                      <FieldShell>
-                        <FieldLabel>Model ID</FieldLabel>
-                        <input
-                          value={modelId}
-                          disabled={isRunning}
-                          onChange={(event) => setModelId(event.target.value)}
-                          className={cn(inputClass, 'font-mono')}
-                        />
-                      </FieldShell>
-                      <FieldShell>
-                        <FieldLabel>Display Name</FieldLabel>
-                        <input value={displayName} disabled={isRunning} onChange={(event) => setDisplayName(event.target.value)} className={inputClass} />
-                      </FieldShell>
-                    </div>
-
-                    <div className="mt-3 rounded-[6px] border border-black/10 bg-neo-bg/70 px-3 py-2 text-[11px] font-semibold text-gray-600">
-                      Prompt mode is fixed to live_game, matching the normal Monopoly LLM prompt path.
-                    </div>
-                  </>
-                ) : null}
+                {configExpanded && <div className="mt-3">
+                  <ModelFields value={setup} onChange={setSetup} disabled={isRunning}
+                    suite={{ id: suiteId, options: suiteIds, select: id => { handleClear(); setSuiteId(id) } }} />
+                </div>}
               </div>
 
-              <aside className="grid gap-3 xl:w-[18rem]">
-                <div className="rounded-[8px] border-2 border-black bg-neo-bg p-3">
+              <aside className="grid gap-2 lg:w-[18rem]">
+                <div className="rounded-[4px] border-2 border-black bg-neo-bg p-2">
                   <div className="grid grid-cols-3 gap-2 text-center">
                     <div>
                       <div className="text-2xl font-black tabular-nums">{loading ? '...' : scenarios.length}</div>
@@ -541,11 +434,14 @@ export const MicroDashboardPage = () => {
                   <NeoButton type="button" variant="ghost" className="justify-center text-[11px]" disabled={!isRunning} onClick={handleCancel}>
                     Cancel
                   </NeoButton>
-                  <NeoButton type="button" variant="secondary" className="col-span-2 justify-center text-[11px]" disabled={isRunning} onClick={handleClear}>
+                  <NeoButton type="button" variant="ghost" className="col-span-2 justify-center text-[11px]" disabled={isRunning || (!selectedScenarios.length && !responseEntries.length && !error && !leaderboard)} onClick={handleClear}>
                     Clear
                   </NeoButton>
                 </div>
 
+                {(latestRun || batchId || isRunning || responseEntries.length > 0) && <a className="bench-link min-h-10 bg-neo-yellow" href="#latest-output">
+                  View output
+                </a>}
                 <a
                   href={selectedScenarios.length === 1 ? `/micro/detail?scenario=${encodeURIComponent(selectedScenarios[0].scenario_id)}` : '/micro/detail'}
                   className="rounded-[3px] border-2 border-black bg-white px-3 py-2 text-center text-[11px] font-black uppercase shadow-neo-sm transition-all duration-100 hover:-translate-y-px hover:shadow-neo"
@@ -564,7 +460,7 @@ export const MicroDashboardPage = () => {
             </details> : null}
           </section>}
 
-          <section className="grid gap-4 xl:grid-cols-3">
+          <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {CATEGORY_ORDER.map((category) => {
               const categoryScenarios = scenariosByCategory.get(category) ?? []
               const selectedCount = categoryScenarios.filter((scenario) => selectedScenarioIds.has(scenario.scenario_id)).length
@@ -572,8 +468,8 @@ export const MicroDashboardPage = () => {
               const allSelected = available > 0 && selectedCount === available
               const isExpanded = expandedCategories.has(category)
               return (
-                <article key={category} className="min-h-[18rem] rounded-[8px] border-2 border-black bg-white/96 p-3 shadow-neo">
-                  <div className={cn('rounded-[8px] border-2 border-black p-3', categoryTone(category))}>
+                <article key={category} className="min-w-0 self-start rounded-lg border-2 border-black bg-white p-3 shadow-neo">
+                  <div className={cn('rounded-[4px] border-2 border-black p-3', categoryTone(category))}>
                     <div className="flex min-w-0 items-center gap-3">
                       {!readOnlyCloud && <ScenarioCheckbox
                         checked={allSelected}
@@ -587,7 +483,7 @@ export const MicroDashboardPage = () => {
                         onClick={() => toggleCategoryOpen(category)}
                         className="flex min-h-8 min-w-0 flex-1 items-center justify-between gap-2 text-left"
                       >
-                        <span className="truncate text-sm font-black uppercase tracking-normal">{formatLabel(category)}</span>
+                        <span className="text-sm font-black uppercase tracking-normal">{formatLabel(category)}</span>
                         <span className="text-xl font-black leading-none">{isExpanded ? '↑' : '↓'}</span>
                       </button>
                     </div>
@@ -609,7 +505,7 @@ export const MicroDashboardPage = () => {
                           <div
                             key={scenario.scenario_id}
                             className={cn(
-                              'w-full rounded-[6px] border border-black/15 px-3 py-2 text-left transition-all duration-100',
+                              'w-full rounded-[4px] border border-black/20 px-3 py-2.5 text-left transition-all duration-100',
                               checked ? 'bg-black text-white shadow-neo-sm' : 'bg-white hover:-translate-y-px hover:shadow-neo-sm'
                             )}
                           >
@@ -680,26 +576,13 @@ export const MicroDashboardPage = () => {
                         </div>
                       ) : null}
                     </div>
-                  ) : (
-                    <div className="mt-3 flex min-h-[12rem] flex-col justify-between rounded-[8px] border border-dashed border-black/20 bg-neo-bg/70 p-3">
-                      <div className="text-[12px] font-semibold text-gray-600">
-                        {loading ? 'Loading scenarios...' : selectedCount ? `${selectedCount} selected in this category.` : 'Collapsed'}
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {categoryScenarios.slice(0, 5).map((scenario) => (
-                          <NeoBadge key={scenario.scenario_id} variant="neutral" className="bg-white">
-                            {scenario.difficulty}
-                          </NeoBadge>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  ) : null}
                 </article>
               )
             })}
           </section>
 
-          {!readOnlyCloud && <section className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
+          {!readOnlyCloud && <section id="latest-output" className="grid scroll-mt-3 gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
             <div className="rounded-[8px] border-2 border-black bg-white/96 p-4 shadow-neo">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -784,6 +667,7 @@ export const MicroDashboardPage = () => {
             </div>
 
             <aside className="rounded-[8px] border-2 border-black bg-white/96 p-4 shadow-neo">
+              <a href="#setup" className="bench-link mb-4 min-h-10 w-full">Back to setup</a>
               <div className="text-[10px] font-black uppercase tracking-[0.22em] text-gray-500">Selected Categories</div>
               <div className="mt-3 flex flex-wrap gap-2">
                 {selectedCategoryLabels.length ? (
