@@ -50,23 +50,23 @@ Review queue publication and API edits take the same per-run file lock outside t
 
 The [offline profiler](../scripts/profile_batch_reports.py) writes disposable ledgers for 20 four-seat games, 7,000 decisions and 8,700 attempts, including 1,700 retries without usage. These are software fixtures. The script never starts the engine or contacts a provider. Each sequence publishes after adding each game and once more with all 20. It accounts for the accumulated cost of all 21 refreshes, including writes, usage exports and checksums.
 
-Baseline `81d97fe9d` (#76) rebuilds from the ledgers. The combined publisher at `74ef5853d` uses one `BatchReports` per batch, with the app billing and financing stacks present. One warmup per version preceded seven alternating pairs on the same arm64 Mac with Python 3.14.7. Each sample used a fresh Python process. Wall times include publication only. Peak RSS includes imports and fixture creation up to the last refresh, before reading back the finished reports.
+Baseline `81d97fe9d` (#76) rebuilds from the ledgers. The combined publisher at `b9886851f` uses one `BatchReports` per batch, with the app billing and reconnect changes through #80 (be1371ffa) and financing through #62 (c1039af3c) present. One warmup per version preceded seven alternating pairs on the same arm64 Mac with Python 3.14.7. Each sample used a fresh Python process. Wall times include publication only. Peak RSS includes imports and fixture creation up to the last refresh, before reading back the finished reports.
 
 | Metric | Baseline | Combined |
 | --- | ---: | ---: |
-| Sequence seconds, median (range) | 8.477 (7.647–11.330) | 1.894 (1.614–1.938) |
-| Refresh p95, ms | 1040.064 | 128.472 |
-| Refreshes/s at median | 2.48 | 11.09 |
-| Peak MiB, median (range) | 425.77 (424.11–425.95) | 177.59 (176.45–179.30) |
+| Sequence seconds, median (range) | 4.559 (4.518–4.928) | 1.129 (1.114–1.162) |
+| Refresh p95, ms | 407.697 | 80.295 |
+| Refreshes/s at median | 4.61 | 18.60 |
+| Peak MiB, median (range) | 423.66 (422.98–425.19) | 173.69 (173.28–174.56) |
 | Source opens | 1,150 | 310 |
 | Source bytes read | 311,737,170 | 51,714,540 |
 | Report bytes reread for verification | 460,670,292 | 34,149,838 |
 | New or replaced report bytes | 460,889,743 | 447,587,074 |
 | Total logical bytes | 1,233,297,205 | 533,451,452 |
 
-Median sequence time fell 77.7%. Total logical file traffic fell 56.7%. Most savings came from fewer reads. Reports still include the full per-call history. File sizes on full reads and replacements measure logical bytes, excluding operating-system metadata, caching and physical block overhead. The p95 is the nearest rank across 147 refreshes per version.
+Median sequence time fell 75.2%. Total logical file traffic fell 56.7%. Most savings came from fewer reads. Reports still include the full per-call history. File sizes on full reads and replacements measure logical bytes, excluding operating-system metadata, caching and physical block overhead. The p95 is the nearest rank across 147 refreshes per version.
 
-Measured seconds in pair order were 11.330, 10.966, 8.023, 8.254, 8.596, 8.477, 7.647 for baseline and 1.908, 1.938, 1.920, 1.651, 1.614, 1.811, 1.894 for combined. A preceding seven-pair check before adding the final card text and coverage checks gave medians of 4.906 s and 1.200 s. Both implementations slowed in the second set. Treat the timing as load dependent. All 14 sequences matched on the call ledger, queue, top findings, failure summary and review cost aggregate after normalizing the temporary root and creation timestamp. Each final manifest was checked against the bytes on disk. Model cards and uncertainty fields intentionally changed as described above.
+Measured seconds in pair order were 4.559, 4.550, 4.563, 4.518, 4.542, 4.928, 4.657 for baseline and 1.145, 1.114, 1.123, 1.126, 1.141, 1.129, 1.162 for combined. Two earlier sets of seven matched pairs gave baseline and revised medians of 4.906 s and 1.200 s before the last card changes, then 8.477 s and 1.894 s before the last review changes. Treat the timings as load dependent. All 14 sequences matched on the call ledger, queue, top findings, failure summary and review cost aggregate after normalizing the temporary root and creation timestamp. Each final manifest was checked against the bytes on disk. Model cards and uncertainty fields intentionally changed as described above.
 
 To isolate reuse from the method changes, a separate check compared the combined code with and without a retained `BatchReports`. With a fixed report clock and the same destination, all 32 files including manifests matched byte for byte at prefixes of 1, 2, 10, 20 and again 20 games. Interruption checks also withdrew a cost, replaced same-size evidence, changed a queue and removed a generated download before republication.
 
