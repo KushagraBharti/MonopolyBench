@@ -68,7 +68,7 @@ class LlmRunner:
         check_billing: BillingCheck | None = None,
         resume_actions: list[dict[str, Any]] | None = None,
         resume_events: list[dict[str, Any]] | None = None,
-        resume_at_boundary: bool = False,
+        resume_at_boundary: bool = False,  # Compatibility only. Both journals now stop at the recorded step.
     ) -> None:
         self.run_id = run_id
         if len(players) != EXPECTED_PLAYER_COUNT:
@@ -123,7 +123,7 @@ class LlmRunner:
             if resume_actions is None or resume_events is None:
                 raise ValueError("Interrupted-run recovery requires both actions and events.")
             replayed, self._recovered_pending_decision_id = replay_interrupted(
-                self._engine, resume_actions, resume_events, step_boundary=resume_at_boundary,
+                self._engine, resume_actions, resume_events,
             )
             if run_files is not None and self._engine.is_game_over():
                 # Check for conflicts before the caller publishes any repairs.

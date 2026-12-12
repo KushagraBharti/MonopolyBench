@@ -100,6 +100,13 @@ def _apply_recorded_actions(
     return events
 
 
+def _advance_to_boundary(engine: Engine, events: list[dict[str, Any]], count: int) -> None:
+    # A journal may end after any automatic turn, before the next menu.
+    while len(events) < count and not engine.is_game_over():
+        if engine._advance(events, 1) is not None:
+            break
+
+
 def replay_into(
     engine: Engine,
     actions: Iterable[dict[str, Any]],
@@ -121,11 +128,7 @@ def replay_into(
                 or type(event_count) is not int or event_count < 0
                 or not isinstance(reason, str) or not reason.strip() or reason in {"TURN_LIMIT", "BANKRUPTCY"}):
             raise ValueError("Invalid operator stop metadata.")
-        # An operator can stop after an automatic turn or at the next menu.
-        # Reach the recorded boundary without crossing an unanswered decision.
-        while len(events) < event_count and not engine.is_game_over():
-            if engine._advance(events, 1) is not None:
-                break
+        _advance_to_boundary(engine, events, event_count)
         if engine.is_game_over() or len(events) != event_count:
             raise ValueError("Operator stop does not match a live engine boundary.")
         engine.request_stop(reason)
@@ -143,23 +146,13 @@ def canonical_event_lines(events: Iterable[dict[str, Any]]) -> list[str]:
 
 
 def replay_interrupted(
-    engine: Engine, actions: list[dict[str, Any]], recorded: list[dict[str, Any]], *, step_boundary: bool,
+    engine: Engine, actions: list[dict[str, Any]], recorded: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Restore a fresh engine and return its events and any unanswered decision ID."""
     if any(not isinstance(entry.get("action"), dict) for entry in actions):
         raise ValueError("Interrupted-run replay found an invalid recorded action.")
     events = _apply_recorded_actions(engine, actions, True)
-    if step_boundary:
-        # Cloud commits one automatic step at a time.
-        while len(events) < len(recorded) and not engine.is_game_over():
-            before = len(events)
-            if engine._advance(events, 1) is not None or len(events) == before:
-                break
-    elif len(events) < len(recorded) and not engine.is_game_over():
-        # Local journals can stop at the last action or at the following menu.
-        engine._advance(events, _step_limit(engine))
-        if engine._pending_decision is None and not engine.is_game_over():
-            raise ValueError("Interrupted run has no recoverable pending decision.")
+    _advance_to_boundary(engine, events, len(recorded))
 
     # Compare once, with the same number and boolean semantics as full verification.
     index = next((i for i, (actual, expected) in enumerate(zip(events, recorded))
