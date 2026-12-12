@@ -351,37 +351,6 @@ def test_run_campaign_executes_one_all_baseline_cell_without_prompt_artifacts(
     assert "does not change prompt text" in report
 
 
-def test_credit_gate_preserves_every_planned_cell_without_generation_calls(
-    tmp_path: Path,
-) -> None:
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-credit-gate-test"
-    config["model_roster"] = "frontier_medium_4lab"
-    config["seat_permutation"] = "configured_order"
-    config["minimum_available_credits"] = 20.0
-    _LowCreditOpenRouter.generation_call_count = 0
-
-    result = asyncio.run(
-        run_campaign(
-            config,
-            runs_dir=tmp_path,
-            openrouter_factory=_LowCreditOpenRouter,
-            force_execute=True,
-        )
-    )
-
-    run_results = json.loads(
-        (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
-    )
-    assert len(run_results["runs"]) == 2
-    assert {entry["status"] for entry in run_results["runs"]} == {
-        "not_started_credit_gate"
-    }
-    assert result["stop_reason"] == "available_credit_10.0_below_required_20.0"
-    assert result["actual_cost"] == 0
-    assert _LowCreditOpenRouter.generation_call_count == 0
-
-
 def test_e1_pilot_config_fails_closed_with_all_eight_cells_on_low_credit(
     tmp_path: Path,
 ) -> None:
@@ -403,6 +372,7 @@ def test_e1_pilot_config_fails_closed_with_all_eight_cells_on_low_credit(
         (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
     )
     assert len(run_results["runs"]) == 8
+    assert result["stop_reason"] == "available_credit_10.0_below_required_110.0"
     assert {entry["status"] for entry in run_results["runs"]} == {
         "not_started_credit_gate"
     }

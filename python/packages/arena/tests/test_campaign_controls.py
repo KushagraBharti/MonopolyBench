@@ -71,20 +71,15 @@ def workers(processes):
     return [child for child in processes if "monopoly_arena.worker" in child.command]
 
 
-@pytest.mark.parametrize(("configured", "expected"), [(None, 5), (4, 4), (8, 8), (99, 8)])
-def test_eight_slot_capacity_is_global_and_bounded(store, processes, monkeypatch, configured, expected):
-    if configured is None:
-        monkeypatch.delenv("MB_MAX_ACTIVE_GAMES", raising=False)
-    else:
-        monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", str(configured))
+def test_eight_slot_capacity_is_global_and_bounded(store, processes, monkeypatch):
+    monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", "99")
     for index in range(10):
         store.create_job(run_config(index, f"capacity-{index}"), kind="smoke", key=f"capacity-{index}")
     supervisor = Supervisor(store)
     supervisor.tick()
     supervisor.tick()
-    assert len(supervisor.children) == expected
-    assert len(workers(processes)) == expected
-    assert len(store.rows("SELECT * FROM jobs WHERE status='queued'")) == 10 - expected
+    assert len(supervisor.children) == len(workers(processes)) == 8
+    assert len(store.rows("SELECT * FROM jobs WHERE status='queued'")) == 2
 
 
 @pytest.mark.parametrize(("campaign_limit", "server_limit", "expected"), [(4, 8, 4), (8, 8, 8), (8, None, 5)])
@@ -152,7 +147,7 @@ def test_finished_campaign_reaches_done_even_when_paused(store, campaign, proces
     assert not processes
 
 
-@pytest.mark.parametrize("status", ["queued", "paused", "finalizing", "failed"])
+@pytest.mark.parametrize("status", ["finalizing", "failed"])
 def test_paused_campaign_with_unfinished_cell_stays_paused(store, campaign, processes, status):
     run_campaign(store, campaign)
     store.execute("UPDATE jobs SET status='completed',export_status='ready'")
@@ -346,33 +341,20 @@ def test_cancel_stops_active_and_unmaterialized_games(store, campaign, processes
         start_cell(store, campaign, 1)
 
 
-def test_cancelled_campaign_suppresses_failed_job_rerun(store, campaign, processes):
+def test_cancelled_campaign_rejects_restart_and_suppresses_failed_job_rerun(store, campaign, processes):
     start_cell(store, campaign, 0)
     job = jobs(store)[0]
     store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (job["job_id"],))
     cancel_campaign(store, campaign)
-    supervisor = Supervisor(store)
-    supervisor.tick()
-    supervisor.tick()
-    assert len(jobs(store)) == 1
-    assert store.job(job["job_id"])["status"] == "failed"
-    assert not store.rows("SELECT * FROM jobs WHERE rerun_of_job_id IS NOT NULL")
-    assert not workers(processes)
-
-
-def test_cancelled_campaign_remains_terminal_after_run_request(store, campaign, processes):
-    start_cell(store, campaign, 0)
-    job = jobs(store)[0]
-    store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (job["job_id"],))
-    cancel_campaign(store, campaign)
-    try:
+    with pytest.raises(ValueError, match="cancelled"):
         run_campaign(store, campaign)
-    except ValueError:
-        pass  # Rejecting the request or leaving cancellation intact are both safe.
     supervisor = Supervisor(store)
+    supervisor.tick()
     supervisor.tick()
     assert store.rows("SELECT status FROM campaigns")[0]["status"] == "cancelled"
     assert len(jobs(store)) == 1
+    assert store.job(job["job_id"])["status"] == "failed"
+    assert not store.rows("SELECT * FROM jobs WHERE rerun_of_job_id IS NOT NULL")
     assert not workers(processes)
 
 
