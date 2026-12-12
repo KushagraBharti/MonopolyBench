@@ -3,623 +3,154 @@
   "$id": "event.schema.json",
   "title": "Event",
   "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "event_id", "seq", "turn_index", "ts_ms", "actor", "type", "payload"],
+  "properties": {
+    "schema_version": {"type": "string", "const": "v1"},
+    "run_id": {"type": "string"},
+    "event_id": {"type": "string"},
+    "seq": {"type": "integer", "minimum": 0},
+    "turn_index": {"type": "integer", "minimum": 0},
+    "ts_ms": {"type": "integer", "minimum": 0},
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "player_id"],
+      "properties": {
+        "kind": {"type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"]},
+        "player_id": {"type": ["string", "null"]}
+      }
+    },
+    "type": {"type": "string"},
+    "payload": {"type": "object"}
+  },
   "oneOf": [
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "GAME_STARTED" },
-        "payload": { "type": "object", "additionalProperties": false }
+        "type": {"enum": ["GAME_STARTED", "TURN_STARTED", "TURN_ENDED"]},
+        "payload": {"type": "object", "additionalProperties": false}
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "TURN_STARTED" },
-        "payload": { "type": "object", "additionalProperties": false }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "DICE_ROLLED" },
+        "type": {"const": "DICE_ROLLED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["d1", "d2", "is_double"],
           "properties": {
-            "d1": { "type": "integer", "minimum": 1, "maximum": 6 },
-            "d2": { "type": "integer", "minimum": 1, "maximum": 6 },
-            "is_double": { "type": "boolean" },
-            "reason": { "type": "string" }
+            "d1": {"type": "integer", "minimum": 1, "maximum": 6},
+            "d2": {"type": "integer", "minimum": 1, "maximum": 6},
+            "is_double": {"type": "boolean"},
+            "reason": {"type": "string"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "CARD_DRAWN" },
+        "type": {"const": "CARD_DRAWN"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["deck_type", "card_id"],
           "properties": {
-            "deck_type": { "type": "string", "enum": ["CHANCE", "COMMUNITY_CHEST"] },
-            "card_id": { "type": "string" }
+            "deck_type": {"type": "string", "enum": ["CHANCE", "COMMUNITY_CHEST"]},
+            "card_id": {"type": "string"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "HOUSE_BUILT" },
+        "type": {"enum": ["HOUSE_BUILT", "HOTEL_BUILT", "HOUSE_SOLD", "HOTEL_SOLD"]},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["player_id", "space_index", "count"],
           "properties": {
-            "player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "count": { "type": "integer", "minimum": 1 }
+            "player_id": {"type": "string"},
+            "space_index": {"type": "integer", "minimum": 0, "maximum": 39},
+            "count": {"type": "integer", "minimum": 1}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "HOTEL_BUILT" },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["player_id", "space_index", "count"],
-          "properties": {
-            "player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "count": { "type": "integer", "minimum": 1 }
-          }
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "HOUSE_SOLD" },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["player_id", "space_index", "count"],
-          "properties": {
-            "player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "count": { "type": "integer", "minimum": 1 }
-          }
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "HOTEL_SOLD" },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["player_id", "space_index", "count"],
-          "properties": {
-            "player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "count": { "type": "integer", "minimum": 1 }
-          }
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "PROPERTY_MORTGAGED" },
+        "type": {"enum": ["PROPERTY_MORTGAGED", "PROPERTY_UNMORTGAGED"]},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["player_id", "space_index", "amount"],
           "properties": {
-            "player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "amount": { "type": "integer", "minimum": 0 }
+            "player_id": {"type": "string"},
+            "space_index": {"type": "integer", "minimum": 0, "maximum": 39},
+            "amount": {"type": "integer", "minimum": 0}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "PROPERTY_UNMORTGAGED" },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["player_id", "space_index", "amount"],
-          "properties": {
-            "player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "amount": { "type": "integer", "minimum": 0 }
-          }
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "PLAYER_MOVED" },
+        "type": {"const": "PLAYER_MOVED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["from", "to", "passed_go"],
           "properties": {
-            "from": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "to": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "passed_go": { "type": "boolean" }
+            "from": {"type": "integer", "minimum": 0, "maximum": 39},
+            "to": {"type": "integer", "minimum": 0, "maximum": 39},
+            "passed_go": {"type": "boolean"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "CASH_CHANGED" },
+        "type": {"const": "CASH_CHANGED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["player_id", "delta", "reason"],
-          "properties": {
-            "player_id": { "type": "string" },
-            "delta": { "type": "integer" },
-            "reason": { "type": "string" }
-          }
+          "properties": {"player_id": {"type": "string"}, "delta": {"type": "integer"}, "reason": {"type": "string"}}
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "PROPERTY_PURCHASED" },
+        "type": {"const": "PROPERTY_PURCHASED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["player_id", "space_index", "price"],
           "properties": {
-            "player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "price": { "type": "integer" }
+            "player_id": {"type": "string"},
+            "space_index": {"type": "integer", "minimum": 0, "maximum": 39},
+            "price": {"type": "integer"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "PROPERTY_TRANSFERRED" },
+        "type": {"const": "PROPERTY_TRANSFERRED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["from_player_id", "to_player_id", "space_index", "mortgaged"],
           "properties": {
-            "from_player_id": { "type": "string" },
-            "to_player_id": { "type": "string" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 },
-            "mortgaged": { "type": "boolean" }
+            "from_player_id": {"type": "string"},
+            "to_player_id": {"type": "string"},
+            "space_index": {"type": "integer", "minimum": 0, "maximum": 39},
+            "mortgaged": {"type": "boolean"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "TRADE_PROPOSED" },
+        "type": {"enum": ["TRADE_PROPOSED", "TRADE_COUNTERED", "TRADE_ACCEPTED", "TRADE_REJECTED"]},
         "payload": {
           "type": "object",
           "additionalProperties": false,
@@ -632,65 +163,19 @@
             "request"
           ],
           "properties": {
-            "initiator_player_id": { "type": "string" },
-            "counterparty_player_id": { "type": "string" },
-            "exchange_index": { "type": "integer", "minimum": 0 },
-            "max_exchanges": { "type": "integer", "minimum": 1 },
-            "offer": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            },
-            "request": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            }
+            "initiator_player_id": {"type": "string"},
+            "counterparty_player_id": {"type": "string"},
+            "exchange_index": {"type": "integer", "minimum": 0},
+            "max_exchanges": {"type": "integer", "minimum": 1},
+            "offer": {"$ref": "#/$defs/tradeBundle"},
+            "request": {"$ref": "#/$defs/tradeBundle"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "TRADE_COUNTERED" },
+        "type": {"const": "TRADE_EXPIRED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
@@ -703,754 +188,181 @@
             "request"
           ],
           "properties": {
-            "initiator_player_id": { "type": "string" },
-            "counterparty_player_id": { "type": "string" },
-            "exchange_index": { "type": "integer", "minimum": 0 },
-            "max_exchanges": { "type": "integer", "minimum": 1 },
-            "offer": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            },
-            "request": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            }
+            "initiator_player_id": {"type": "string"},
+            "counterparty_player_id": {"type": "string"},
+            "exchange_index": {"type": "integer", "minimum": 0},
+            "max_exchanges": {"type": "integer", "minimum": 1},
+            "offer": {"$ref": "#/$defs/tradeBundle"},
+            "request": {"$ref": "#/$defs/tradeBundle"},
+            "reason": {"type": "string"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "TRADE_ACCEPTED" },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "initiator_player_id",
-            "counterparty_player_id",
-            "exchange_index",
-            "max_exchanges",
-            "offer",
-            "request"
-          ],
-          "properties": {
-            "initiator_player_id": { "type": "string" },
-            "counterparty_player_id": { "type": "string" },
-            "exchange_index": { "type": "integer", "minimum": 0 },
-            "max_exchanges": { "type": "integer", "minimum": 1 },
-            "offer": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            },
-            "request": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "TRADE_REJECTED" },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "initiator_player_id",
-            "counterparty_player_id",
-            "exchange_index",
-            "max_exchanges",
-            "offer",
-            "request"
-          ],
-          "properties": {
-            "initiator_player_id": { "type": "string" },
-            "counterparty_player_id": { "type": "string" },
-            "exchange_index": { "type": "integer", "minimum": 0 },
-            "max_exchanges": { "type": "integer", "minimum": 1 },
-            "offer": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            },
-            "request": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "TRADE_EXPIRED" },
-        "payload": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "initiator_player_id",
-            "counterparty_player_id",
-            "exchange_index",
-            "max_exchanges",
-            "offer",
-            "request"
-          ],
-          "properties": {
-            "initiator_player_id": { "type": "string" },
-            "counterparty_player_id": { "type": "string" },
-            "exchange_index": { "type": "integer", "minimum": 0 },
-            "max_exchanges": { "type": "integer", "minimum": 1 },
-            "offer": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            },
-            "request": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["cash", "properties", "get_out_of_jail_cards"],
-              "properties": {
-                "cash": { "type": "integer", "minimum": 0 },
-                "properties": { "type": "array", "items": { "type": "string" } },
-                "get_out_of_jail_cards": { "type": "integer", "minimum": 0 }
-              }
-            },
-            "reason": { "type": "string" }
-          }
-        }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "AUCTION_STARTED" },
+        "type": {"const": "AUCTION_STARTED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["property_space", "initiator_player_id"],
-          "properties": {
-            "property_space": { "type": "string" },
-            "initiator_player_id": { "type": "string" }
-          }
+          "properties": {"property_space": {"type": "string"}, "initiator_player_id": {"type": "string"}}
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "AUCTION_BID_PLACED" },
+        "type": {"const": "AUCTION_BID_PLACED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["property_space", "bidder_player_id", "bid_amount"],
           "properties": {
-            "property_space": { "type": "string" },
-            "bidder_player_id": { "type": "string" },
-            "bid_amount": { "type": "integer", "minimum": 0 }
+            "property_space": {"type": "string"},
+            "bidder_player_id": {"type": "string"},
+            "bid_amount": {"type": "integer", "minimum": 0}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "AUCTION_PLAYER_DROPPED" },
+        "type": {"const": "AUCTION_PLAYER_DROPPED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["property_space", "player_id"],
-          "properties": {
-            "property_space": { "type": "string" },
-            "player_id": { "type": "string" }
-          }
+          "properties": {"property_space": {"type": "string"}, "player_id": {"type": "string"}}
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "AUCTION_ENDED" },
+        "type": {"const": "AUCTION_ENDED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["property_space", "winner_player_id", "winning_bid", "reason"],
           "properties": {
-            "property_space": { "type": "string" },
-            "winner_player_id": { "type": ["string", "null"] },
-            "winning_bid": { "type": ["integer", "null"], "minimum": 0 },
-            "reason": { "type": "string", "enum": ["SOLD", "NO_BIDS", "MAX_ACTIONS"] }
+            "property_space": {"type": "string"},
+            "winner_player_id": {"type": ["string", "null"]},
+            "winning_bid": {"type": ["integer", "null"], "minimum": 0},
+            "reason": {"type": "string", "enum": ["SOLD", "NO_BIDS", "MAX_ACTIONS"]}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "RENT_PAID" },
+        "type": {"const": "RENT_PAID"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["from_player_id", "to_player_id", "amount", "space_index"],
           "properties": {
-            "from_player_id": { "type": "string" },
-            "to_player_id": { "type": "string" },
-            "amount": { "type": "integer" },
-            "space_index": { "type": "integer", "minimum": 0, "maximum": 39 }
+            "from_player_id": {"type": "string"},
+            "to_player_id": {"type": "string"},
+            "amount": {"type": "integer"},
+            "space_index": {"type": "integer", "minimum": 0, "maximum": 39}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "SENT_TO_JAIL" },
+        "type": {"const": "SENT_TO_JAIL"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["player_id", "reason"],
-          "properties": {
-            "player_id": { "type": "string" },
-            "reason": { "type": "string" }
-          }
+          "properties": {"player_id": {"type": "string"}, "reason": {"type": "string"}}
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "TURN_ENDED" },
-        "payload": { "type": "object", "additionalProperties": false }
-      }
-    },
-    {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
-      "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "GAME_ENDED" },
+        "type": {"const": "GAME_ENDED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["winner_player_id", "reason"],
-          "properties": {
-            "winner_player_id": { "type": "string" },
-            "reason": { "type": "string" }
-          }
+          "properties": {"winner_player_id": {"type": "string"}, "reason": {"type": "string"}}
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "LLM_DECISION_REQUESTED" },
+        "type": {"const": "LLM_DECISION_REQUESTED"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["decision_id", "player_id", "decision_type"],
           "properties": {
-            "decision_id": { "type": "string" },
-            "player_id": { "type": "string" },
-            "decision_type": { "type": "string" }
+            "decision_id": {"type": "string"},
+            "player_id": {"type": "string"},
+            "decision_type": {"type": "string"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "LLM_DECISION_RESPONSE" },
+        "type": {"const": "LLM_DECISION_RESPONSE"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["decision_id", "player_id", "action_name", "valid", "error"],
           "properties": {
-            "decision_id": { "type": "string" },
-            "player_id": { "type": "string" },
-            "action_name": { "type": "string" },
-            "valid": { "type": "boolean" },
-            "error": { "type": ["string", "null"] }
+            "decision_id": {"type": "string"},
+            "player_id": {"type": "string"},
+            "action_name": {"type": "string"},
+            "valid": {"type": "boolean"},
+            "error": {"type": ["string", "null"]}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "LLM_PUBLIC_MESSAGE" },
+        "type": {"const": "LLM_PUBLIC_MESSAGE"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["player_id", "message"],
           "properties": {
-            "player_id": { "type": "string" },
-            "message": { "type": "string" },
-            "decision_id": { "type": "string" }
+            "player_id": {"type": "string"},
+            "message": {"type": "string"},
+            "decision_id": {"type": "string"}
           }
         }
       }
     },
     {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "run_id",
-        "event_id",
-        "seq",
-        "turn_index",
-        "ts_ms",
-        "actor",
-        "type",
-        "payload"
-      ],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "run_id": { "type": "string" },
-        "event_id": { "type": "string" },
-        "seq": { "type": "integer", "minimum": 0 },
-        "turn_index": { "type": "integer", "minimum": 0 },
-        "ts_ms": { "type": "integer", "minimum": 0 },
-        "actor": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["kind", "player_id"],
-          "properties": {
-            "kind": { "type": "string", "enum": ["ENGINE", "PLAYER", "ARENA", "SYSTEM"] },
-            "player_id": { "type": ["string", "null"] }
-          }
-        },
-        "type": { "const": "LLM_PRIVATE_THOUGHT" },
+        "type": {"const": "LLM_PRIVATE_THOUGHT"},
         "payload": {
           "type": "object",
           "additionalProperties": false,
           "required": ["player_id", "thought"],
           "properties": {
-            "player_id": { "type": "string" },
-            "thought": { "type": "string" },
-            "decision_id": { "type": "string" }
+            "player_id": {"type": "string"},
+            "thought": {"type": "string"},
+            "decision_id": {"type": "string"}
           }
         }
       }
     }
-  ]
+  ],
+  "$defs": {
+    "tradeBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cash", "properties", "get_out_of_jail_cards"],
+      "properties": {
+        "cash": {"type": "integer", "minimum": 0},
+        "properties": {"type": "array", "items": {"type": "string"}},
+        "get_out_of_jail_cards": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
 }

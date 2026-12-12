@@ -45,9 +45,9 @@ export const PropertyChip = ({ space, isSelected, onSelect }: PropertyChipProps)
       title={title}
       className={cn(
         'flex max-w-full min-h-6 items-center gap-1 px-1.5 py-0.5 rounded-[2px] border-[1.5px] text-[9px] font-bold uppercase tracking-wide transition-colors',
-        'bg-white text-gray-800 border-black/60 hover:border-black hover:-translate-y-px cursor-pointer select-none',
+        'bg-white text-gray-800 hover:border-black hover:-translate-y-px cursor-pointer select-none',
         space.mortgaged && 'opacity-50',
-        isSelected && 'ring-[1.5px] ring-neo-pink border-neo-pink'
+        isSelected ? 'ring-[1.5px] ring-neo-pink border-neo-pink' : 'border-black/60'
       )}
     >
       <span

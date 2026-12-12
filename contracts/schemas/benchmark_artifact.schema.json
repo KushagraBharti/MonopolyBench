@@ -5,6 +5,25 @@
   "type": "object",
   "additionalProperties": true,
   "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "counts": { "type": "object", "additionalProperties": { "$ref": "#/$defs/count" } },
+    "rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "cost": { "type": ["number", "null"], "minimum": 0 },
+    "coverage": { "enum": ["complete", "partial_or_missing"] },
+    "operatorStop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "run_id", "action_count", "event_count", "reason"],
+      "properties": {
+        "schema_version": { "const": "v1" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "action_count": { "$ref": "#/$defs/count" },
+        "event_count": { "$ref": "#/$defs/count" },
+        "reason": { "type": "string", "pattern": "\\S", "not": { "enum": ["TURN_LIMIT", "BANKRUPTCY"] } }
+      }
+    },
+    "tokenCount": { "type": ["integer", "null"], "minimum": 0 },
+    "budgetPolicy": { "enum": ["stop_immediately", "report_only"] },
     "artifactIndexEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -36,10 +55,13 @@
         "schema_version": { "type": "string", "const": "v1" },
         "manifest_version": {
           "type": "string",
-          "enum": ["artifact_manifest_v1", "batch_artifact_manifest_v1"]
+          "enum": ["artifact_manifest_v1", "batch_artifact_manifest_v1", "micro_research_artifact_manifest_v1",
+                   "long_horizon_campaign_artifact_manifest_v1"]
         },
         "run_id": { "type": "string" },
         "batch_dir": { "type": "string" },
+        "artifact_dir": { "type": "string" },
+        "campaign_dir": { "type": "string" },
         "run_dir": { "type": "string" },
         "created_at": { "type": "string" },
         "artifacts": {
@@ -47,17 +69,21 @@
           "items": {
             "type": "object",
             "additionalProperties": true,
-            "required": ["label", "path", "relative_path", "exists"],
+            "required": ["label", "path", "exists"],
             "properties": {
               "label": { "type": "string" },
               "path": { "type": "string" },
               "relative_path": { "type": "string" },
               "exists": { "type": "boolean" },
               "bytes": { "type": "integer", "minimum": 0 },
-              "sha256": { "type": "string" }
+              "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
             }
           }
         }
+      },
+      "if": { "properties": { "manifest_version": { "const": "batch_artifact_manifest_v1" } } },
+      "else": {
+        "properties": { "artifacts": { "type": "array", "items": { "type": "object", "required": ["relative_path"] } } }
       }
     },
     "scorecard": {
@@ -66,14 +92,101 @@
       "required": ["schema_version", "scorecard_version", "run", "players"],
       "properties": {
         "schema_version": { "type": "string", "const": "v1" },
-        "scorecard_version": { "type": "string" },
+        "scorecard_version": { "type": "string", "minLength": 1 },
+        "run_id": { "type": "string" },
         "run": { "type": "object", "additionalProperties": true },
         "players": {
           "type": "array",
           "items": { "type": "object", "additionalProperties": true }
         }
+      },
+      "if": { "properties": { "scorecard_version": { "const": "scorecard_v4" } } },
+      "then": {
+        "required": ["run_id", "decision_rows", "event_rows"],
+        "properties": {
+          "run": {
+            "type": "object",
+            "required": ["rank_definition", "total_property_purchase_count", "total_property_transfer_count", "reliability_metrics"],
+            "properties": {
+              "rank_definition": { "const": "terminal_net_worth_competition_rank_with_ties_not_elimination_order" },
+              "total_property_purchase_count": { "$ref": "#/$defs/count" },
+              "total_property_transfer_count": { "$ref": "#/$defs/count" },
+              "terminal_holdings_reconciled": { "const": true },
+              "reliability_metrics": {
+                "type": "object", "required": ["invalid_attempt_rate", "invalid_decision_rate"],
+                "properties": {
+                  "invalid_attempt_rate": { "$ref": "#/$defs/rate" },
+                  "invalid_decision_rate": { "$ref": "#/$defs/rate" }
+                }
+              }
+            }
+          },
+          "players": {
+            "type": "array", "items": {
+              "type": "object", "required": ["player_id", "valid_first_response_count", "valid_first_response_rate"],
+              "properties": {
+                "player_id": { "type": "string" },
+                "valid_first_response_count": { "$ref": "#/$defs/count" },
+                "valid_first_response_rate": { "$ref": "#/$defs/rate" }
+              }
+            }
+          },
+          "decision_rows": {
+            "type": "array", "items": {
+              "type": "object", "required": ["attempt_count", "valid_first_response"],
+              "properties": { "attempt_count": { "$ref": "#/$defs/count" } },
+              "if": { "properties": { "attempt_count": { "const": 0 } } },
+              "then": { "properties": { "valid_first_response": { "type": "null" } } },
+              "else": { "properties": { "valid_first_response": { "type": "boolean" } } }
+            }
+          },
+          "event_rows": { "type": "array", "items": { "type": "object" } }
+        }
       }
     },
+    "costTotals": {
+      "type": "object",
+      "required": ["cost", "known_cost_subtotal", "missing_cost_attempt_count"],
+      "properties": {
+        "cost": { "$ref": "#/$defs/cost" },
+        "known_cost_subtotal": { "type": "number", "minimum": 0 },
+        "missing_cost_attempt_count": { "$ref": "#/$defs/count" }
+      },
+      "if": { "properties": { "missing_cost_attempt_count": { "const": 0 } } },
+      "else": { "properties": { "cost": { "type": "null" } } }
+    },
+    "reviewCostAggregate": {
+      "type": "object",
+      "required": ["schema_version", "review_cost_aggregate_version", "batch_id", "batch_type", "source",
+                   "local_tokenizer_estimates_used", "run_count", "call_count", "decision_count", "totals"],
+      "properties": {
+        "schema_version": { "const": "v1" },
+        "review_cost_aggregate_version": { "enum": ["review_cost_aggregate_v1", "review_cost_aggregate_v2"] },
+        "batch_id": { "type": "string" }, "batch_type": { "type": "string" },
+        "source": { "const": "openrouter_actuals_only" },
+        "local_tokenizer_estimates_used": { "const": false },
+        "run_count": { "$ref": "#/$defs/count" },
+        "call_count": { "$ref": "#/$defs/count" },
+        "decision_count": { "$ref": "#/$defs/count" },
+        "totals": { "type": "object" }
+      },
+      "if": { "properties": { "review_cost_aggregate_version": { "const": "review_cost_aggregate_v2" } } },
+      "then": {
+        "required": ["missing_usage_ledger_count", "by_model", "by_run", "by_player", "by_decision_type", "by_turn"],
+        "properties": {
+          "missing_usage_ledger_count": { "$ref": "#/$defs/count" },
+          "totals": { "$ref": "#/$defs/costTotals" },
+          "by_model": { "$ref": "#/$defs/costGroups" },
+          "by_run": { "$ref": "#/$defs/costGroups" },
+          "by_player": { "$ref": "#/$defs/costGroups" },
+          "by_decision_type": { "$ref": "#/$defs/costGroups" },
+          "by_turn": { "type": "array", "items": { "$ref": "#/$defs/costTotals" } }
+        },
+        "if": { "properties": { "missing_usage_ledger_count": { "const": 0 } } },
+        "else": { "properties": { "totals": { "type": "object", "properties": { "cost": { "type": "null" } } } } }
+      }
+    },
+    "costGroups": { "type": "object", "additionalProperties": { "$ref": "#/$defs/costTotals" } },
     "usageReport": {
       "type": "object",
       "additionalProperties": true,
@@ -83,20 +196,80 @@
         "usage_accounting_version": { "type": "string" },
         "source": { "type": "string" },
         "local_tokenizer_estimates_used": { "type": "boolean", "const": false },
-        "totals": { "type": "object", "additionalProperties": true },
-        "by_model": { "type": "object", "additionalProperties": true }
+        "totals": { "type": "object", "properties": { "cost": { "$ref": "#/$defs/cost" } } },
+        "cost_coverage": { "$ref": "#/$defs/coverage" },
+        "token_coverage": { "$ref": "#/$defs/coverage" },
+        "missing_token_attempt_count": { "$ref": "#/$defs/count" },
+        "known_cost_subtotal": { "type": "number", "minimum": 0 },
+        "missing_cost_attempt_count": { "$ref": "#/$defs/count" },
+        "by_model": { "type": "object" },
+        "by_player": { "type": "object" }
+      },
+      "if": { "properties": { "usage_accounting_version": { "const": "usage_accounting_v3" } } },
+      "then": {
+        "required": ["by_model", "by_player", "cost_coverage", "known_cost_subtotal", "missing_cost_attempt_count"],
+        "properties": {
+          "source": { "enum": ["openrouter_actuals_only", "openrouter_and_byok_actuals"] },
+          "totals": { "type": "object", "required": ["cost"] },
+          "total_actual_cost": { "$ref": "#/$defs/cost" }
+        },
+        "anyOf": [{ "required": ["totals"] }, { "required": ["total_actual_cost"] }],
+        "dependentRequired": { "missing_token_attempt_count": ["token_coverage"] },
+        "dependentSchemas": {
+          "token_coverage": {
+            "required": ["missing_token_attempt_count"],
+            "if": { "properties": { "token_coverage": { "const": "complete" } } },
+            "then": { "properties": { "missing_token_attempt_count": { "const": 0 } } },
+            "else": { "properties": { "missing_token_attempt_count": { "type": "integer", "minimum": 1 } } }
+          }
+        },
+        "if": { "properties": { "cost_coverage": { "const": "complete" } } },
+        "then": { "properties": {
+          "missing_cost_attempt_count": { "const": 0 },
+          "total_actual_cost": { "type": "number" },
+          "totals": { "type": "object", "properties": { "cost": { "type": "number" } } }
+        } },
+        "else": { "properties": {
+          "missing_cost_attempt_count": { "type": "integer", "minimum": 1 },
+          "total_actual_cost": { "type": "null" },
+          "totals": { "type": "object", "properties": { "cost": { "type": "null" } } }
+        } }
       }
     },
     "replayReport": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["schema_version", "replay_report_version", "status"],
+      "required": ["schema_version", "replay_report_version"],
+      "if": { "properties": { "replay_report_version": { "const": "batch_replay_report_v2" } } },
+      "then": {
+        "required": ["run_count", "status_counts", "state_status_counts", "artifact_status_counts",
+                     "pass_rate", "state_pass_rate", "artifact_pass_rate"],
+        "properties": {
+          "run_count": { "$ref": "#/$defs/count" },
+          "status_counts": { "$ref": "#/$defs/counts" },
+          "state_status_counts": { "$ref": "#/$defs/counts" },
+          "artifact_status_counts": { "$ref": "#/$defs/counts" },
+          "pass_rate": { "$ref": "#/$defs/rate" },
+          "state_pass_rate": { "$ref": "#/$defs/rate" },
+          "artifact_pass_rate": { "$ref": "#/$defs/rate" }
+        }
+      },
+      "else": { "required": ["status"] },
       "properties": {
         "schema_version": { "type": "string", "const": "v1" },
         "replay_report_version": { "type": "string" },
         "run_id": { "type": "string" },
         "status": { "type": "string" },
         "original_event_count": { "type": "integer", "minimum": 0 },
+        "replay_event_count": { "$ref": "#/$defs/count" },
+        "state_status": { "type": "string" },
+        "artifact_status": { "type": "string" },
+        "state_original_canonical_hash": { "type": ["string", "null"] },
+        "state_replay_canonical_hash": { "type": ["string", "null"] },
+        "artifact_original_canonical_hash": { "type": ["string", "null"] },
+        "artifact_replay_canonical_hash": { "type": ["string", "null"] },
+        "original_canonical_hash": { "type": ["string", "null"] },
+        "replay_canonical_hash": { "type": ["string", "null"] },
         "replayed_event_count": { "type": "integer", "minimum": 0 },
         "original_event_hash": { "type": ["string", "null"] },
         "replayed_event_hash": { "type": ["string", "null"] }
@@ -105,10 +278,22 @@
     "replayStep": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["schema_version", "replay_step_version", "step_index", "event_type"],
+      "required": ["schema_version", "step_index"],
+      "anyOf": [
+        { "required": ["event_type"] }, { "required": ["type"] }, { "required": ["event"] }
+      ],
       "properties": {
         "schema_version": { "type": "string", "const": "v1" },
         "replay_step_version": { "type": "string", "const": "replay_step_v1" },
+        "run_id": { "type": "string" },
+        "decision_id": { "type": ["string", "null"] },
+        "is_major": { "type": "boolean" },
+        "type": { "type": "string" },
+        "seq": { "$ref": "#/$defs/count" },
+        "event": { "type": "object", "required": ["type"], "properties": {
+          "type": { "type": "string" }, "seq": { "$ref": "#/$defs/count" },
+          "turn_index": { "$ref": "#/$defs/count" }, "payload": { "type": "object" }
+        } },
         "step_index": { "type": "integer", "minimum": 0 },
         "event_seq": { "type": ["integer", "null"], "minimum": 0 },
         "event_id": { "type": ["string", "null"] },
@@ -121,12 +306,24 @@
     "replayFlag": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["schema_version", "replay_flag_version", "flag_id", "flag_type"],
+      "required": ["schema_version", "flag_id"],
+      "anyOf": [
+        { "required": ["replay_flag_version", "flag_type"] },
+        { "required": ["step_index", "category", "event_type", "summary"] }
+      ],
       "properties": {
         "schema_version": { "type": "string", "const": "v1" },
         "replay_flag_version": { "type": "string", "const": "replay_flag_v1" },
         "flag_id": { "type": "string" },
+        "run_id": { "type": "string" },
+        "event_id": { "type": ["string", "null"] },
         "flag_type": { "type": "string" },
+        "category": { "type": "string" },
+        "event_type": { "type": "string" },
+        "decision_id": { "type": ["string", "null"] },
+        "seq": { "$ref": "#/$defs/count" },
+        "turn_index": { "$ref": "#/$defs/count" },
+        "summary": { "type": "string" },
         "step_index": { "type": "integer", "minimum": 0 },
         "severity": { "type": "string" },
         "label": { "type": "string" }
@@ -152,6 +349,8 @@
         "decision_id": { "type": ["string", "null"] },
         "event_id": { "type": ["string", "null"] },
         "event_seq": { "type": ["integer", "null"], "minimum": 0 },
+        "event_seq_start": { "type": ["integer", "null"], "minimum": 0 },
+        "event_seq_end": { "type": ["integer", "null"], "minimum": 0 },
         "turn_index": { "type": ["integer", "null"], "minimum": 0 },
         "player_id": { "type": ["string", "null"] },
         "model_id": { "type": ["string", "null"] },
@@ -167,6 +366,8 @@
       "required": ["queue_item_id", "reason_for_review", "status"],
       "properties": {
         "queue_item_id": { "type": "string" },
+        "origin": { "type": "string", "minLength": 1 },
+        "event_seq": { "type": "integer", "minimum": 0 },
         "run_id": { "type": "string" },
         "batch_id": { "type": ["string", "null"] },
         "decision_id": { "type": ["string", "null"] },
@@ -229,31 +430,17 @@
     },
     "batchConfig": {
       "type": "object",
-      "additionalProperties": true,
-      "required": [
-        "schema_version",
-        "batch_protocol_version",
-        "batch_id",
-        "batch_type",
-        "seeds",
-        "matches",
-        "seat_permutation",
-        "batch_seed",
-        "max_turns",
-        "cost_budget",
-        "cost_budget_unit",
-        "budget_policy",
-        "concurrency",
-        "resume",
-        "continue_on_failure",
-        "prompt_pipeline"
-      ],
+      "required": ["schema_version", "batch_protocol_version", "batch_id", "batch_type", "prompt_pipeline"],
       "properties": {
-        "schema_version": { "type": "string", "const": "v1" },
-        "batch_protocol_version": { "type": "string", "const": "batch_protocol_v1" },
-        "batch_id": { "type": "string" },
-        "batch_type": { "type": "string" },
-        "seeds": { "type": "array", "items": { "type": "integer" }, "minItems": 1 },
+        "schema_version": { "const": "v1" },
+        "batch_protocol_version": { "const": "batch_protocol_v1" },
+        "batch_id": {
+          "type": "string", "maxLength": 255,
+          "pattern": "^[A-Za-z0-9_-](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$",
+          "not": { "pattern": "^(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9])(?:\\.|$)" }
+        },
+        "batch_type": { "enum": ["full_game", "micro_suite", "mixed"] },
+        "seeds": { "type": "array", "items": { "type": "integer" } },
         "matches": { "type": "integer", "minimum": 1 },
         "players": { "type": ["string", "null"] },
         "seat_permutation": { "type": "string", "enum": ["latin_square", "full", "seeded_random", "configured_order"] },
@@ -261,18 +448,88 @@
         "max_turns": { "type": ["integer", "null"], "minimum": 1 },
         "cost_budget": { "type": "number", "minimum": 0 },
         "cost_budget_unit": { "type": "string" },
-        "budget_policy": { "type": "string", "const": "stop_immediately" },
-        "token_budget": {},
+        "budget_policy": { "$ref": "#/$defs/budgetPolicy" },
+        "token_budget": { "$ref": "#/$defs/tokenCount" },
         "concurrency": { "type": "integer", "minimum": 1 },
         "resume": { "type": "boolean" },
         "continue_on_failure": { "type": "boolean" },
-        "prompt_pipeline": {
-          "type": "object",
-          "additionalProperties": true,
-          "required": ["status"],
-          "properties": {
-            "status": { "type": "string", "const": "unchanged" }
+        "prompt_pipeline": { "$ref": "research_registry.schema.json#/$defs/promptPipelineMarker" }
+      },
+      "if": { "properties": { "batch_type": { "const": "mixed" } } },
+      "then": {
+        "required": ["components"],
+        "properties": {
+          "components": {
+            "type": "array", "minItems": 1, "maxItems": 2,
+            "items": {
+              "type": "object", "required": ["component_type", "run_index_jsonl"],
+              "properties": {
+                "component_type": { "enum": ["full_game", "micro_suite"] },
+                "run_index_jsonl": { "type": "string", "minLength": 1 }
+              }
+            },
+            "contains": { "type": "object", "properties": { "component_type": { "const": "micro_suite" } } },
+            "maxContains": 1
           }
+        }
+      },
+      "else": {
+        "required": ["seeds", "matches", "seat_permutation", "batch_seed", "max_turns", "cost_budget",
+                     "cost_budget_unit", "budget_policy", "concurrency", "resume", "continue_on_failure"],
+        "if": { "properties": { "batch_type": { "const": "micro_suite" } } },
+        "then": {
+          "required": ["micro_suite_id", "scenario_ids", "model_ids", "models", "prompt_condition"],
+          "properties": {
+            "seeds": { "const": [] },
+            "micro_suite_id": { "type": "string", "minLength": 1 },
+            "scenario_ids": { "$ref": "micro_suite.schema.json#/properties/scenario_ids" },
+            "model_ids": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+            "models": { "type": "array", "minItems": 1, "items": {
+              "type": "object", "required": ["openrouter_model_id"],
+              "properties": { "openrouter_model_id": { "type": "string", "minLength": 1 } }
+            } },
+            "prompt_condition": { "$ref": "micro_suite.schema.json#/properties/prompt_conditions/items" }
+          }
+        },
+        "else": { "properties": { "seeds": { "type": "array", "minItems": 1 } } }
+      }
+    },
+    "budgetReport": {
+      "type": "object",
+      "required": ["schema_version", "budget_report_version", "budget_policy", "token_budget", "stop_reason"],
+      "properties": {
+        "schema_version": { "const": "v1" },
+        "budget_report_version": { "enum": ["budget_report_v1", "micro_batch_budget_report_v1"] },
+        "budget_policy": { "$ref": "#/$defs/budgetPolicy" },
+        "token_budget": { "$ref": "#/$defs/tokenCount" },
+        "budget": { "type": "number", "minimum": 0 },
+        "cost_budget": { "type": "number", "minimum": 0 },
+        "total_actual_cost": { "$ref": "#/$defs/cost" },
+        "actual_cost": { "$ref": "#/$defs/cost" },
+        "total_actual_tokens": { "$ref": "#/$defs/tokenCount" },
+        "actual_tokens": { "$ref": "#/$defs/tokenCount" },
+        "cost_coverage": { "$ref": "#/$defs/coverage" },
+        "token_coverage": { "$ref": "#/$defs/coverage" },
+        "known_cost_subtotal": { "type": "number", "minimum": 0 },
+        "known_token_subtotal": { "$ref": "#/$defs/count" },
+        "stop_reason": { "type": ["string", "null"] }
+      },
+      "if": { "properties": { "budget_report_version": { "const": "budget_report_v1" } } },
+      "then": { "required": ["budget", "total_actual_cost", "total_actual_tokens"] },
+      "else": { "required": ["cost_budget", "actual_cost", "actual_tokens"] },
+      "dependentRequired": { "known_cost_subtotal": ["cost_coverage"], "known_token_subtotal": ["token_coverage"] },
+      "dependentSchemas": {
+        "cost_coverage": {
+          "required": ["known_cost_subtotal"],
+          "if": { "properties": { "cost_coverage": { "const": "complete" } } },
+          "then": { "properties": { "total_actual_cost": { "type": "number" }, "actual_cost": { "type": "number" } } },
+          "else": { "properties": { "total_actual_cost": { "type": "null" }, "actual_cost": { "type": "null" } } }
+        },
+        "token_coverage": {
+          "required": ["known_token_subtotal"],
+          "if": { "properties": { "token_coverage": { "const": "complete" } } },
+          "then": { "properties": { "total_actual_tokens": { "type": "integer" }, "actual_tokens": { "type": "integer" } } },
+          "else": { "properties": { "total_actual_tokens": { "type": "null" }, "actual_tokens": { "type": "null" } } }
         }
       }
     },
@@ -287,25 +544,30 @@
         "prompt_pipeline",
         "usage",
         "performance",
-        "behavior",
-        "failures"
+        "behavior"
+      ],
+      "anyOf": [
+        { "required": ["failures"] },
+        { "properties": { "behavior": { "type": "object", "required": ["failure_taxonomy_counts"] } } }
       ],
       "properties": {
         "schema_version": { "type": "string", "const": "v1" },
         "model_card_version": { "type": "string", "const": "model_card_v1" },
         "model_id": { "type": "string" },
         "benchmark_version": { "type": "string" },
-        "prompt_pipeline": {
+        "scoring_version": { "type": ["string", "null"] },
+        "decisions": {
           "type": "object",
-          "additionalProperties": true,
-          "required": ["status"],
           "properties": {
-            "status": { "type": "string", "const": "unchanged" }
+            "total_decisions": { "$ref": "#/$defs/count" },
+            "valid_first_response_count": { "type": ["integer", "null"], "minimum": 0 },
+            "valid_first_response_rate": { "$ref": "#/$defs/rate" }
           }
         },
+        "prompt_pipeline": { "$ref": "research_registry.schema.json#/$defs/promptPipelineMarker" },
         "usage": { "type": "object", "additionalProperties": true },
         "performance": { "type": "object", "additionalProperties": true },
-        "behavior": { "type": "object", "additionalProperties": true },
+        "behavior": { "type": "object", "properties": { "failure_taxonomy_counts": { "$ref": "#/$defs/counts" } } },
         "failures": { "type": "object", "additionalProperties": true }
       }
     }

@@ -3,14 +3,17 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 from jsonschema.exceptions import ValidationError  # type: ignore[import-untyped]
 from monopoly_arena.schema_registry import get_schema_registry
+from monopoly_telemetry.writer_jsonl import iter_jsonl_strict
 
-from .catalog import get_suite, list_scenarios
+from .artifacts import compact_result_for_jsonl
+from .catalog import ScenarioCatalog
 from .paths import campaigns_dir, counterfactual_pairs_dir, default_runs_dir, research_suites_dir
 
 
@@ -82,14 +85,22 @@ def validate_micro_campaign_registry(payload: dict[str, Any]) -> None:
         raise ValueError(f"{payload['suite_id']}: duplicate campaign ids.")
 
 
-def validate_research_catalog() -> dict[str, Any]:
-    scenario_ids = {scenario["scenario_id"] for scenario in list_scenarios()}
-    suite_ids = {suite["suite_id"] for suite in [get_suite("micro-v1")]}
+class _ResearchCatalog(NamedTuple):
+    scenarios: dict[str, dict[str, Any]]
+    suites: dict[str, dict[str, Any]]
+    pairs: dict[str, dict[str, Any]]
+    campaigns: dict[str, dict[str, Any]]
+
+
+def _research_catalog() -> _ResearchCatalog:
+    catalog = ScenarioCatalog()
+    scenario_ids = set(catalog.sources)
+    source_suite = catalog.suite("micro-v1")
     pairs = {pair["pair_id"]: pair for pair in list_counterfactual_pairs()}
     campaigns = {campaign["campaign_id"]: campaign for campaign in list_micro_campaigns()}
     research_suites = list_research_suites()
     for suite in research_suites:
-        if suite["source_suite_id"] not in suite_ids:
+        if suite["source_suite_id"] != source_suite["suite_id"]:
             raise ValueError(f"{suite['suite_id']}: unknown source_suite_id {suite['source_suite_id']}.")
         _require_known_scenarios(suite["scenario_ids"], scenario_ids, suite["suite_id"])
         for category in suite["categories"]:
@@ -113,11 +124,20 @@ def validate_research_catalog() -> dict[str, Any]:
         )
     for campaign in campaigns.values():
         _require_known_scenarios(campaign["step_scenario_ids"], scenario_ids, campaign["campaign_id"])
+    return _ResearchCatalog(
+        {row["scenario_id"]: row for row in catalog.summaries()},
+        {suite["suite_id"]: suite for suite in research_suites},
+        pairs, campaigns,
+    )
+
+
+def validate_research_catalog() -> dict[str, Any]:
+    catalog = _research_catalog()
     return {
         "schema_version": "v1",
-        "research_suite_count": len(research_suites),
-        "counterfactual_pair_count": len(pairs),
-        "campaign_count": len(campaigns),
+        "research_suite_count": len(catalog.suites),
+        "counterfactual_pair_count": len(catalog.pairs),
+        "campaign_count": len(catalog.campaigns),
         "prompt_pipeline": {
             "status": "unchanged",
             "note": "Research catalog validation reads post-hoc metadata only.",
@@ -126,7 +146,13 @@ def validate_research_catalog() -> dict[str, Any]:
 
 
 def build_human_review_queue(suite_id: str) -> list[dict[str, Any]]:
-    suite = get_research_suite(suite_id)
+    return _review_queue(get_research_suite(suite_id), list_counterfactual_pairs(), list_micro_campaigns())
+
+
+def _review_queue(
+    suite: dict[str, Any], pairs: Iterable[dict[str, Any]], campaigns: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    suite_id = suite["suite_id"]
     tasks: list[dict[str, Any]] = []
     for category in suite["categories"]:
         if not category["human_review_required"]:
@@ -142,7 +168,7 @@ def build_human_review_queue(suite_id: str) -> list[dict[str, Any]]:
                 )
             )
     known_pair_ids = set(suite.get("counterfactual_pair_ids", []))
-    for pair in list_counterfactual_pairs():
+    for pair in pairs:
         if pair["pair_id"] in known_pair_ids and pair["human_review_required"]:
             tasks.append(
                 _review_task(
@@ -154,7 +180,7 @@ def build_human_review_queue(suite_id: str) -> list[dict[str, Any]]:
                 )
             )
     known_campaign_ids = set(suite.get("campaign_ids", []))
-    for campaign in list_micro_campaigns():
+    for campaign in campaigns:
         if campaign["campaign_id"] in known_campaign_ids and campaign["human_review_required"]:
             tasks.append(
                 _review_task(
@@ -202,32 +228,33 @@ def build_static_research_report(
     result_batch_id: str | None = None,
     labels_path: Path | None = None,
 ) -> dict[str, Any]:
-    validate_research_catalog()
-    suite = get_research_suite(suite_id)
-    scenarios_by_id = {scenario["scenario_id"]: scenario for scenario in list_scenarios()}
-    pairs_by_id = {pair["pair_id"]: pair for pair in list_counterfactual_pairs()}
-    campaigns_by_id = {campaign["campaign_id"]: campaign for campaign in list_micro_campaigns()}
+    catalog = _research_catalog()
+    suite = catalog.suites.get(suite_id)
+    if suite is None:
+        raise FileNotFoundError(f"Unknown micro research suite '{suite_id}'.")
     root = runs_dir or default_runs_dir()
-    result_rows = _load_batch_result_rows(root, result_batch_id) if result_batch_id else []
+    # Categories and counterfactual pairs sometimes name controls outside the
+    # suite's main cohort. Only their own detail rows should include those runs.
+    scenario_ids = set(suite["scenario_ids"])
+    evidence = _load_batch_result_rows(root, result_batch_id, suite, catalog) if result_batch_id else []
+    result_rows = [row for row in evidence if row["scenario_id"] in scenario_ids]
     labels = read_expert_labels(labels_path) if labels_path is not None else []
-    review_queue = build_human_review_queue(suite_id)
+    review_queue = _review_queue(suite, catalog.pairs.values(), catalog.campaigns.values())
     label_summary = _label_summary(labels, review_queue)
     category_rows = [
-        _category_row(suite, category, result_rows=result_rows, labels=labels) for category in suite["categories"]
+        _category_row(suite, category, result_rows=evidence, labels=labels) for category in suite["categories"]
     ]
     scenario_rows = [
-        _scenario_row(suite, scenarios_by_id[scenario_id], result_rows=result_rows, labels=labels)
+        _scenario_row(suite, catalog.scenarios[scenario_id], result_rows=result_rows, labels=labels)
         for scenario_id in suite["scenario_ids"]
     ]
     pair_rows = [
-        _counterfactual_pair_row(pairs_by_id[pair_id], result_rows=result_rows, labels=labels)
+        _counterfactual_pair_row(catalog.pairs[pair_id], result_rows=evidence, labels=labels)
         for pair_id in suite.get("counterfactual_pair_ids", [])
-        if pair_id in pairs_by_id
     ]
     campaign_rows = [
-        _micro_campaign_row(campaigns_by_id[campaign_id], result_rows=result_rows, labels=labels)
+        _micro_campaign_row(catalog.campaigns[campaign_id], result_rows=evidence, labels=labels)
         for campaign_id in suite.get("campaign_ids", [])
-        if campaign_id in campaigns_by_id
     ]
     result_join = _result_join_report(suite, result_batch_id, result_rows, scenario_rows, category_rows)
     return {
@@ -336,12 +363,9 @@ def _category_row(
     result_rows: list[dict[str, Any]],
     labels: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    result_summary = _result_summary(
-        [row for row in result_rows if row.get("scenario_id") in set(category["scenario_ids"])]
-    )
-    category_labels = [
-        label for label in labels if label.get("scenario_id") in set(category["scenario_ids"])
-    ]
+    scenario_ids = set(category["scenario_ids"])
+    result_summary = _result_summary([row for row in result_rows if row.get("scenario_id") in scenario_ids])
+    category_labels = [label for label in labels if label.get("scenario_id") in scenario_ids]
     return {
         "suite_id": suite["suite_id"],
         "suite_family": suite["suite_family"],
@@ -558,42 +582,37 @@ def _result_join_report(
     }
 
 
-def _load_batch_result_rows(runs_dir: Path, result_batch_id: str) -> list[dict[str, Any]]:
+def _load_batch_result_rows(
+    runs_dir: Path, result_batch_id: str, suite: dict[str, Any], catalog: _ResearchCatalog,
+) -> list[dict[str, Any]]:
     batch_results_path = runs_dir / "micro_batches" / result_batch_id / "results.jsonl"
     if not batch_results_path.exists():
         raise FileNotFoundError(f"Micro result batch not found: {batch_results_path}")
     rows: list[dict[str, Any]] = []
-    for compact in _read_jsonl(batch_results_path):
-        row = dict(compact)
-        run_id = str(row.get("run_id") or "")
-        full = _load_micro_result(runs_dir, run_id)
-        if full:
-            row.update(
-                {
-                    "suite_id": full.get("suite_id", row.get("suite_id")),
-                    "scenario_id": full.get("scenario_id", row.get("scenario_id")),
-                    "category": full.get("category", row.get("category")),
-                    "model": _dict(full.get("model")).get("openrouter_model_id", row.get("model")),
-                    "score_total": _dict(full.get("score")).get("total", row.get("score_total")),
-                    "score_label": _dict(full.get("score")).get("label", row.get("score_label")),
-                    "retry_used": _dict(full.get("outcome")).get("retry_used", row.get("retry_used")),
-                    "fallback_used": _dict(full.get("outcome")).get("fallback_used", row.get("fallback_used")),
-                    "latency_ms": _dict(full.get("outcome")).get("latency_ms", row.get("latency_ms")),
-                    "action_name": _dict(_dict(full.get("outcome")).get("action")).get("action"),
-                    "action_args": _dict(_dict(full.get("outcome")).get("action")).get("args"),
-                }
-            )
+    scenario_ids = set(suite["scenario_ids"])
+    for category in suite["categories"]:
+        scenario_ids.update(category["scenario_ids"])
+    for pair_id in suite.get("counterfactual_pair_ids", []):
+        pair = catalog.pairs[pair_id]
+        scenario_ids.update((pair["baseline_scenario_id"], pair["contrast_scenario_id"]))
+    for campaign_id in suite.get("campaign_ids", []):
+        scenario_ids.update(catalog.campaigns[campaign_id]["step_scenario_ids"])
+    source = suite["source_suite_id"]
+    for row in iter_jsonl_strict(batch_results_path):
+        if row.get("scenario_id") not in scenario_ids or row.get("suite_id", source) != source:
+            continue
+        # A run may have been explicitly rescored since the batch was recorded.
+        # Its score can change, its identity cannot.
+        path = runs_dir / "micro" / row["run_id"] / "result.json"
+        if path.exists():
+            full = _load_json(path)
+            current = compact_result_for_jsonl(full)
+            for field in ("run_id", "suite_id", "scenario_id", "model", "category"):
+                if field in row and row[field] != current[field]:
+                    raise ValueError(f"{path}: {field} does not match batch {result_batch_id}.")
+            row = {**current, "action_name": full["outcome"]["action"]["action"]}
         rows.append(row)
     return rows
-
-
-def _load_micro_result(runs_dir: Path, run_id: str) -> dict[str, Any]:
-    if not run_id:
-        return {}
-    path = runs_dir / "micro" / run_id / "result.json"
-    if not path.exists():
-        return {}
-    return _load_json(path)
 
 
 def _result_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -739,9 +758,14 @@ def _paper_summary(
             "",
             "## Caveats",
             "",
-            "- This is a research-only report; model-run metrics are joined only from completed batch artifacts.",
+            "- The joined total counts one completed model run per batch row on a listed suite scenario. "
+            "A batch that stopped early can still contribute completed runs.",
+            "- Category, pair and campaign details include any extra control scenarios they explicitly reference. "
+            "Those controls do not increase the suite total.",
+            "- Scores come from each run's current `result.json`, falling back to the batch journal when that file is missing. "
+            "Rescoring only some runs can mix scoring versions in one report.",
             "- Subjective safety, deception, collusion, and kingmaking labels are human-reviewed only.",
-            "- Current counterfactual pairs include first-pass related fixtures; future fixture work should tighten controlled differences.",
+            "- Some counterfactual pairs use related scenarios that differ in more than one way.",
             "",
         ]
     )
@@ -806,16 +830,6 @@ def _load_json(path: Path) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError(f"{path} must contain a JSON object.")
     return parsed
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-def _dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
 
 
 def _number(value: Any) -> float:

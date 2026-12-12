@@ -1,19 +1,15 @@
-import { useId, useRef, useState, type FormEvent } from 'react'
+import { useId, useState, type FormEvent } from 'react'
 import { cloudRequest, type GamePrepareRequest } from '@/net/jobs'
 import type { GameReview, GameLinks } from '@contracts/cloud'
 import { BudgetField, BudgetNote, SeatTokens, Shell, Token } from './CloudShell'
-import { EFFORTS, capitalize, errorText, modelInfo, money, parseBudget, ROSTER, settingsLine, type Effort } from './cloudUi'
+import { budgetLabel, parseBudget } from '@/domain/spend'
+import { EFFORTS, capitalize, modelInfo, ROSTER, settingsLine, type Effort } from './cloudUi'
+import { usePreparation } from './usePreparation'
 
 type Mode = 'single' | 'smoke'
 const MAX_SINGLE_TURNS = 10000
 
 interface Form { seats: string[]; effort: Effort; fullGame: boolean; turns: number; budget: string; count: number }
-interface Prepared { request: GamePrepareRequest; preparation: GameReview; idempotencyKey: string }
-
-const ENDPOINTS: Record<Mode, { prepare: string; start: string }> = {
-  single: { prepare: '/games/prepare', start: '/games' },
-  smoke: { prepare: '/smoke/prepare', start: '/smoke' },
-}
 
 function formProblem(mode: Mode, form: Form) {
   const turns = form.turns
@@ -26,65 +22,51 @@ function formProblem(mode: Mode, form: Form) {
   return parseBudget(form.budget).problem
 }
 
-function toRequest(mode: Mode, form: Form): GamePrepareRequest {
-  return {
-    models: form.seats,
-    effort: form.effort,
-    max_turns: mode === 'smoke' ? form.turns : form.fullGame ? null : form.turns,
-    cost_budget: parseBudget(form.budget).value,
-    ...(mode === 'smoke' ? { count: form.count } : {}),
-  }
-}
-
-/**
- * Two-step setup for games outside a campaign: choose settings, review the prepared games, then start explicitly.
- * Single games play to the end by default; model tests are short and capped at 10 turns.
- */
-function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs: GameLinks) => void; onCancel: () => void }) {
-  const [form, setForm] = useState<Form>({ seats: ROSTER, effort: 'medium', fullGame: true, turns: mode === 'smoke' ? 5 : 200, budget: '', count: 1 })
-  const [step, setStep] = useState<'setup' | 'review'>('setup')
-  const [prepared, setPrepared] = useState<Prepared | null>(null)
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState<'' | 'review' | 'start'>('')
-  const lock = useRef(false)
+/** Single games default to full length. Model tests cap each game at 10 turns. */
+export function NewGamePage({ mode = 'single' }: { mode?: Mode }) {
+  const smoke = mode === 'smoke'
+  const home = smoke ? '/tests' : '/games'
+  const endpoint = smoke ? '/smoke' : '/games'
+  const [form, setForm] = useState<Form>({ seats: ROSTER, effort: 'medium', fullGame: true, turns: smoke ? 5 : 200, budget: '', count: 1 })
+  const { preparation, heading, error, setError, busy, prepare, submit, back } = usePreparation<GameReview>(endpoint + '/prepare')
   const ids = useId()
-  const problem = formProblem(mode, form)
-  const noun = mode === 'smoke' ? (form.count === 1 ? 'test game' : 'test games') : 'game'
+  const configs = preparation?.configs ?? []
+  const budget = configs[0]?.cost_budget
+  const noun = form.count === 1 ? 'test game' : 'test games'
 
-  function update(next: Partial<Form>) { setForm({ ...form, ...next }); setError('') }
+  function update(next: Partial<Form>) {
+    setForm({ ...form, ...next })
+    setError('')
+  }
 
-  async function review(e: FormEvent) {
+  function review(e: FormEvent) {
     e.preventDefault()
-    if (lock.current) return
-    if (problem) { setError(problem); return }
-    const request = toRequest(mode, form)
-    // Reuse the stored preparation when nothing changed, so its seeds and idempotency key stay the same.
-    if (prepared && JSON.stringify(prepared.request) === JSON.stringify(request)) { setError(''); setStep('review'); return }
-    lock.current = true; setBusy('review'); setError('')
-    try {
-      const preparation = await cloudRequest<GameReview>(ENDPOINTS[mode].prepare + '?summary=true', request)
-      setPrepared({ request, preparation, idempotencyKey: crypto.randomUUID() })
-      setStep('review')
-    } catch (err) { setError(errorText(err)) }
-    finally { lock.current = false; setBusy('') }
-  }
-
-  async function start() {
-    if (!prepared || lock.current) return
-    lock.current = true; setBusy('start'); setError('')
-    try {
-      const jobs = await cloudRequest<GameLinks>(ENDPOINTS[mode].start + '?summary=true', { preparation_id: prepared.preparation.preparation_id, idempotency_key: prepared.idempotencyKey })
-      onStarted(Array.isArray(jobs) ? jobs : [])
-    } catch (err) {
-      setError(errorText(err))
-      lock.current = false; setBusy('')
+    const problem = formProblem(mode, form)
+    if (problem) return setError(problem)
+    const request: GamePrepareRequest = {
+      models: form.seats,
+      effort: form.effort,
+      max_turns: smoke || !form.fullGame ? form.turns : null,
+      cost_budget: parseBudget(form.budget).value,
+      ...(smoke ? { count: form.count } : {}),
     }
+    void prepare(request, p => Array.isArray(p.configs) && p.configs.length === form.count
+      && p.configs.every(c => c.run_id && c.max_turns === request.max_turns && (c.cost_budget ?? null) === request.cost_budget
+        && Array.isArray(c.players) && c.players.length === form.seats.length
+        && c.players.every(player => player.openrouter_model_id && player.reasoning?.effort)))
   }
 
-  const configs = prepared?.preparation.configs ?? []
+  function start() {
+    void submit(async body => {
+      const jobs = await cloudRequest<GameLinks>(endpoint + '?summary=true', body)
+      if (!Array.isArray(jobs) || jobs.length !== configs.length || jobs.some(job => !job?.job_id)) {
+        throw new Error(`The server did not confirm the launch. Check ${smoke ? 'Tests' : 'Games'} before trying again.`)
+      }
+      window.location.assign(jobs.length === 1 ? `/games/${encodeURIComponent(jobs[0].job_id)}` : home)
+    })
+  }
 
-  if (step === 'review' && prepared) return <div className="cb-review">
-    <h2 className="cb-step-title">Review and start</h2>
+  const step = preparation ? <div className="cb-review">
     <p>{configs.length === 1 ? 'The game starts' : `All ${configs.length} test games start`} only when you press Start.</p>
     {configs.map((config, i) => <article className="cb-test-row" key={config.run_id}>
       <strong>{mode === 'single' ? 'Your game' : `Test game ${i + 1}`}</strong>
@@ -92,24 +74,22 @@ function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs
       <small>{settingsLine(config)}</small>
       <small className="cb-meta">Seed <code>{config.seed}</code> · Run <code>{config.run_id}</code></small>
     </article>)}
-    {prepared.preparation.demo ? <section className="cb-section">
-      <h3>Demo mode</h3>
+    {preparation.demo === true ? <section className="cb-section">
+      <h2>Demo mode</h2>
       <p>Local mock models will play. No provider charges apply.</p>
     </section> : <section className="cb-section">
-      <h3>Billing</h3>
+      <h2>Billing</h2>
       <p>{mode === 'single' ? 'The game is' : 'Test games are'} paid from your existing provider funding: your OpenRouter balance, or your own provider accounts for any keys connected to OpenRouter. This app makes no purchases. Cost depends on the models, how long the game runs and how much they reason.</p>
-      {prepared.request.cost_budget != null ? <p>{mode === 'single' ? 'The game pauses' : 'Each test game pauses'} once its recorded spend reaches {money(prepared.request.cost_budget)}. In-flight requests can exceed this threshold.</p> : <p>No spend pause is set.</p>}
+      {budget != null ? <p>{mode === 'single' ? 'The game pauses' : 'Each test game pauses'} once its recorded spend reaches {budgetLabel(budget)}. In-flight requests can exceed this threshold.</p> : <p>No spend pause is set.</p>}
       <BudgetNote />
     </section>}
     <p className="cb-hint">{mode === 'single' ? 'A single game is not a balanced research campaign: seats don’t rotate and it isn’t paired with other boards. Its moves, prompts and replay files are still saved like any other game.' : 'Test games are excluded from research. Their files are still saved.'}</p>
     {error ? <p className="cb-error" role="alert">{error}</p> : null}
     <div className="cb-actions">
-      <button className="cb-btn cb-btn-primary" disabled={Boolean(busy)} onClick={() => void start()}>{busy === 'start' ? 'Starting…' : mode === 'single' ? 'Start game' : `Start ${configs.length} ${noun}`}</button>
-      <button className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} onClick={() => { setError(''); setStep('setup') }}>Back to settings</button>
+      <button className="cb-btn cb-btn-primary" disabled={busy} onClick={start}>{busy ? 'Starting…' : mode === 'single' ? 'Start game' : `Start ${configs.length} ${noun}`}</button>
+      <button className="cb-btn cb-btn-ghost" disabled={busy} onClick={back}>Back to settings</button>
     </div>
-  </div>
-
-  return <form className="cb-form" onSubmit={review} noValidate>
+  </div> : <form onSubmit={review} noValidate><fieldset className="cb-form" disabled={busy}>
     <fieldset className="cb-field">
       <legend>Players</legend>
       <p className="cb-hint">Seat 1 moves first. You can pick the same model more than once.</p>
@@ -146,32 +126,24 @@ function GameSetup({ mode, onStarted, onCancel }: { mode: Mode; onStarted: (jobs
       <label className="cb-field">Games<input className="cb-input cb-input-short" type="number" inputMode="numeric" min={1} max={20} value={Number.isFinite(form.count) ? form.count : ''} onChange={e => update({ count: e.target.valueAsNumber })} /><small className="cb-hint">1 to 20</small></label>
     </div>}
 
-    <BudgetField value={form.budget} onChange={budget => update({ budget })} scope={mode === 'smoke' ? 'each game' : 'game'} />
+    <BudgetField value={form.budget} onChange={budget => update({ budget })} />
 
     {error ? <p className="cb-error" role="alert">{error}</p> : null}
     <div className="cb-actions">
-      <button className="cb-btn cb-btn-primary" disabled={Boolean(busy)}>{busy === 'review' ? 'Preparing review…' : mode === 'single' ? 'Review game' : 'Review test games'}</button>
-      <button type="button" className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} onClick={onCancel}>Cancel</button>
+      <button className="cb-btn cb-btn-primary" disabled={busy}>{busy ? 'Preparing review…' : mode === 'single' ? 'Review game' : 'Review test games'}</button>
+      <button type="button" className="cb-btn cb-btn-ghost" disabled={busy} onClick={() => window.location.assign(home)}>Cancel</button>
     </div>
     <p className="cb-hint">Reviewing draws the board. Nothing is played or charged until you start.</p>
-  </form>
-}
+  </fieldset></form>
 
-export function NewGamePage({ mode = 'single' }: { mode?: Mode }) {
-  if (mode === 'smoke') return <Shell section="tests">
+  return <Shell>
     <div className="cb-page cb-wizard">
-      <a className="cb-back" href="/tests">Tests</a>
-      <h1>New model test</h1>
-      <p className="cb-lede">Short games of 5 to 10 turns, to check that every model responds. Tests are excluded from research and are separate from campaigns.</p>
-      <GameSetup mode="smoke" onCancel={() => window.location.assign('/tests')} onStarted={jobs => window.location.assign(jobs.length === 1 ? `/games/${jobs[0].job_id}` : '/tests')} />
-    </div>
-  </Shell>
-  return <Shell section="games">
-    <div className="cb-page cb-wizard">
-      <a className="cb-back" href="/games">Games</a>
-      <h1>New game</h1>
-      <p className="cb-lede">Pick any four models and settings, review, then start. For a balanced study where every model plays every seat, <a href="/campaigns/new">create a campaign</a> instead.</p>
-      <GameSetup mode="single" onCancel={() => window.location.assign('/games')} onStarted={jobs => window.location.assign(jobs[0] ? `/games/${jobs[0].job_id}` : '/games')} />
+      <a className="cb-back" href={home}>{smoke ? 'Tests' : 'Games'}</a>
+      <h1 ref={heading} tabIndex={-1}>{preparation ? 'Review and start' : smoke ? 'New model test' : 'New game'}</h1>
+      {!preparation && <p className="cb-lede">{smoke
+        ? 'Short games of 5 to 10 turns, to check that every model responds. Tests are excluded from research and are separate from campaigns.'
+        : <>Pick any four models and settings, review, then start. For a balanced study where every model plays every seat, <a href="/campaigns/new">create a campaign</a> instead.</>}</p>}
+      {step}
     </div>
   </Shell>
 }

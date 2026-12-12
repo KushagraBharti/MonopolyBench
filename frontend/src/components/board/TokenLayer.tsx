@@ -47,7 +47,11 @@ export const TokenLayer = ({ players, activePlayerId, playerModels, playerLabels
                         role="listitem"
                         aria-label={label}
                         style={{
-                            transform: `translate(${x + dx}cqw, calc(${y}cqh + ${dy}cqw)) scale(${isActive ? 1.1 : 1})`,
+                            // Keep positions relative during resize. Transitions on
+                            // container units animate from the old board's pixels.
+                            left: `${x + dx}%`,
+                            top: `${y + dy}%`,
+                            transform: isActive ? 'scale(1.1)' : undefined,
                             zIndex: isActive ? 100 : 50 + indexInZone,
                         }}
                         className="absolute w-0 h-0 flex items-center justify-center"

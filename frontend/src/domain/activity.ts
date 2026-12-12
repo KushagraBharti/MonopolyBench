@@ -516,6 +516,7 @@ function attemptLabel(index: number): string {
 }
 
 export type AttemptView = {
+  record: DecisionAttempt
   index: number
   label: string
   requestedModel: string | null
@@ -549,6 +550,7 @@ function actionName(value: unknown): string | null {
 /** Plain-language summary of a recorded decision bundle. `participantModel` is the seat's configured model. */
 export function describeDecision(bundle: DecisionBundle, participantModel: string | null): DecisionView {
   const attempts = [...(bundle.attempts ?? [])].sort((a, b) => a.attempt_index - b.attempt_index).map((a): AttemptView => ({
+    record: a,
     index: a.attempt_index,
     label: attemptLabel(a.attempt_index),
     requestedModel: str(a.requested_model),

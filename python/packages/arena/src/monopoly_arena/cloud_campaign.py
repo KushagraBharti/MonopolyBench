@@ -16,7 +16,8 @@ from .worker import build_identity
 
 
 def player_specs(models: list[str] | None = None, effort: str = "medium") -> list[dict[str, Any]]:
-    models = models or MODELS
+    if models is None:
+        models = MODELS
     if len(models) != 4 or any(model not in MODELS for model in models) or effort not in {"low", "medium", "high"}:
         raise ValueError("Choose four supported models and low, medium, or high effort")
     return [{"player_id": f"p{i+1}", "name": model.split("/")[1], "openrouter_model_id": model,
@@ -67,7 +68,8 @@ def freeze(store: JobStore, config: dict[str, Any]) -> dict[str, Any]:
         atomic_write(store.root / "campaigns" / campaign_id / "campaign.json", raw.encode())
         atomic_write(store.root / "campaigns" / campaign_id / "preflight.json", encode(preflight).encode())
         from .research_registry import research_dir
-        hashes = {name: hashlib.sha256((research_dir() / name).read_bytes()).hexdigest() for name in ("monopoly_long_v1_model_rosters.json", "monopoly_long_v1_seed_registry.json")}
+        sources = ("monopoly_long_v1_model_rosters.json", "monopoly_long_v1_seed_registry.json", "seed_exclusions.json")
+        hashes = {name: hashlib.sha256((research_dir() / name).read_bytes()).hexdigest() for name in sources}
         atomic_write(store.root / "campaigns" / campaign_id / "freeze_manifest.json", encode({**identity, "registry_sha256": hashes, "config_sha256": digest}).encode())
     store.audit("freeze", {"campaign_id": campaign_id, "config_sha256": digest})
     return store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))[0]
@@ -100,14 +102,16 @@ def amend(store: JobStore, campaign_id: str, seeds: list[int], reason: str) -> N
         raise ValueError("An amendment needs a reason and distinct unsigned 32-bit seeds")
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        config = db.execute("SELECT config_json FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
+        config = db.execute("SELECT config_json,status FROM campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
         if not config:
             raise KeyError(campaign_id)
+        if config["status"] not in {"frozen", "running", "paused"}:
+            raise ValueError("Only an open, frozen campaign can be amended")
         old = db.execute("SELECT seed FROM cells WHERE campaign_id=?", (campaign_id,)).fetchall()
         if set(seeds) & {r[0] for r in old}:
             raise ValueError("Seed already registered")
         start = len(old)
-        insert_cells(db, campaign_id, seeds, json.loads(config[0])["execution_order_seed"], start)
+        insert_cells(db, campaign_id, seeds, json.loads(config["config_json"])["execution_order_seed"], start)
         index = db.execute("SELECT COUNT(*) FROM campaign_amendments WHERE campaign_id=?", (campaign_id,)).fetchone()[0]
         db.execute("INSERT INTO campaign_amendments VALUES(?,?,?,?,?,?)", (campaign_id, index, reason, encode({"add_seeds": seeds}), encode(list(range(start, start+4*len(seeds)))), time.time()))
 

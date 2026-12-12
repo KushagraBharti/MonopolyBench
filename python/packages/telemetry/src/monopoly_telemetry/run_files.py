@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
 import os
 import re
 import hashlib
@@ -10,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .inventory import file_fingerprint
-from .writer_jsonl import append_jsonl, atomic_write
+from .writer_jsonl import decode_json, encode_json, append_jsonl, atomic_write
 
 
 @dataclass
@@ -77,7 +76,7 @@ class RunFiles:
         turn_index = snapshot.get("turn_index", 0)
         canonical_path = self.snapshots_dir / f"turn_{turn_index:04d}.json"
         canonical_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True)
+        payload = encode_json(snapshot)
         if not canonical_path.exists():
             self._write_text(canonical_path, payload, encoding="utf-8")
             return canonical_path
@@ -94,7 +93,7 @@ class RunFiles:
 
     def snapshot_exists(self, snapshot: dict[str, Any]) -> bool:
         """Whether these exact snapshot bytes are already saved for their turn."""
-        payload = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True)
+        payload = encode_json(snapshot)
         turn_index = int(snapshot.get("turn_index", 0))
         return any(path.read_text(encoding="utf-8") == payload
                    for path in self.snapshots_dir.glob(f"turn_{turn_index:04d}*.json"))
@@ -104,7 +103,7 @@ class RunFiles:
 
     def write_json_artifact(self, path: Path, payload: dict[str, Any] | list[Any]) -> None:
         self._write_text(path,
-            json.dumps(payload, separators=(",", ":"), ensure_ascii=True),
+            encode_json(payload),
             encoding="utf-8",
         )
 
@@ -170,26 +169,9 @@ class RunFiles:
     ) -> None:
         if system_prompt is not None:
             self._write_evidence(self.prompts_dir / f"{prefix}_system.txt", system_prompt)
-        if user_payload is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_user.json",
-                json.dumps(user_payload, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
-        if tools is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_tools.json",
-                json.dumps(tools, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
-        if response is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_response.json",
-                json.dumps(response, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
-        if parsed is not None:
-            self._write_evidence(self.prompts_dir / f"{prefix}_parsed.json",
-                json.dumps(parsed, separators=(",", ":"), ensure_ascii=True),
-                encoding="utf-8",
-            )
+        for name, value in (("user", user_payload), ("tools", tools), ("response", response), ("parsed", parsed)):
+            if value is not None:
+                self._write_evidence(self.prompts_dir / f"{prefix}_{name}.json", encode_json(value))
 
     def write_quality_artifacts(
         self,
@@ -236,8 +218,8 @@ def init_run_files(runs_dir: Path, run_id: str) -> RunFiles:
 def read_json_object(path: Path) -> dict[str, Any]:
     """Return an empty object for missing or damaged optional report inputs."""
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+        parsed = decode_json(path.read_bytes())
+    except (FileNotFoundError, ValueError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 

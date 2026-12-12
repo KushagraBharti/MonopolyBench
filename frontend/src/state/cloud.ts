@@ -1,9 +1,9 @@
 import { create } from 'zustand'
-import type { CloudLive } from '@contracts/cloud'
+import type { CloudCommit } from '@contracts/cloud'
 import type { StateSnapshot, Event } from '@/net/contracts'
 
 export type CloudView = { runId: string; snapshot: StateSnapshot | null; events: Event[]; commit: number; generation: number }
-type CloudState = { views: Record<string, CloudView>; receive: (message: CloudLive) => boolean }
+type CloudState = { views: Record<string, CloudView>; receive: (message: CloudCommit) => boolean }
 
 export const MAX_PANEL_EVENTS = 500
 
@@ -13,7 +13,7 @@ export function liveQuery(view?: CloudView) {
 }
 
 /** A rejected envelope must not update any other panel's presentation state. */
-export function mergeCloudView(previous: CloudView | undefined, message: CloudLive): CloudView | undefined {
+export function mergeCloudView(previous: CloudView | undefined, message: CloudCommit): CloudView | undefined {
   if (message.snapshot && message.snapshot.run_id !== message.run_id) return previous
   if (message.events.some(event => event.run_id !== message.run_id)) return previous
   if (previous) {

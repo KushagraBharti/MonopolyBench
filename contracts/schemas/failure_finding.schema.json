@@ -2,6 +2,27 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "failure_finding.schema.json",
   "title": "FailureFinding",
+  "$defs": {
+    "taxonomy": {
+      "type": "object", "required": ["schema_version", "failure_taxonomy_version", "labels"],
+      "properties": {
+        "schema_version": { "const": "v1" },
+        "failure_taxonomy_version": { "const": "failure_taxonomy_v2" },
+        "labels": { "type": "array", "minItems": 1, "items": {
+          "type": "object",
+          "required": ["label_id", "label_name", "category", "description", "default_severity", "human_review_required"],
+          "properties": {
+            "label_id": { "type": "string", "minLength": 1 },
+            "label_name": { "type": "string", "minLength": 1 },
+            "category": { "type": "string", "minLength": 1 },
+            "description": { "type": "string", "minLength": 1 },
+            "default_severity": { "$ref": "#/properties/severity" },
+            "human_review_required": { "type": "boolean" }
+          }
+        } }
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": true,
   "required": [

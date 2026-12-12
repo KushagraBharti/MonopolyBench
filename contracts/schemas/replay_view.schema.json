@@ -1,0 +1,52 @@
+{
+  "$id": "replay_view.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Saved game replay inspector",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "replay_view_version", "run_id", "steps", "snapshots", "flagged_steps", "trace", "failures", "queue", "summary", "report"],
+  "properties": {
+    "schema_version": { "const": "v1" },
+    "replay_view_version": { "const": "replay_view_v1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "steps": { "type": "array", "items": { "$ref": "#/$defs/step" } },
+    "snapshots": { "type": "array", "items": { "$ref": "#/$defs/snapshot" } },
+    "flagged_steps": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+    "trace": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+    "failures": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+    "queue": { "type": "array", "items": { "$ref": "benchmark_artifact.schema.json#/$defs/reviewQueueItem" } },
+    "labeled_items": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+    "summary": { "$ref": "benchmark_artifact.schema.json#/$defs/reviewSummary" },
+    "report": { "type": "object" }
+  },
+  "$defs": {
+    "snapshot": { "type": "string", "pattern": "^turn_[0-9]{4,}(?:_[A-Za-z0-9_-]+_[0-9]{4,})?\\.json$" },
+    "step": {
+      "type": "object",
+      "required": ["step_index", "event_type", "turn_index", "event_seq", "actor", "payload", "decision_id"],
+      "properties": {
+        "step_index": { "type": "integer", "minimum": 0 },
+        "request_step": { "type": "integer", "minimum": 0, "description": "Index of the request whose recorded resolution emitted this event." },
+        "event_type": { "type": "string" },
+        "turn_index": { "type": ["integer", "null"], "minimum": 0 },
+        "event_seq": { "type": ["integer", "null"], "minimum": 0 },
+        "ts_ms": { "type": ["integer", "null"] },
+        "event_id": { "type": ["string", "null"] },
+        "decision_id": { "type": ["string", "null"] },
+        "actor": { "type": ["object", "null"] },
+        "payload": { "type": "object" },
+        "checkpoint": { "$ref": "#/$defs/snapshot" }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "properties": {
+        "event_seq": { "type": ["integer", "null"] },
+        "event_seq_start": { "type": ["integer", "null"] },
+        "event_seq_end": { "type": ["integer", "null"] },
+        "decision_id": { "type": ["string", "null"] },
+        "finding_id": { "type": "string" }
+      }
+    }
+  }
+}

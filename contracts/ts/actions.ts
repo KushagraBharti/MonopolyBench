@@ -1,25 +1,6 @@
 import type { SchemaVersion } from "./state";
 
-export type ActionName =
-  | "ROLL_DICE"
-  | "buy_property"
-  | "start_auction"
-  | "bid_auction"
-  | "drop_out"
-  | "propose_trade"
-  | "accept_trade"
-  | "reject_trade"
-  | "counter_trade"
-  | "pay_jail_fine"
-  | "use_get_out_of_jail_card"
-  | "roll_for_doubles"
-  | "end_turn"
-  | "mortgage_property"
-  | "unmortgage_property"
-  | "build_houses_or_hotel"
-  | "sell_houses_or_hotel"
-  | "declare_bankruptcy"
-  | "NOOP";
+export type ActionName = Action["action"];
 
 export type EmptyArgs = Record<string, never>;
 export type SpaceKeyArgs = { space_key: string };
@@ -48,109 +29,34 @@ export interface SellPlanArgs {
   sell_plan: BuildPlanItem[];
 }
 
-export interface BaseAction {
+export interface BaseAction<Name extends string = ActionName, Args extends object = object> {
   schema_version: SchemaVersion;
   decision_id: string;
-  action: ActionName;
-  args: object;
+  action: Name;
+  args: Args;
   public_message?: string;
   private_thought?: string;
 }
 
-export interface RollDiceAction extends BaseAction {
-  action: "ROLL_DICE";
-  args: EmptyArgs;
-}
-
-export interface BuyPropertyAction extends BaseAction {
-  action: "buy_property";
-  args: EmptyArgs;
-}
-
-export interface StartAuctionAction extends BaseAction {
-  action: "start_auction";
-  args: EmptyArgs;
-}
-
-export interface BidAuctionAction extends BaseAction {
-  action: "bid_auction";
-  args: BidAuctionArgs;
-}
-
-export interface DropOutAction extends BaseAction {
-  action: "drop_out";
-  args: EmptyArgs;
-}
-
-export interface ProposeTradeAction extends BaseAction {
-  action: "propose_trade";
-  args: ProposeTradeArgs;
-}
-
-export interface AcceptTradeAction extends BaseAction {
-  action: "accept_trade";
-  args: EmptyArgs;
-}
-
-export interface RejectTradeAction extends BaseAction {
-  action: "reject_trade";
-  args: EmptyArgs;
-}
-
-export interface CounterTradeAction extends BaseAction {
-  action: "counter_trade";
-  args: TradeOfferArgs;
-}
-
-export interface PayBailAction extends BaseAction {
-  action: "pay_jail_fine";
-  args: EmptyArgs;
-}
-
-export interface UseJailCardAction extends BaseAction {
-  action: "use_get_out_of_jail_card";
-  args: EmptyArgs;
-}
-
-export interface RollForDoublesAction extends BaseAction {
-  action: "roll_for_doubles";
-  args: EmptyArgs;
-}
-
-export interface EndTurnAction extends BaseAction {
-  action: "end_turn";
-  args: EmptyArgs;
-}
-
-export interface MortgagePropertyAction extends BaseAction {
-  action: "mortgage_property";
-  args: SpaceKeyArgs;
-}
-
-export interface UnmortgagePropertyAction extends BaseAction {
-  action: "unmortgage_property";
-  args: SpaceKeyArgs;
-}
-
-export interface BuildHousesOrHotelAction extends BaseAction {
-  action: "build_houses_or_hotel";
-  args: BuildPlanArgs;
-}
-
-export interface SellHousesOrHotelAction extends BaseAction {
-  action: "sell_houses_or_hotel";
-  args: SellPlanArgs;
-}
-
-export interface DeclareBankruptcyAction extends BaseAction {
-  action: "declare_bankruptcy";
-  args: EmptyArgs;
-}
-
-export interface NoopAction extends BaseAction {
-  action: "NOOP";
-  args: { reason: string };
-}
+export type RollDiceAction = BaseAction<"ROLL_DICE", EmptyArgs>;
+export type BuyPropertyAction = BaseAction<"buy_property", EmptyArgs>;
+export type StartAuctionAction = BaseAction<"start_auction", EmptyArgs>;
+export type BidAuctionAction = BaseAction<"bid_auction", BidAuctionArgs>;
+export type DropOutAction = BaseAction<"drop_out", EmptyArgs>;
+export type ProposeTradeAction = BaseAction<"propose_trade", ProposeTradeArgs>;
+export type AcceptTradeAction = BaseAction<"accept_trade", EmptyArgs>;
+export type RejectTradeAction = BaseAction<"reject_trade", EmptyArgs>;
+export type CounterTradeAction = BaseAction<"counter_trade", TradeOfferArgs>;
+export type PayBailAction = BaseAction<"pay_jail_fine", EmptyArgs>;
+export type UseJailCardAction = BaseAction<"use_get_out_of_jail_card", EmptyArgs>;
+export type RollForDoublesAction = BaseAction<"roll_for_doubles", EmptyArgs>;
+export type EndTurnAction = BaseAction<"end_turn", EmptyArgs>;
+export type MortgagePropertyAction = BaseAction<"mortgage_property", SpaceKeyArgs>;
+export type UnmortgagePropertyAction = BaseAction<"unmortgage_property", SpaceKeyArgs>;
+export type BuildHousesOrHotelAction = BaseAction<"build_houses_or_hotel", BuildPlanArgs>;
+export type SellHousesOrHotelAction = BaseAction<"sell_houses_or_hotel", SellPlanArgs>;
+export type DeclareBankruptcyAction = BaseAction<"declare_bankruptcy", EmptyArgs>;
+export type NoopAction = BaseAction<"NOOP", { reason: string }>;
 
 export type Action =
   | RollDiceAction

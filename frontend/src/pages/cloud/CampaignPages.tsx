@@ -3,7 +3,8 @@ import { cloudRequest, type CampaignCell, type CloudCampaign, type CloudJob } fr
 import type { CampaignCards, CampaignDetailCards } from '@contracts/cloud'
 import { BoardThumbnail } from '@/components/board/BoardThumbnail'
 import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
-import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, money, needsConnectionCheck, newestFirst, playerModels, recordedCost, settingsLine, usePoll, waitingText, when } from './cloudUi'
+import { budgetLabel } from '@/domain/spend'
+import { ACTION_LABELS, boardNumbers, campaignName, campaignStatus, cellCounts, cellJobId, cellStatus, duration, errorText, exportDownload, fileSize, needsConnectionCheck, newestFirst, playerModels, recordedCost, settingsLine, usePoll, waitingText, when } from './cloudUi'
 
 export function CampaignsRoute() {
   const id = window.location.pathname.split('/')[2]
@@ -66,11 +67,11 @@ function CampaignDetailPage({ id }: { id: string }) {
   const justSaved = new URLSearchParams(window.location.search).get('saved') === '1'
 
   async function act(action: 'run' | 'pause' | 'cancel' | 'freeze' | 'export') {
-    if (lock.current) return
+    if (lock.current || (action === 'run' && !canStart)) return
     lock.current = true; setBusy(action)
     if (action === 'export') { setExportError(''); setExportId('') } else setActionError('')
     try {
-      const result = await cloudRequest<CloudCampaign & { export_id?: string }>(`${path}/${action}`, {})
+      const result = await cloudRequest<CloudCampaign & { export_id?: string }>(`${path}/${action}?view=cards`, {})
       if (action === 'export') {
         if (result?.export_id) setExportId(result.export_id)
         else setExportError('The server didn’t return a snapshot to download. Try again.')
@@ -101,7 +102,7 @@ function CampaignDetailPage({ id }: { id: string }) {
   const counts = cellCounts(campaign.cells)
   const boards = boardNumbers(campaign.cells)
   const finished = campaign.status === 'done' || campaign.status === 'cancelled'
-  const readiness = campaign.readiness
+  const readiness = error ? undefined : campaign.readiness
   // Fail closed: starting or resuming stays disabled unless the server confirms games can start.
   const canStart = readiness?.can_start === true
   const resuming = campaign.status === 'paused'
@@ -151,7 +152,7 @@ function CampaignDetailPage({ id }: { id: string }) {
             ...(!finished || counts.notStarted ? [['Not started', counts.notStarted] as [string, number]] : []),
             ...(counts.stopped ? [['Stopped (failed or cancelled)', counts.stopped] as [string, number]] : []),
             ['Concurrency', String(campaign.config?.concurrency ?? '—')],
-            ['Campaign spend pause', budget == null ? 'None' : money(budget)],
+            ['Campaign spend pause', budget == null ? 'None' : budgetLabel(budget)],
           ]} />
         </div>
         {!finished && <div className="cb-control-actions">
@@ -169,7 +170,7 @@ function CampaignDetailPage({ id }: { id: string }) {
                   ? <div className="cb-confirm" role="group" aria-label={resuming ? 'Confirm resume' : 'Confirm start'}>
                       <p>{resuming ? 'Resume the campaign?' : `Start ${startCount} ${counts.notStarted === 1 ? 'game' : 'games'}?`} {resuming ? '' : `Up to ${campaign.config?.concurrency ?? 'the set number of'} play at once; the rest wait for a slot. `}Games are paid from your existing provider funding (your OpenRouter balance, or your own provider accounts for connected keys). This app makes no purchases.</p>
                       <div className="cb-actions">
-                        <button className="cb-btn cb-btn-primary" autoFocus disabled={Boolean(busy)} onClick={() => void act('run')}>{busy === 'run' ? (resuming ? 'Resuming…' : 'Starting games…') : resuming ? 'Yes, resume campaign' : 'Yes, start games'}</button>
+                        <button className="cb-btn cb-btn-primary" autoFocus disabled={!canStart || Boolean(busy)} aria-describedby={!canStart ? 'start-blockers' : undefined} onClick={() => void act('run')}>{busy === 'run' ? (resuming ? 'Resuming…' : 'Starting games…') : resuming ? 'Yes, resume campaign' : 'Yes, start games'}</button>
                         <button className="cb-btn cb-btn-ghost" disabled={Boolean(busy)} onClick={closeConfirm}>Not yet</button>
                       </div>
                     </div>
@@ -263,23 +264,23 @@ function CellCard({ cell, board, campaignPath, canStart, campaignBusy, onCampaig
   const game = cell.game ?? null
   const actions = (cell.allowed_actions ?? game?.allowed_actions ?? []).filter(a => CELL_ACTIONS.includes(a))
   const number = cell.cell_index + 1
-  const watchHref = jobId ? `/games/${jobId}` : null
+  const watchHref = jobId ? `/games/${encodeURIComponent(jobId)}` : null
   const turn = game?.snapshot?.turn_index
 
   async function act(action: string) {
-    if (lock.current) return
+    if (lock.current || campaignBusy || (action === 'start' && !canStart)) return
     if (action === 'start' && !window.confirm(`Start game ${number} now? Only this game starts; the others stay as they are. It is paid from your existing provider funding.`)) return
     if (action === 'cancel' && !window.confirm(`Cancel game ${number}? It stops for good and can’t be resumed.`)) return
     lock.current = true; setBusy(action); setError('')
     try {
       if (action === 'start') {
-        const campaign = await cloudRequest<CloudCampaign>(`${campaignPath}/cells/${cell.cell_index}/start`, {})
+        const campaign = await cloudRequest<CampaignDetailCards>(`${campaignPath}/cells/${cell.cell_index}/start?view=cards`, {})
         if (Array.isArray(campaign?.cells)) {
           onCampaign(campaign)
           return
         }
       } else if (jobId) {
-        await cloudRequest<CloudJob>(`/jobs/${jobId}/${action}`, {})
+        await cloudRequest<CloudJob>(`/jobs/${encodeURIComponent(jobId)}/${action}`, {})
       }
       onChanged()
     } catch (e) {

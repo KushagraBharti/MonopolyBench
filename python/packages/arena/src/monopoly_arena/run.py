@@ -10,7 +10,7 @@ from monopoly_telemetry import init_run_files
 
 from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient
-from .paths import default_players_config_path, resolve_repo_root, resolve_repo_path
+from .paths import artifact_id, default_players_config_path, resolve_repo_root, resolve_repo_path
 from .player_config import PlayerConfig, build_player_configs
 from .treatment import treatment_fingerprint
 
@@ -53,7 +53,7 @@ async def _run(args: argparse.Namespace) -> int:
     runs_dir = resolve_repo_path(args.runs_dir) if args.runs_dir else resolve_repo_root() / "runs"
     players_path = resolve_repo_path(args.players) if args.players else default_players_config_path()
     players = build_player_configs(requested_players=None, config_path=players_path)
-    run_id = args.run_id or _generate_run_id(
+    run_id = artifact_id(args.run_id) if args.run_id is not None else _generate_run_id(
         args.seed,
         players,
         max_trade_exchanges=args.max_trade_exchanges,
@@ -80,6 +80,8 @@ async def _run(args: argparse.Namespace) -> int:
     run_files.write_snapshot(runner.get_snapshot())
 
     stop_after_decisions = args.stop_after_decisions
+    if stop_after_decisions == 0:
+        runner.request_stop("STOP_AFTER_DECISIONS")
     resolved_count = 0
 
     async def on_decision(entry: dict[str, Any]) -> None:
@@ -95,19 +97,28 @@ async def _run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return count
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m monopoly_arena.run")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--players", type=str, default=None, help="Path to players.json (defaults to API config).")
     parser.add_argument("--runs-dir", type=str, default=None, help="Runs output dir (defaults to repo_root/runs).")
     parser.add_argument("--run-id", type=str, default=None, help="Override run id (default is deterministic).")
-    parser.add_argument("--max-turns", type=int, default=20)
+    parser.add_argument("--max-turns", type=_positive_int, default=20)
     parser.add_argument("--event-delay-s", type=float, default=0.0)
     parser.add_argument("--ts-step-ms", type=int, default=250)
-    parser.add_argument("--max-trade-exchanges", type=int, default=20)
-    parser.add_argument("--max-auction-actions", type=int, default=200)
+    parser.add_argument("--max-trade-exchanges", type=_positive_int, default=20)
+    parser.add_argument("--max-auction-actions", type=_positive_int, default=200)
     parser.add_argument("--stop-after-decisions", type=int, default=None)
     args = parser.parse_args(argv)
+    if args.stop_after_decisions is not None and args.stop_after_decisions < 0:
+        parser.error("--stop-after-decisions must be nonnegative")
     return asyncio.run(_run(args))
 
 

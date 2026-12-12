@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gzip
 import json
 import os
 from pathlib import Path
@@ -9,18 +8,18 @@ import secrets
 import shutil
 import time
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from monopoly_arena.cloud_campaign import freeze, amend, run_config
 from monopoly_arena.campaign_setup import prepare as prepare_campaign, create as create_campaign, readiness
 from monopoly_arena.campaign_controls import pause_campaign, run_campaign, cancel_campaign, start_cell
 from monopoly_arena.budget import BudgetStatus, account_cost, budget_status, campaign_budget_statuses
 from monopoly_arena.cloud_preflight import preflight
-from monopoly_arena.execution_policy import MODELS, MAX_ACTIVE_GAMES, data_root
+from monopoly_arena.execution_policy import MODELS, MAX_ACTIVE_GAMES, data_root, matches_provider_mode, provider_mode
 from monopoly_arena.job_store import JobStore
 from monopoly_telemetry.inventory import file_fingerprint
 from .auth import Auth, COOKIE, SESSION_SECONDS
@@ -28,37 +27,33 @@ from .live import live, LiveHub
 from .cloud_readers import CloudReaders
 from .job_views import allowed_actions, job_card, read_jobs
 from .paths import resolve_repo_root
+from .responses import view_response
 
 
-def _card_page(request: Request, data: dict) -> Response:
-    """Compress only the opt-in, read-only board pages. Never cache a session response."""
-    response = JSONResponse(data, headers={"Vary": "Accept-Encoding"})
-    encodings = request.headers.get("accept-encoding", "").lower().split(",")
-    if len(response.body) > 1024 and any(value.strip() == "gzip" for value in encodings):
-        return Response(gzip.compress(response.body, compresslevel=3, mtime=0), media_type="application/json",
-                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
-    return response
+def _omit_frozen_content(config: dict) -> None:
+    # The canonical preparation was persisted before projecting the response.
+    for entry in (config.get("research_freeze") or {}).values():
+        entry.pop("content", None)
 
 
 class Login(BaseModel):
     password: str
 
 
-class Smoke(BaseModel):
+class GameSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    models: list[str] = Field(default_factory=lambda: list(MODELS))
+    models: list[str] = Field(default_factory=lambda: list(MODELS), min_length=4, max_length=4)
     effort: str = "medium"
-    max_turns: int = Field(default=5, ge=5, le=10)
-    count: int = Field(default=1, ge=1, le=20)
     cost_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
 
 
-class SingleGame(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    models: list[str] = Field(default_factory=lambda: list(MODELS))
-    effort: str = "medium"
+class Smoke(GameSettings):
+    max_turns: int = Field(default=5, ge=5, le=10, strict=True)
+    count: int = Field(default=1, ge=1, le=20, strict=True)
+
+
+class SingleGame(GameSettings):
     max_turns: int | None = Field(default=None, ge=1, le=10000, strict=True)
-    cost_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
 
 
 class Launch(BaseModel):
@@ -68,7 +63,8 @@ class Launch(BaseModel):
 
 
 class Amendment(BaseModel):
-    seeds: list[int]
+    model_config = ConfigDict(extra="forbid")
+    seeds: list[StrictInt]
     reason: str
 
 
@@ -80,7 +76,7 @@ class CampaignSettings(BaseModel):
     cost_budget: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
 
 
-def create_cloud_app(root: Path | None = None) -> FastAPI:
+def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None) -> FastAPI:
     store = JobStore(root or data_root())
     auth = Auth()
     app = FastAPI(title="MonopolyBench cloud", docs_url=None, redoc_url=None, openapi_url=None)
@@ -114,10 +110,6 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         response.delete_cookie(COOKIE, secure=auth.cookie_secure(request), httponly=True, samesite="lax")
         return response
 
-    def mock_demo() -> bool:
-        # Only test mode enforces the loopback-only provider boundary.
-        return os.getenv("MB_DEMO") == "1" and os.getenv("MB_TEST_MODE") == "1"
-
     @app.get("/api/status")
     def status():
         with store.connect() as db:
@@ -128,7 +120,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             workers = db.execute("SELECT count(*) FROM jobs WHERE status='running'").fetchone()[0]
             cost = account_cost(db)
         return {
-            "demo": mock_demo(), "account_stop": state.get("account_stop"), "drain": state.get("drain", False),
+            "demo": provider_mode() == "demo", "account_stop": state.get("account_stop"), "drain": state.get("drain", False),
             "free_disk": shutil.disk_usage(store.root).free, "active_workers": workers, "cost": cost,
             "preflight": state.get("preflight"), "models": MODELS,
         }
@@ -145,8 +137,8 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             page_size=50)
         next_cursor = cursor + 50 if more else None
         if view == "cards":
-            return _card_page(request, {"jobs": [job_card(row) for row in rows], "next_cursor": next_cursor,
-                "workspace": {"demo": mock_demo(), "account_stop": bool(store.state("account_stop"))}})
+            return view_response(request, {"jobs": [job_card(row) for row in rows], "next_cursor": next_cursor,
+                "workspace": {"demo": provider_mode() == "demo", "account_stop": bool(store.state("account_stop"))}})
         return {"jobs": rows, "next_cursor": next_cursor}
 
     @app.get("/api/jobs/{job_id}")
@@ -156,6 +148,20 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             raise KeyError(job_id)
         return result[0]
 
+    def resume_reasons(job: dict, budgets: dict[str, BudgetStatus] | None = None) -> list[str]:
+        config = json.loads(job["config_json"])
+        if "provider_mode" in config and not matches_provider_mode(config["provider_mode"]):
+            return ["The server provider mode differs from the reviewed game."]
+        check = readiness(store, {
+            "status": "paused", "config": {"seeds": [job["seed"]]},
+            "git_sha": job["git_sha"], "image_digest": job["image_digest"],
+        }, require_study=job["campaign_id"] is not None)
+        budget = (budgets or {}).get(job["job_id"]) or budget_status(store, job["job_id"])
+        reasons = check["reasons"]
+        if budget["blocked"]:
+            reasons.append(budget["detail"])
+        return reasons
+
     @app.post("/api/jobs/{job_id}/{action}")
     def control(job_id: str, action: str):
         job = store.job(job_id)
@@ -163,15 +169,11 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             raise HTTPException(409, "Action is not allowed in this state")
         if action == "pause":
             store.pause(job_id, "operator", expected_status=job["status"])
-            store.set_state("individual_start:" + job_id, False)
         elif action == "resume":
-            check = readiness(store, {"status": "paused", "config": {"seeds": [job["seed"]]}, "git_sha": job["git_sha"], "image_digest": job["image_digest"]}, require_study=job["campaign_id"] is not None)
-            budget = budget_status(store, job_id)
-            if not check["can_start"] or budget["blocked"]:
-                raise HTTPException(409, " ".join(check["reasons"]) or budget["detail"])
-            store.resume(job_id)
-            if job["campaign_id"]:
-                store.set_state("individual_start:" + job_id, True)
+            reasons = resume_reasons(job)
+            if reasons:
+                raise HTTPException(409, " ".join(reasons))
+            store.resume(job_id, individual=bool(job["campaign_id"]), expected_reason=job["pause_reason"])
         elif action == "cancel":
             with store.connect() as db:
                 changed = db.execute("UPDATE jobs SET status='cancelled',ended_at=? WHERE job_id=? AND status=?", (time.time(), job_id, job["status"])).rowcount
@@ -199,42 +201,41 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             else:
                 if campaign_id and campaign_id not in budgets:
                     budgets[campaign_id] = campaign_budget_statuses(store, campaign_id)
-                scoped = budgets.get(campaign_id, {})
-                reasons = readiness(store, {"status": "paused", "config": {"seeds": [job["seed"]]}, "git_sha": job["git_sha"], "image_digest": job["image_digest"]},
-                                    require_study=campaign_id is not None, budgets=scoped)["reasons"]
-                budget = scoped.get(job_id) or budget_status(store, job_id)
-                if budget["blocked"] and budget["detail"] not in reasons:
-                    reasons.append(budget["detail"])
+                reasons = resume_reasons(job, budgets.get(campaign_id))
             if reasons:
                 skipped.append({"job_id": job_id, "reasons": reasons})
                 continue
             try:
-                store.resume(job_id)
+                store.resume(job_id, expected_reason=job["pause_reason"])
             except ValueError:
                 waiting.append(job_id)
         store.audit("resume_all", {"waiting_for_worker": waiting, "skipped": [entry["job_id"] for entry in skipped]}, "dashboard")
         return {"ok": True, "waiting_for_worker": waiting, "skipped": skipped}
 
-    def prepare_games(models: list[str], effort: str, max_turns: int | None, count: int, cost_budget: float | None, kind: str, summary: bool):
+    def prepare_games(body: Smoke | SingleGame, kind: str, summary: bool):
         preparation = secrets.token_hex(16)
-        configs = [run_config(secrets.randbits(32), f"{kind}-{preparation}-{i}", models, effort, max_turns) for i in range(count)]
-        if cost_budget is not None:
-            for config in configs:
-                config["cost_budget"] = cost_budget
+        mode = provider_mode()
+        configs = []
+        for i in range(body.count if isinstance(body, Smoke) else 1):
+            config = run_config(secrets.randbits(32), f"{kind}-{preparation}-{i}", body.models, body.effort, body.max_turns)
+            config["provider_mode"] = mode
+            if body.cost_budget is not None:
+                config["cost_budget"] = body.cost_budget
+            configs.append(config)
         result = {"preparation_id": preparation, "kind": kind, "configs": configs, "created_at": time.time(), "cost_estimate": None, "preflight": store.state("preflight")}
         store.set_state("prepare:"+preparation, result)
         if summary:
             return {"preparation_id": preparation, "configs": configs, "created_at": result["created_at"],
-                    "demo": mock_demo()}
+                    "demo": mode == "demo"}
         return result
 
     @app.post("/api/smoke/prepare")
     def prepare(body: Smoke, summary: bool = False):
-        return prepare_games(body.models, body.effort, body.max_turns, body.count, body.cost_budget, "smoke", summary)
+        return prepare_games(body, "smoke", summary)
 
     @app.post("/api/games/prepare")
     def prepare_single(body: SingleGame, summary: bool = False):
-        return prepare_games(body.models, body.effort, body.max_turns, 1, body.cost_budget, "single", summary)
+        return prepare_games(body, "single", summary)
 
     def launch_games(body: Launch, kind: str, summary: bool):
         prepared = store.state("prepare:"+body.preparation_id)
@@ -242,6 +243,8 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             raise HTTPException(404, "Preparation not found")
         if prepared.get("kind", "smoke") != kind:
             raise HTTPException(409, "This preparation belongs to a different run type.")
+        if any(not matches_provider_mode(config.get("provider_mode")) for config in prepared["configs"]):
+            raise HTTPException(409, "The provider mode differs from review. Check the server mode and prepare the game again.")
         from monopoly_arena.worker import build_identity
         identity = build_identity()
         if any(config.get(key) != identity[key] for config in prepared["configs"] for key in ("git_sha", "image_digest")):
@@ -302,12 +305,17 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         return [campaign(campaign_id) for campaign_id in frozen]
 
     @app.post("/api/campaigns/prepare")
-    def campaign_prepare(body: CampaignSettings):
-        return prepare_campaign(store, **body.model_dump())
+    def campaign_prepare(body: CampaignSettings, request: Request, summary: bool = False):
+        prepared = prepare_campaign(store, **body.model_dump())
+        if not summary:
+            return prepared
+        _omit_frozen_content(prepared["config"])
+        return view_response(request, prepared)
 
     @app.post("/api/campaigns/create")
-    def campaign_create(body: Launch):
-        return campaign(create_campaign(store, body.preparation_id, body.idempotency_key))
+    def campaign_create(body: Launch, summary: bool = False):
+        campaign_id = create_campaign(store, body.preparation_id, body.idempotency_key)
+        return {"campaign_id": campaign_id} if summary else campaign(campaign_id)
 
     @app.get("/api/campaigns/{campaign_id}")
     def campaign_page(campaign_id: str, request: Request, view: str = ""):
@@ -316,23 +324,28 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
             return result
         result.pop("config_json", None)
         result.pop("amendments", None)
-        for entry in (result["config"].get("research_freeze") or {}).values():
-            entry.pop("content", None)
+        _omit_frozen_content(result["config"])
         for cell in result["cells"]:
             cell.pop("seat_order_json", None)
             if cell["game"]:
                 cell["game"] = job_card(cell["game"])
-        return _card_page(request, result)
+        return view_response(request, result)
+
+    def campaign_record(campaign_id: str):
+        rows = store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))
+        if rows:
+            return rows[0]
+        path = campaign_file(campaign_id)
+        if not path.exists():
+            raise KeyError(campaign_id)
+        return {"campaign_id": campaign_id, "status": "draft", "config": json.loads(path.read_text()), "cells": []}
 
     def campaign(campaign_id: str):
-        rows = store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))
-        if not rows:
-            path = campaign_file(campaign_id)
-            if not path.exists():
-                raise KeyError(campaign_id)
-            result = {"campaign_id": campaign_id, "status": "draft", "config": json.loads(path.read_text()), "cells": []}
-        else:
-            result = {**rows[0], "config": json.loads(rows[0]["config_json"]), "cells": store.rows("SELECT cells.*,jobs.status AS job_status FROM cells LEFT JOIN jobs ON cells.job_id=jobs.job_id WHERE cells.campaign_id=? ORDER BY cells.execution_rank", (campaign_id,)), "amendments": store.rows("SELECT * FROM campaign_amendments WHERE campaign_id=?", (campaign_id,))}
+        result = campaign_record(campaign_id)
+        if result["status"] != "draft":
+            result["config"] = json.loads(result["config_json"])
+            result["cells"] = store.rows("SELECT * FROM cells WHERE campaign_id=? ORDER BY execution_rank", (campaign_id,))
+            result["amendments"] = store.rows("SELECT * FROM campaign_amendments WHERE campaign_id=?", (campaign_id,))
         result["display_name"] = result["config"].get("study_label") or campaign_id
         games = {}
         ids = tuple(cell["job_id"] for cell in result["cells"] if cell["job_id"])
@@ -343,8 +356,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         for cell in result["cells"]:
             cell["models_by_seat"] = json.loads(cell["seat_order_json"])
             cell["game"] = games[cell["job_id"]] if cell["job_id"] else None
-            if cell["game"]:
-                cell["job_status"] = cell["game"]["status"]
+            cell["job_status"] = cell["game"]["status"] if cell["game"] else None
             cell["allowed_actions"] = cell["game"]["allowed_actions"] if cell["game"] else (["start"] if cell["status"] != "cancelled" and result["status"] not in {"done", "cancelled"} else [])
         budgets = {key: job["budget"] for key, job in games.items()}
         result["readiness"] = readiness(store, result, budgets=budgets)
@@ -353,15 +365,15 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         return result
 
     @app.post("/api/campaigns/{campaign_id}/cells/{cell_index}/start")
-    def campaign_cell_start(campaign_id: str, cell_index: int):
-        current = campaign(campaign_id)
+    def campaign_cell_start(campaign_id: str, cell_index: int, request: Request, view: str = ""):
+        current = campaign_record(campaign_id)
         if current["status"] in {"draft", "done", "cancelled"}:
             raise HTTPException(409, "This campaign cannot start games.")
-        check = readiness(store, {**current, "status": "frozen"})
+        check = readiness(store, current)
         if not check["can_start"]:
             raise HTTPException(409, " ".join(check["reasons"]))
         start_cell(store, campaign_id, cell_index)
-        return campaign(campaign_id)
+        return campaign_page(campaign_id, request, view)
 
     @app.post("/api/campaigns/{campaign_id}/freeze")
     def freeze_campaign(campaign_id: str):
@@ -375,26 +387,25 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         return campaign(campaign_id)
 
     @app.post("/api/campaigns/{campaign_id}/{action}")
-    def campaign_control(campaign_id: str, action: str):
-        current = campaign(campaign_id)
+    def campaign_control(campaign_id: str, action: str, request: Request, view: str = ""):
+        current = campaign_record(campaign_id)
         if action not in {"run", "pause", "cancel"} or current["status"] == "draft":
             if action == "export" and current["status"] != "draft":
                 from monopoly_arena.campaign_export import export_campaign
                 return {"export_id": export_campaign(store, campaign_id)}
             raise HTTPException(409, "Freeze the campaign before running it")
-        if action == "run":
-            check = readiness(store, {**current, "status": "frozen"})
-            if not check["can_start"]:
-                raise HTTPException(409, " ".join(check["reasons"]))
         if current["status"] in {"done", "cancelled"}:
             raise HTTPException(409, "This campaign has finished or was cancelled.")
         if action == "run":
+            check = readiness(store, current)
+            if not check["can_start"]:
+                raise HTTPException(409, " ".join(check["reasons"]))
             run_campaign(store, campaign_id)
         elif action == "pause":
             pause_campaign(store, campaign_id)
         else:
             cancel_campaign(store, campaign_id)
-        return campaign(campaign_id)
+        return campaign_page(campaign_id, request, view)
 
     @app.post("/api/preflight/run")
     async def run_preflight():
@@ -468,14 +479,14 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
                 "recent_jobs": jobs_view, "recent_campaigns": campaigns_view,
                 "recent_exports": export_entries(limit=6),
                 "status": {"active_workers": activity["running"], "account_stop": store.state("account_stop"),
-                           **({"demo": mock_demo()} if view == "cards" else {}),
+                           **({"demo": provider_mode() == "demo"} if view == "cards" else {}),
                            "drain": store.state("drain", False), "free_disk": shutil.disk_usage(store.root).free,
                            "preflight": connection_summary()}}
 
     @app.get("/api/exports/{export_id}/download")
     def download(export_id: str):
         rows = store.rows("SELECT * FROM exports WHERE export_id=?", (export_id,))
-        if not rows:
+        if not rows or not Path(rows[0]["path"]).is_file():
             raise KeyError(export_id)
         store.audit("export_download", {"export_id": export_id})
         return FileResponse(rows[0]["path"], media_type="application/zip", filename=f"{export_id}.zip")
@@ -513,14 +524,14 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
         source = root / path
         if root.is_symlink() or source.is_symlink() or not source.resolve().is_relative_to(root.resolve()):
             raise KeyError(path)
-        if not entry.get("append"):
-            if file_fingerprint(source)["sha256"] != entry["sha256"]:
-                raise ValueError("Committed artifact changed")
-            return FileResponse(source)
-
+        if not source.is_file():
+            raise ValueError("Committed artifact missing")
         end = entry["bytes"]
-        if source.stat().st_size < end:
-            raise ValueError("Committed artifact truncated")
+        actual = file_fingerprint(source, limit=end if entry.get("append") else None)
+        if actual["bytes"] != end or actual["sha256"] != entry["sha256"]:
+            raise ValueError("Committed artifact changed")
+        if not entry.get("append"):
+            return FileResponse(source)
 
         def committed_bytes():
             with source.open("rb") as stream:
@@ -539,6 +550,9 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
     async def websocket(websocket: WebSocket, job_id: str):
         await live(websocket, job_id, store, auth, hub)
 
+    if reads is not None:
+        app.include_router(reads, prefix="/api")
+
     dist = resolve_repo_root() / "frontend" / "dist"
     static = StaticFiles(directory=dist, check_dir=False)
     if (dist / "assets").exists():
@@ -549,7 +563,7 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
     async def frontend(path: str, request: Request):
         if path.startswith("api/") or not (dist / "index.html").exists():
             raise HTTPException(404)
-        if Path(path).suffix in {".png", ".svg", ".ico", ".webmanifest"}:
+        if Path(path).suffix in {".png", ".webp", ".svg", ".ico", ".webmanifest"}:
             # Revalidate unversioned files with the session on every visit.
             response = await static.get_response(path, request.scope)
             response.headers["Cache-Control"] = "private, no-cache"

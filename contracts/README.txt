@@ -1,19 +1,13 @@
-CONTRACTS QUICK COMMANDS
+Run `node contracts/validate-contracts.mjs` from the repository root.
+If the validator needs dependencies, run `npm ci --prefix frontend`.
 
-Run validation (from repo root)
-1) node contracts/validate-contracts.mjs
+The validator compiles all schemas and named definitions. It checks examples,
+board data, taxonomy, research registries, campaigns, frozen records and micro
+fixtures. An example or scenario passing schema checks still needs the engine
+or fixture validator to establish legality.
 
-If validation dependencies are missing, install them with:
-- cd frontend && npm ci
-
-Update workflow (schemas + types stay in sync)
-1) Edit JSON Schemas in contracts/schemas (versioned; update schema_version when you introduce a breaking change).
-2) Update TypeScript types in contracts/ts to mirror the schema changes.
-3) Update or add examples in contracts/examples to cover the new fields or variants.
-4) Re-run validation: node contracts/validate-contracts.mjs
-
-How contracts relate to the system
-- Engine emits state snapshots, decision points, and core game events that must conform to contracts/schemas.
-- Arena reads decision points, selects legal actions, and emits LLM meta events that must also conform.
-- Backend streams events and snapshots to the UI and writes logs; it must not mutate schema fields.
-- Frontend consumes the event and state streams using contracts/ts types for rendering and UI logic.
+When the protocol changes, update versioned schemas, TypeScript declarations,
+examples, producers, readers and the tests that exercise the affected boundary.
+Register new examples in validate-contracts.mjs. Keep historical reports readable.
+Use the engine for game rules and snapshots. Keep scoring and review metadata
+out of model inputs. See docs/artifact_reference.md for saved-file semantics.
