@@ -1,26 +1,21 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useGameStore, type InspectorTab } from '@/state/store';
 import { NeoBadge } from '@/components/ui/NeoPrimitive';
+import { CopyButton } from '@/components/ui/CopyButton';
 import { cn } from '@/components/ui/cn';
 import { LlmIoPanel } from '@/components/panels/LlmIoPanel';
 import { trapTab } from '@/components/ui/focusTrap';
 
-const JsonPane = ({ title, data }: { title: string; data: unknown }) => (
-  <div className="flex flex-col gap-1 h-full min-h-0">
+const JsonPane = ({ title, data }: { title: string; data: unknown }) => {
+  const value = JSON.stringify(data, null, 2);
+  return <div className="flex flex-col gap-1 h-full min-h-0 min-w-0">
     <div className="flex items-center justify-between border-b border-black/15 bg-neo-bg px-2.5 py-1.5">
       <span className="text-[10px] uppercase font-black tracking-wider text-gray-700">{title}</span>
-      <button
-        onClick={() => navigator.clipboard.writeText(JSON.stringify(data, null, 2))}
-        className="text-[9px] font-mono text-gray-400 hover:text-neo-blue uppercase transition-colors"
-      >
-        Copy
-      </button>
+      <CopyButton value={value} label={title} />
     </div>
-    <div className="flex-1 overflow-auto bg-white p-2.5 font-mono text-[10px] brutal-scroll leading-relaxed">
-      <pre className="text-gray-700">{JSON.stringify(data, null, 2)}</pre>
-    </div>
-  </div>
-);
+    <pre className="flex-1 overflow-auto bg-white p-2.5 font-mono text-[10px] text-gray-700 brutal-scroll leading-relaxed">{value}</pre>
+  </div>;
+};
 
 const ToggleSwitch = ({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) => (
   <button
