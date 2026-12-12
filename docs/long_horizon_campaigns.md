@@ -72,17 +72,19 @@ only, do not construct prompts, and do not call OpenRouter.
 
 ## Execute A Campaign Matrix
 
-Campaign execution is explicit. If the config has `dry_run: true`, execution also
-requires `--force-execute`:
+The local command uses the v1 configuration. Use the cloud runner for v2 campaigns.
+Planning is the default. `--dry-run` rejects either execution flag. The example below
+uses models and can spend credits. A dry-run configuration also requires `--force-execute`.
 
 ```powershell
 cd python/packages/arena
 uv run python -m monopoly_arena.long_campaign --config campaigns/monopoly-long-v1-smoke.json --runs-dir runs --execute --force-execute
 ```
 
-For a cheap local smoke execution, select the `baseline_field` roster in a temporary
-campaign config and optionally cap execution with `--max-runs 1`. All-baseline rows
-run without OpenRouter calls and should produce zero prompt artifact files.
+For an offline smoke check, copy the smoke configuration, give it a new `campaign_id`
+and select `baseline_field`. These games create no clients or prompt files. A configured
+`minimum_available_credits` still requires an account check before new work.
+`--max-runs 1` admits one new game. Use zero to check existing results.
 
 Execution writes the planning artifacts above plus:
 
@@ -100,9 +102,16 @@ Each completed run still writes the normal run-level artifacts under
 `runs/<run_id>/`, including events, actions, decisions, snapshots, scorecards, usage,
 cost reports, replay verification, trace findings, failure taxonomy, and review queue.
 
-The campaign runner resumes cells only when the completed artifact set already exists.
-If a run directory exists but is incomplete, the cell is recorded as failed rather than
-appending to partial logs.
+Replanning the same cells leaves published results intact. A change in the executable
+treatment, actors, limits that affect gameplay, or seeds requires a fresh `campaign_id`.
+Keep the original checkout with the run if you need to resume after upgrading.
+Restoring the old checkout and its artifacts requires no data conversion.
+
+Resume checks every prior cell before spending, including cells later in a reshuffled
+schedule. Incomplete directories remain failed. If a recorded run is missing, restore
+it or use a new campaign ID. The default `stop_immediately` policy stops on incomplete
+cost coverage. Only explicit `report_only` disables the budget stop. Billing route
+violations retain the provider receipt and halt even when other failures may continue.
 
 ## Reports
 

@@ -134,6 +134,10 @@ for (const [index, space] of board.spaces.entries()) {
 }
 uniqueIds(check("taxonomy/failure_taxonomy.json", "failure_finding.taxonomy").labels, "label_id");
 const { cohorts } = check("research/monopoly_long_v1_seed_registry.json", examples.research_seed_registry);
+requireIds("long-horizon seed registry", [
+  "smoke", "pilot_random_v1", "easy", "normal", "volatile", "auction_heavy",
+  "trade_heavy", "liquidation_heavy", "publication",
+], new Set(Object.keys(cohorts)));
 const { groups } = check("research/seed_exclusions.json", "research_registry.seedExclusions");
 const reserved = new Set(Object.values(cohorts).flatMap(cohort => cohort.seeds.map(row => row.seed)));
 for (const seed of Object.values(groups).flat()) reserved.add(seed);

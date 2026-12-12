@@ -19,12 +19,14 @@ from .baselines import BASELINE_IDS
 from .batch_artifacts import (
     batch_actual_cost,
     batch_cost_coverage,
+    budget_policy,
     budget_preflight_estimate,
     nonnegative_amount,
     should_stop_for_budget,
 )
+from .decision_resolver import BillingCheck
 from .llm_runner import LlmRunner
-from .openrouter_client import OpenRouterClient, read_openrouter_metadata
+from .openrouter_client import OpenRouterClient, OpenRouterResult, read_openrouter_metadata
 from .paths import artifact_id, resolve_repo_path, resolve_repo_root
 from .player_config import (
     DEFAULT_SYSTEM_PROMPT,
@@ -37,12 +39,13 @@ from .research_registry import (
     EXPECTED_LONG_HORIZON_PLAYERS,
     get_model_roster,
     get_seed_cohort,
-    load_model_roster_registry,
-    load_seed_registry,
     validate_campaign_config,
 )
 from monopoly_telemetry import init_run_files
 from monopoly_telemetry.execution_cost import first_number as _first_number
+from monopoly_telemetry.inventory import file_fingerprint
+from monopoly_telemetry.run_files import read_json_object as _read_json
+from monopoly_telemetry.writer_jsonl import atomic_write_text, decode_json, iter_jsonl_strict, write_jsonl
 
 
 LONG_CAMPAIGN_PROTOCOL_VERSION = "long_horizon_campaign_v1"
@@ -51,7 +54,7 @@ SUPPORTED_SEAT_MODES = {"configured_order", "full", "latin_square", "seeded_rand
 
 
 def load_campaign_config(path: Path | str) -> dict[str, Any]:
-    parsed = json.loads(resolve_repo_path(str(path)).read_text(encoding="utf-8"))
+    parsed = decode_json(resolve_repo_path(str(path)).read_bytes())
     if not isinstance(parsed, dict):
         raise ValueError(f"{path} must contain a JSON object.")
     validate_campaign_config(parsed)
@@ -65,15 +68,14 @@ def build_campaign_plan(
     roster_registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     validate_campaign_config(config)
-    seed_registry = seed_registry if seed_registry is not None else load_seed_registry()
-    roster_registry = (
-        roster_registry if roster_registry is not None else load_model_roster_registry()
-    )
+    if config["campaign_config_version"] != "long_horizon_campaign_config_v1":
+        raise ValueError("The local long_campaign runner requires a v1 configuration. Use the cloud runner for v2.")
+    budget_policy(config)
     seed_cohort = get_seed_cohort(str(config["seed_cohort"]), seed_registry)
     roster_bundle = get_model_roster(
         str(config["model_roster"]),
         roster_registry,
-        include_disabled=bool(config.get("allow_disabled_actors", False)),
+        include_disabled=config.get("allow_disabled_actors") is True,
     )
     actors = _actor_slots(roster_bundle["actors"])
     if len(actors) != EXPECTED_LONG_HORIZON_PLAYERS:
@@ -109,8 +111,47 @@ def write_campaign_plan(
         else resolve_repo_root() / DEFAULT_RUNS_DIR,
         str(config["campaign_id"]),
     )
-    _write_campaign_plan(plan, paths)
+    if not _has_campaign_results(plan, paths):
+        _write_campaign_plan(plan, paths)
     return paths["campaign_dir"]
+
+
+def _has_campaign_results(plan: dict[str, Any], paths: dict[str, Path]) -> bool:
+    """A plan may be regenerated until the first cell starts. Never relabel its evidence."""
+    if not paths["campaign_dir"].exists():
+        return False
+    prior = _list(_read_json(paths["run_matrix"]).get("runs"))
+    root = paths["campaign_dir"].parent.parent
+    published = paths["results"].exists() or paths["run_results"].exists()
+    if not published and not any(
+        (root / artifact_id(row.get("run_id"))).exists() for row in prior
+    ):
+        return False
+
+    def identity(rows):
+        return [(row.get("run_id"), row.get("resume_key")) for row in rows]
+
+    if identity(prior) != identity(plan["run_matrix"]):
+        raise ValueError("Campaign cells differ from existing evidence. Use a new campaign_id.")
+    return True
+
+
+def _check_previous_runs(paths: dict[str, Path], existing: dict[str, Any]) -> None:
+    """An archived or lost run directory is not permission to repeat a paid cell."""
+    if paths["results"].is_file():
+        results = iter_jsonl_strict(paths["results"])
+    else:
+        results = iter(_list(_read_json(paths["run_results"]).get("runs")))
+    for row in results:
+        if row["status"] == "not_runnable" or row["status"].startswith("not_started"):
+            continue
+        saved = existing.get(row["run_id"])
+        if saved is None:
+            raise ValueError(f"Restore missing run {row['run_id']} or use a new campaign_id.")
+        for key in ("campaign_row_started_at_utc", "campaign_row_ended_at_utc"):
+            saved[key] = row.get(key)
+        if saved["status"] == row["status"] == "failed" and row.get("error"):
+            saved["error"] = row["error"]
 
 
 def _write_campaign_plan(plan: dict[str, Any], paths: dict[str, Path]) -> None:
@@ -123,11 +164,9 @@ def _write_campaign_plan(plan: dict[str, Any], paths: dict[str, Path]) -> None:
     _write_json(
         paths["run_matrix"], {"schema_version": "v1", "runs": plan["run_matrix"]}
     )
-    _write_jsonl(paths["run_matrix_jsonl"], plan["run_matrix"])
+    write_jsonl(paths["run_matrix_jsonl"], plan["run_matrix"], sort_keys=True)
     _write_json(paths["execution_manifest"], plan["execution_manifest"])
-    _write_jsonl(
-        paths["execution_manifest_jsonl"], plan["execution_manifest"]["ordered_runs"]
-    )
+    write_jsonl(paths["execution_manifest_jsonl"], plan["execution_manifest"]["ordered_runs"], sort_keys=True)
     _write_json(paths["batch_runner_compatibility"], plan["batch_runner_compatibility"])
     _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
 
@@ -147,8 +186,12 @@ async def run_campaign(
     )
     plan = build_campaign_plan(config)
     paths = campaign_paths(root, str(config["campaign_id"]))
-    _write_campaign_plan(plan, paths)
-    if bool(config.get("dry_run")) and not force_execute:
+    if max_runs is not None and (type(max_runs) is not int or max_runs < 0):
+        raise ValueError("max_runs must be a nonnegative integer")
+    published = _has_campaign_results(plan, paths)
+    if not published:
+        _write_campaign_plan(plan, paths)
+    if config.get("dry_run") and not force_execute:
         result = {
             "schema_version": "v1",
             "campaign_id": config["campaign_id"],
@@ -159,73 +202,84 @@ async def run_campaign(
                 "Dry-run campaign planning does not execute prompts."
             ),
         }
-        _write_json(paths["execution_result"], result)
-        _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
+        if not published:
+            _write_json(paths["execution_result"], result)
+            _write_json(paths["artifact_manifest"], _artifact_manifest(paths))
         return result
 
-    endpoint_snapshot_before, credits_before = await read_openrouter_metadata(openrouter_factory, timestamps=True)
+    # Account for every prior attempt before scheduling, even when execution ranks change.
+    rows = _execution_rows(plan)
+    resume = bool(config.get("resume", True))
+    existing = {}
+    for row in rows:
+        prior = _existing_campaign_result(row, root / row["run_id"], resume)
+        if prior is not None:
+            existing[row["run_id"]] = prior
+    if existing and not resume:
+        raise FileExistsError("This campaign already has runs. Enable resume or use a new campaign_id.")
+    if published:
+        _check_previous_runs(paths, existing)
+
+    def requires_halt(entry: dict[str, Any]) -> bool:
+        return entry["status"] == "failed" and (
+            not config.get("continue_on_failure") or (root / entry["run_id"] / "billing_policy_violation.json").exists()
+        )
+
+    accounted = list(existing.values())
+    failure = next((entry for entry in accounted if requires_halt(entry)), None)
+    stop_reason = (f"campaign_halted_after_failed_run_{failure['run_id']}" if failure
+                   else should_stop_for_budget(config, accounted))
+    pending = [row for row in rows if row["runnable_with_long_runner"] and row["run_id"] not in existing]
+    needs_provider = "minimum_available_credits" in config or any(not _baseline_only(row) for row in pending)
+    metadata = openrouter_factory if pending and needs_provider and not stop_reason and max_runs != 0 else None
+    endpoint_snapshot_before, credits_before = await read_openrouter_metadata(metadata, timestamps=True)
     execution_preflight = _execution_preflight_snapshot(config)
+    if pending and max_runs != 0 and not stop_reason:
+        stop_reason = (_credit_gate_stop_reason(config, credits_before)
+                       or _preflight_gate_stop_reason(config, execution_preflight))
 
     run_entries: list[dict[str, Any]] = []
     executed = 0
-    stop_reason = (
-        _credit_gate_stop_reason(config, credits_before)
-        or _preflight_gate_stop_reason(config, execution_preflight)
-        or should_stop_for_budget(
-            config,
-            run_entries,
-        )
-    )
-    for row in _execution_rows(plan):
-        if stop_reason:
-            run_entries.append(
-                _campaign_result_entry(
-                    row,
-                    status=_not_started_status(stop_reason),
-                    run_dir=root / str(row["run_id"]),
-                    error=stop_reason,
-                )
-            )
-            continue
-        if max_runs is not None and executed >= max_runs:
+    for row in rows:
+        run_id = row["run_id"]
+        if run_id in existing:
+            entry = existing[run_id]
+        elif stop_reason or (max_runs is not None and executed >= max_runs):
             entry = _campaign_result_entry(
                 row,
-                status="not_started_max_runs_limit",
-                run_dir=root / str(row["run_id"]),
+                status=_not_started_status(stop_reason) if stop_reason else "not_started_max_runs_limit",
+                run_dir=root / run_id,
+                error=stop_reason,
             )
-            run_entries.append(entry)
-            continue
-        entry = await _run_campaign_row(
-            row,
-            runs_root=root,
-            openrouter_factory=openrouter_factory,
-            resume=bool(config.get("resume", True)),
-        )
+        else:
+            entry = await _run_campaign_row(
+                row, runs_root=root, openrouter_factory=openrouter_factory, resume=resume,
+            )
+            if entry["status"] != "not_runnable":
+                accounted.append(entry)
+                if entry["status"] != "resumed_completed":
+                    executed += 1
+                stop_reason = should_stop_for_budget(config, accounted)
+                if requires_halt(entry):
+                    stop_reason = f"campaign_halted_after_failed_run_{run_id}"
         run_entries.append(entry)
-        if entry["status"] not in {"resumed_completed", "not_runnable"}:
-            executed += 1
-        budget_stop_reason = should_stop_for_budget(config, run_entries)
-        if budget_stop_reason:
-            stop_reason = budget_stop_reason
-        if entry["status"] == "failed" and not bool(
-            config.get("continue_on_failure", False)
-        ):
-            stop_reason = f"campaign_halted_after_failed_run_{row['run_id']}"
 
-    endpoint_snapshot_after, credits_after = await read_openrouter_metadata(openrouter_factory, timestamps=True)
-
-    _write_campaign_dynamic_artifacts(
-        paths,
-        config,
-        plan,
-        run_entries,
-        stop_reason=stop_reason,
-        endpoint_snapshot_before=endpoint_snapshot_before,
-        endpoint_snapshot_after=endpoint_snapshot_after,
-        credits_before=credits_before,
-        credits_after=credits_after,
-        execution_preflight=execution_preflight,
-    )
+    endpoint_snapshot_after, credits_after = await read_openrouter_metadata(metadata, timestamps=True)
+    # A repeat inspection must not replace the actual observation times, prices or credits.
+    if executed or not published or not paths["run_results"].exists():
+        if published:
+            if existing:
+                endpoint_snapshot_before = _read_json(paths["endpoint_snapshot_before"]) or endpoint_snapshot_before
+                credits_before = _read_json(paths["credits_before"]) or credits_before
+            _write_campaign_plan(plan, paths)
+        _write_campaign_dynamic_artifacts(
+            paths, config, plan, run_entries, stop_reason=stop_reason,
+            endpoint_snapshot_before=endpoint_snapshot_before,
+            endpoint_snapshot_after=endpoint_snapshot_after,
+            credits_before=credits_before,
+            credits_after=credits_after,
+            execution_preflight=execution_preflight,
+        )
     return {
         "schema_version": "v1",
         "campaign_id": config["campaign_id"],
@@ -539,7 +593,7 @@ def _normalized_campaign_config(config: dict[str, Any]) -> dict[str, Any]:
         **config,
         "concurrency": int(config.get("concurrency") or 1),
         "execution_order_seed": config.get("execution_order_seed"),
-        "budget_policy": str(config.get("budget_policy") or "stop_immediately"),
+        "budget_policy": budget_policy(config),
         "resume": bool(config.get("resume", True)),
         "continue_on_failure": bool(config.get("continue_on_failure", False)),
         "replay_after_run": bool(config.get("replay_after_run", True)),
@@ -730,6 +784,23 @@ def _batch_runner_compatibility(
     }
 
 
+def _baseline_only(row: dict[str, Any]) -> bool:
+    return len(row["baseline_strategies"]) == EXPECTED_LONG_HORIZON_PLAYERS
+
+
+def _existing_campaign_result(
+    row: dict[str, Any], run_dir: Path, resume: bool
+) -> dict[str, Any] | None:
+    if not run_dir.exists() or not any(run_dir.iterdir()):
+        return None
+    if resume and _completed_run_exists(run_dir):
+        return _campaign_result_entry(row, status="resumed_completed", run_dir=run_dir)
+    return _campaign_result_entry(
+        row, status="failed", run_dir=run_dir,
+        error="Incomplete artifacts or resume disabled. Archive the run before repeating this cell.",
+    )
+
+
 async def _run_campaign_row(
     row: dict[str, Any],
     *,
@@ -748,40 +819,16 @@ async def _run_campaign_row(
             campaign_row_started_at_utc=campaign_row_started_at_utc,
             campaign_row_ended_at_utc=_utc_now(),
         )
-    if resume and _completed_run_exists(run_dir):
-        return _campaign_result_entry(
-            row,
-            status="resumed_completed",
-            run_dir=run_dir,
-            campaign_row_started_at_utc=campaign_row_started_at_utc,
-            campaign_row_ended_at_utc=_utc_now(),
-        )
-    if run_dir.exists() and not _run_dir_is_empty(run_dir):
-        return _campaign_result_entry(
-            row,
-            status="failed",
-            run_dir=run_dir,
-            error=(
-                "Run directory exists but does not contain a completed artifact set. "
-                "Delete or archive it before rerunning this deterministic cell."
-            ),
-            campaign_row_started_at_utc=campaign_row_started_at_utc,
-            campaign_row_ended_at_utc=_utc_now(),
-        )
+    existing = _existing_campaign_result(row, run_dir, resume)
+    if existing is not None:
+        return existing
 
     try:
         players = _campaign_players(row)
         run_files = init_run_files(runs_root, str(row["run_id"]))
-        openrouter = (
-            openrouter_factory() if callable(openrouter_factory) else openrouter_factory
-        )
-        billing_policies = _campaign_billing_policies(row)
-        if billing_policies:
-            openrouter = _CampaignBillingGuard(
-                delegate=openrouter,
-                policies_by_model=billing_policies,
-                run_dir=run_dir,
-            )
+        openrouter = None
+        if not _baseline_only(row):
+            openrouter = openrouter_factory() if callable(openrouter_factory) else openrouter_factory
         runner = LlmRunner(
             seed=int(row["seed"]),
             players=players,
@@ -802,6 +849,7 @@ async def _run_campaign_row(
                 "batch_run_index": row.get("run_index"),
             },
             baseline_strategies=_dict(row.get("baseline_strategies")),
+            check_billing=_billing_check(row, run_dir),
         )
         run_files.write_snapshot(runner.get_snapshot())
         await runner.run()
@@ -826,127 +874,53 @@ async def _run_campaign_row(
     )
 
 
-class _CampaignBillingGuard:
-    """Fail a campaign cell before an action is applied if billing routing drifts."""
+def _billing_check(row: dict[str, Any], run_dir: Path) -> BillingCheck | None:
+    """Verify the outgoing route and the provider's receipt without wrapping the gateway."""
+    actors = {actor["openrouter_model_id"]: actor for actor in row["actors"] if actor.get("billing_policy")}
+    if not actors:
+        return None
 
-    def __init__(
-        self,
-        *,
-        delegate: Any,
-        policies_by_model: dict[str, dict[str, Any]],
-        run_dir: Path,
-    ) -> None:
-        self._delegate = delegate
-        self._policies_by_model = policies_by_model
-        self._run_dir = run_dir
-
-    async def create_chat_completion(self, **kwargs: Any) -> Any:
-        model_id = str(kwargs.get("model") or "")
-        policy = self._policies_by_model.get(model_id)
-        if policy is None:
-            return await self._delegate.create_chat_completion(**kwargs)
-
-        expected_route = _dict(policy.get("provider_route"))
-        observed_route = _dict(kwargs.get("provider"))
-        if observed_route != expected_route:
-            self._fail(
-                model_id=model_id,
-                policy=policy,
-                request_id=None,
-                violations=["request_provider_route_mismatch"],
-                response=None,
-            )
-
-        result = await self._delegate.create_chat_completion(**kwargs)
-        if not bool(getattr(result, "ok", False)):
-            return result
-
-        response = _dict(getattr(result, "response_json", None))
+    def check(request: dict[str, Any], result: OpenRouterResult | None) -> None:
+        model_id = request["model"]
+        actor = actors.get(model_id)
+        if actor is None:
+            return
+        policy = actor["billing_policy"]
+        response = _dict(result.response_json) if result else {}
         usage = _dict(response.get("usage"))
-        billing_policy = _dict(policy.get("billing_policy"))
-        violations: list[str] = []
-        expected_provider = str(billing_policy.get("expected_provider") or "")
-        if response.get("provider") != expected_provider:
-            violations.append("returned_provider_mismatch")
-        if response.get("model") != model_id:
-            violations.append("returned_model_mismatch")
-        if (
-            billing_policy.get("mode") == "byok_required"
-            and usage.get("is_byok") is not True
-        ):
-            violations.append("required_byok_not_confirmed")
-        if violations:
-            self._fail(
-                model_id=model_id,
-                policy=policy,
-                request_id=getattr(result, "request_id", None),
-                violations=violations,
-                response=response,
-            )
-        return result
+        violations = []
+        if result is None:
+            if _dict(request.get("provider")) != _dict(actor.get("provider")):
+                violations.append("request_provider_route_mismatch")
+        else:
+            if response.get("provider") != policy["expected_provider"]:
+                violations.append("returned_provider_mismatch")
+            if response.get("model") != model_id:
+                violations.append("returned_model_mismatch")
+            if policy["mode"] == "byok_required" and usage.get("is_byok") is not True:
+                violations.append("required_byok_not_confirmed")
+        if not violations:
+            return
 
-    async def get_generation(self, generation_id: str) -> Any:
-        return await self._delegate.get_generation(generation_id)
-
-    async def get_models(self) -> Any:
-        return await self._delegate.get_models()
-
-    async def get_credits(self) -> Any:
-        return await self._delegate.get_credits()
-
-    async def aclose(self) -> None:
-        await self._delegate.aclose()
-
-    def _fail(
-        self,
-        *,
-        model_id: str,
-        policy: dict[str, Any],
-        request_id: str | None,
-        violations: list[str],
-        response: dict[str, Any] | None,
-    ) -> None:
-        response_payload = _dict(response)
-        usage = _dict(response_payload.get("usage"))
-        artifact = {
+        _write_json(run_dir / "billing_policy_violation.json", {
             "schema_version": "v1",
             "billing_policy_violation_version": "campaign_billing_policy_violation_v1",
             "observed_at_utc": _utc_now(),
             "model_requested": model_id,
-            "model_returned": response_payload.get("model"),
-            "provider_returned": response_payload.get("provider"),
-            "request_id": request_id or response_payload.get("id"),
-            "provider_route_required": policy.get("provider_route"),
-            "billing_policy_required": policy.get("billing_policy"),
-            "usage_observed": {
-                "is_byok": usage.get("is_byok"),
-                "cost": usage.get("cost"),
-                "prompt_tokens": usage.get("prompt_tokens"),
-                "completion_tokens": usage.get("completion_tokens"),
-                "total_tokens": usage.get("total_tokens"),
-            },
+            "model_returned": response.get("model"),
+            "provider_returned": response.get("provider"),
+            "request_id": (result.request_id or response.get("id")) if result else None,
+            "provider_route_required": actor.get("provider"),
+            "billing_policy_required": policy,
+            "usage_observed": {key: usage.get(key) for key in (
+                "is_byok", "cost", "prompt_tokens", "completion_tokens", "total_tokens"
+            )},
             "violations": violations,
             "action_applied": False,
-        }
-        _write_json(self._run_dir / "billing_policy_violation.json", artifact)
-        raise RuntimeError(
-            "campaign billing policy violation: " + ", ".join(violations)
-        )
+        })
+        raise RuntimeError("campaign billing policy violation: " + ", ".join(violations))
 
-
-def _campaign_billing_policies(row: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    policies: dict[str, dict[str, Any]] = {}
-    for actor in _list(row.get("actors")):
-        model_id = str(actor.get("openrouter_model_id") or "")
-        billing_policy = _dict(actor.get("billing_policy"))
-        if not model_id or not billing_policy:
-            continue
-        policies[model_id] = {
-            "actor_id": actor.get("actor_id"),
-            "provider_route": actor.get("provider"),
-            "billing_policy": billing_policy,
-        }
-    return policies
+    return check
 
 
 def _campaign_players(row: dict[str, Any]) -> list[PlayerConfig]:
@@ -986,10 +960,6 @@ def _campaign_players(row: dict[str, Any]) -> list[PlayerConfig]:
             f"Campaign rows must define exactly {EXPECTED_LONG_HORIZON_PLAYERS} players."
         )
     return players
-
-
-def _run_dir_is_empty(run_dir: Path) -> bool:
-    return not run_dir.exists() or not any(run_dir.iterdir())
 
 
 def _campaign_result_entry(
@@ -1190,7 +1160,7 @@ def _write_campaign_dynamic_artifacts(
     statistics = _statistics_payload(config, plan, run_entries)
     baseline_comparison = _baseline_comparison_payload(config, run_entries, leaderboard)
 
-    _write_jsonl(paths["results"], run_entries)
+    write_jsonl(paths["results"], run_entries, sort_keys=True)
     _write_csv(paths["results_csv"], _results_csv_rows(run_entries))
     _write_json(paths["run_results"], results)
     _write_json(paths["leaderboard"], leaderboard)
@@ -1226,12 +1196,11 @@ def _write_campaign_dynamic_artifacts(
             ),
         },
     )
-    paths["paper_report"].parent.mkdir(parents=True, exist_ok=True)
-    paths["paper_report"].write_text(
+    atomic_write_text(
+        paths["paper_report"],
         _paper_report_markdown(
             config, plan, run_entries, leaderboard, statistics, baseline_comparison
         ),
-        encoding="utf-8",
     )
     _write_json(
         paths["execution_result"], _execution_result_payload(config, paths, run_entries)
@@ -1632,10 +1601,8 @@ def _artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
             "relative_path": _relative_path(campaign_dir, path),
             "exists": path.exists(),
         }
-        if path.exists() and path.is_file():
-            data = path.read_bytes()
-            entry["bytes"] = len(data)
-            entry["sha256"] = hashlib.sha256(data).hexdigest()
+        if path.is_file():
+            entry.update(file_fingerprint(path))
         artifacts.append(entry)
     return {
         "schema_version": "v1",
@@ -1874,22 +1841,13 @@ def _leaderboard_csv_rows(leaderboard: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not rows:
-        path.write_text("", encoding="utf-8")
-        return
-    fieldnames: list[str] = []
-    for row in rows:
-        for key in row:
-            if key not in fieldnames:
-                fieldnames.append(key)
     buffer = StringIO()
-    writer = csv.DictWriter(
-        buffer, fieldnames=fieldnames, extrasaction="ignore", lineterminator="\n"
-    )
-    writer.writeheader()
-    writer.writerows(rows)
-    path.write_text(buffer.getvalue(), encoding="utf-8")
+    if rows:
+        fields = list(dict.fromkeys(key for row in rows for key in row))
+        writer = csv.DictWriter(buffer, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    atomic_write_text(path, buffer.getvalue())
 
 
 def _paper_report_markdown(
@@ -2268,8 +2226,8 @@ def _execution_preflight_snapshot(config: dict[str, Any]) -> dict[str, Any]:
             "observed_at_utc": _utc_now(),
         }
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        payload = decode_json(raw)
+    except (ValueError, RecursionError) as error:
         return {
             "schema_version": "v1",
             "status": "invalid",
@@ -2416,22 +2374,10 @@ def _fill_missing_ranks(players: list[dict[str, Any]]) -> None:
             player["final_rank"] = index
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def _read_json_value(path: Path) -> Any:
-    if not path.exists():
-        return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        return decode_json(path.read_bytes())
+    except (FileNotFoundError, ValueError, RecursionError):
         return None
 
 
@@ -2502,20 +2448,7 @@ def _prompt_marker(note: str) -> dict[str, str]:
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=True) + "\n",
-        encoding="utf-8",
-    )
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(
-        json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
-        for row in rows
-    )
-    path.write_text(text, encoding="utf-8")
+    atomic_write_text(path, json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n")
 
 
 def _deterministic_int(payload: dict[str, Any]) -> int:
@@ -2583,6 +2516,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Execute at most this many runnable cells; useful for smoke tests.",
     )
     args = parser.parse_args(argv)
+    if args.dry_run and (args.execute or args.force_execute):
+        parser.error("--dry-run cannot be combined with execution flags")
+    if args.force_execute and not args.execute:
+        parser.error("--force-execute requires --execute")
+    if args.max_runs is not None and args.max_runs < 0:
+        parser.error("--max-runs must be nonnegative")
 
     config = load_campaign_config(args.config)
     if args.dry_run:

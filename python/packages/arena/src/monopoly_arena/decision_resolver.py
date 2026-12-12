@@ -30,6 +30,7 @@ from .prompting import (
 
 DecisionLogWriter = Callable[[dict[str, Any]], Awaitable[None]]
 RulesValidator = Callable[[dict[str, Any], dict[str, Any]], list[str]]
+BillingCheck = Callable[[dict[str, Any], OpenRouterResult | None], None]
 
 
 class DecisionStopped(Exception):
@@ -81,12 +82,14 @@ class SharedDecisionResolver:
         prompt_memory: PromptMemory,
         space_key_by_index: dict[int, str],
         rules_validator: RulesValidator | None = None,
+        check_billing: BillingCheck | None = None,
     ) -> None:
         self._openrouter = openrouter
         self._run_files = run_files
         self._prompt_memory = prompt_memory
         self._space_key_by_index = space_key_by_index
         self._rules_validator = rules_validator
+        self._check_billing = check_billing
 
     async def resolve_decision(
         self,
@@ -212,9 +215,14 @@ class SharedDecisionResolver:
                 kwargs["reasoning"] = current_player.reasoning
             if current_player.provider is not None:
                 kwargs["provider"] = current_player.provider
+            if self._check_billing:
+                self._check_billing(kwargs, None)
             started = _now_ms()
             result = await self._call_completion(decision, index, kwargs, response_condition=condition)
             ended = _now_ms()
+            # Enforce the return route after the paid response is durable, before applying any action.
+            if self._check_billing and result.ok:
+                self._check_billing(kwargs, result)
             if not stop_requested or not stop_requested():
                 result = await self._with_generation_metadata(result)
             self._write_quality_artifacts(

@@ -116,9 +116,11 @@ def get_seed_cohort(
     cohort_id: str,
     registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    seed_registry = registry if registry is not None else load_seed_registry()
-    validate_seed_registry(seed_registry)
-    cohorts = _dict(seed_registry.get("cohorts"))
+    if registry is None:
+        registry = load_seed_registry()
+    else:
+        validate_seed_registry(registry)
+    cohorts = _dict(registry.get("cohorts"))
     cohort = cohorts.get(cohort_id)
     if not isinstance(cohort, dict):
         raise KeyError(f"Unknown seed cohort '{cohort_id}'.")
@@ -131,10 +133,12 @@ def get_model_roster(
     *,
     include_disabled: bool = False,
 ) -> dict[str, Any]:
-    roster_registry = registry if registry is not None else load_model_roster_registry()
-    validate_model_roster_registry(roster_registry)
-    rosters = _dict(roster_registry.get("rosters"))
-    actors_by_id = _dict(roster_registry.get("actors"))
+    if registry is None:
+        registry = load_model_roster_registry()
+    else:
+        validate_model_roster_registry(registry)
+    rosters = _dict(registry.get("rosters"))
+    actors_by_id = _dict(registry.get("actors"))
     roster = rosters.get(roster_id)
     if not isinstance(roster, dict):
         raise KeyError(f"Unknown model roster '{roster_id}'.")
@@ -151,7 +155,7 @@ def get_model_roster(
         "roster_id": roster_id,
         "roster": deepcopy(roster),
         "actors": actors,
-        "prompt_pipeline": deepcopy(roster_registry.get("prompt_pipeline")),
+        "prompt_pipeline": deepcopy(registry.get("prompt_pipeline")),
     }
 
 

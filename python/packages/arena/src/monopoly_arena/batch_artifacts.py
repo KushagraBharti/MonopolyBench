@@ -8,13 +8,12 @@ import json
 import math
 import random
 import re
-import sys
 from pathlib import Path
 from statistics import mean, median, stdev
 from typing import Any
 
 from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, usage_calls_jsonl
-from monopoly_telemetry.execution_cost import first_number, token_count
+from monopoly_telemetry.execution_cost import first_number, reported_amount as nonnegative_amount, token_count
 from monopoly_telemetry.inventory import file_fingerprint
 from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import atomic_write_text, read_jsonl_lenient, read_jsonl_strict, write_jsonl
@@ -170,13 +169,6 @@ def batch_paths(runs_root: Path, batch_id: str) -> dict[str, Path]:
     }
 
 
-def nonnegative_amount(value: Any) -> float | None:
-    """Only finite, nonnegative provider amounts can establish available credit or spend."""
-    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
-        return float(value)
-    return None
-
-
 def batch_type_for(config: dict[str, Any]) -> str:
     value = config.get("batch_type", "full_game")
     if not isinstance(value, str) or value not in {"full_game", "micro_suite", "mixed"}:
@@ -207,6 +199,13 @@ def positive_integer(config: dict[str, Any], key: str, default: int) -> int:
     return value
 
 
+def budget_policy(config: dict[str, Any]) -> str:
+    policy = config.get("budget_policy", "stop_immediately")
+    if policy not in ("stop_immediately", "report_only"):
+        raise ValueError("Unknown budget_policy")
+    return policy
+
+
 def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root: Path) -> dict[str, Any]:
     batch_type = batch_type_for(config)
     seeds = config.get("seeds", [])
@@ -222,9 +221,6 @@ def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root:
     cost_budget = nonnegative_amount(config.get("cost_budget", DEFAULT_BATCH_BUDGET))
     if cost_budget is None:
         raise ValueError("cost_budget must be a finite nonnegative number")
-    policy = str(config.get("budget_policy") or "stop_immediately")
-    if policy not in {"stop_immediately", "report_only"}:
-        raise ValueError("Unknown batch budget_policy")
     for key in ("resume", "continue_on_failure"):
         if key in config and not isinstance(config[key], bool):
             raise ValueError(f"{key} must be a boolean")
@@ -243,7 +239,7 @@ def normalized_batch_config(config: dict[str, Any], *, batch_id: str, runs_root:
         "run_artifact_root": str(runs_root),
         "cost_budget": cost_budget,
         "cost_budget_unit": str(config.get("cost_budget_unit") or "usd_openrouter_reported"),
-        "budget_policy": policy,
+        "budget_policy": budget_policy(config),
         "token_budget": token_limit(config),
         "concurrency": positive_integer(config, "concurrency", DEFAULT_BATCH_CONCURRENCY),
         "resume": config.get("resume", True),
@@ -479,7 +475,7 @@ def recorded_cost_stop(budget: float, actual: float, *, complete: bool) -> str |
 
 def should_stop_for_budget(config: dict[str, Any], run_entries: list[dict[str, Any]]) -> str | None:
     token_budget = token_limit(config)
-    if str(config.get("budget_policy") or "stop_immediately") != "stop_immediately":
+    if budget_policy(config) == "report_only":
         return None
     budget = config.get("cost_budget")
     if budget is not None:
@@ -1151,7 +1147,7 @@ def _write_model_cards(
         json_path = model_cards_dir / f"{safe_id}.json"
         markdown_path = model_cards_dir / f"{safe_id}.md"
         _write_json(json_path, card)
-        markdown_path.write_text(_model_card_markdown(card), encoding="utf-8")
+        atomic_write_text(markdown_path, _model_card_markdown(card))
         written.append(
             {
                 "model_id": card["model_id"],
@@ -1568,8 +1564,7 @@ def _list(value: Any) -> list[Any]:
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, separators=(",", ":"), ensure_ascii=True), encoding="utf-8")
+    atomic_write_text(path, json.dumps(payload, separators=(",", ":"), allow_nan=False))
 
 
 def _relative_path(root: Path, path: Path) -> str:

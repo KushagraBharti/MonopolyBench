@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -11,7 +10,6 @@ import pytest
 
 from monopoly_arena import OpenRouterResult
 from monopoly_arena.long_campaign import (
-    _CampaignBillingGuard,
     _credit_gate_stop_reason,
     _preflight_gate_stop_reason,
     build_campaign_plan,
@@ -20,103 +18,72 @@ from monopoly_arena.long_campaign import (
     write_campaign_plan,
 )
 from monopoly_arena.paths import resolve_repo_root
-from monopoly_arena.research_registry import (
-    get_model_roster,
-    get_seed_cohort,
-    load_model_roster_registry,
-    load_seed_registry,
-    validate_seed_registry,
-)
+from monopoly_arena.research_registry import load_seed_registry
 
 
 def _campaign_config() -> dict:
     return load_campaign_config(Path("campaigns/monopoly-long-v1-smoke.json"))
 
 
-def test_seed_registry_validates_required_cohorts() -> None:
-    registry = load_seed_registry()
-    for cohort_id in [
-        "smoke",
-        "pilot_random_v1",
-        "easy",
-        "normal",
-        "volatile",
-        "auction_heavy",
-        "trade_heavy",
-        "liquidation_heavy",
-        "publication",
-    ]:
-        cohort = get_seed_cohort(cohort_id, registry)
-        assert cohort["cohort_id"] == cohort_id
-        assert cohort["seeds"]
-
-
 def test_seed_registry_rejects_duplicate_seeds() -> None:
     registry = load_seed_registry()
-    mutated = deepcopy(registry)
-    smoke_seeds = mutated["cohorts"]["smoke"]["seeds"]
-    smoke_seeds.append(deepcopy(smoke_seeds[0]))
-
+    smoke = registry["cohorts"]["smoke"]["seeds"]
+    smoke.append(smoke[0].copy())
     with pytest.raises(ValueError, match="duplicate seed"):
-        validate_seed_registry(mutated)
+        build_campaign_plan(_campaign_config(), seed_registry=registry)
 
 
-def test_model_roster_registry_validates_and_rejects_disabled_roster_by_default() -> (
-    None
-):
-    registry = load_model_roster_registry()
-    smoke = get_model_roster("smoke", registry)
-    assert len(smoke["actors"]) == 4
-
-    baseline_mix = get_model_roster("baseline_mix", registry)
-    assert any(actor["actor_type"] == "baseline" for actor in baseline_mix["actors"])
-
-    baseline_field = get_model_roster("baseline_field", registry)
-    assert all(actor["actor_type"] == "baseline" for actor in baseline_field["actors"])
-
+def test_disabled_actors_require_opt_in_and_remain_unrunnable() -> None:
+    config = {**_campaign_config(), "model_roster": "frontier"}
     with pytest.raises(ValueError, match="disabled actors"):
-        get_model_roster("frontier", registry)
+        build_campaign_plan(config)
+    plan = build_campaign_plan({**config, "allow_disabled_actors": True})
+    assert all(not row["runnable_with_long_runner"] for row in plan["run_matrix"])
 
-    frontier = get_model_roster("frontier", registry, include_disabled=True)
-    assert any(not actor["enabled"] for actor in frontier["actors"])
+
+def _read(path: Path):
+    return json.loads(path.read_bytes())
 
 
-def test_smoke_campaign_plan_expands_every_seed_and_latin_square_seat() -> None:
+def _rows(path: Path):
+    return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+def _check_inventory(root: Path):
+    manifest = _read(root / "artifact_manifest.json")
+    for entry in manifest["artifacts"]:
+        path = root / entry["relative_path"]
+        assert path.exists() == entry["exists"]
+        if entry["exists"]:
+            data = path.read_bytes()
+            assert (entry["bytes"], entry["sha256"]) == (len(data), hashlib.sha256(data).hexdigest())
+
+
+def test_serialized_plan_reproduces_balanced_rotations_and_schedule(tmp_path: Path) -> None:
     plan = build_campaign_plan(_campaign_config())
-    rows = plan["run_matrix"]
-    assert len(rows) == 8
-    assert plan["campaign_manifest"]["run_count"] == 8
-    assert plan["campaign_manifest"]["prompt_pipeline"]["status"] == "unchanged"
+    root = write_campaign_plan(_campaign_config(), runs_dir=tmp_path)
+    rows = _rows(root / "run_matrix.jsonl")
+    assert rows == _read(root / "run_matrix.json")["runs"] == plan["run_matrix"]
+    assert _read(root / "campaign_manifest.json")["run_count"] == len(rows) == 8
+    assert len({row["run_id"] for row in rows}) == len({row["resume_key"] for row in rows}) == 8
+    for seed in (101, 202):
+        seats: dict[str, list[int]] = {}
+        for row in rows:
+            if row["seed"] == seed:
+                for actor in row["actors"]:
+                    seats.setdefault(actor["roster_actor_ref"], []).append(actor["seat_index"])
+        assert set(seats) == {"gpt_oss_120b_low#0", "gpt_oss_120b_medium#1", "qwen3_coder#2", "gpt_oss_120b_low#3"}
+        assert all(sorted(indices) == [0, 1, 2, 3] for indices in seats.values())
 
-    first_seed_rows = [row for row in rows if row["seed"] == 101]
-    assert len(first_seed_rows) == 4
-    slot_to_seats: dict[str, set[int]] = {}
-    for row in first_seed_rows:
-        for actor in row["actors"]:
-            slot_to_seats.setdefault(actor["roster_actor_ref"], set()).add(
-                actor["seat_index"]
-            )
-    assert set(slot_to_seats) == {
-        "gpt_oss_120b_low#0",
-        "gpt_oss_120b_medium#1",
-        "qwen3_coder#2",
-        "gpt_oss_120b_low#3",
-    }
-    assert all(seats == {0, 1, 2, 3} for seats in slot_to_seats.values())
-
-
-def test_campaign_plan_run_ids_are_deterministic() -> None:
-    first_plan = build_campaign_plan(_campaign_config())
-    second_plan = build_campaign_plan(_campaign_config())
-    first = first_plan["run_matrix"]
-    second = second_plan["run_matrix"]
-    assert [row["run_id"] for row in first] == [row["run_id"] for row in second]
-    assert [row["resume_key"] for row in first] == [row["resume_key"] for row in second]
-    assert first_plan["execution_manifest"] == second_plan["execution_manifest"]
-    ordered = first_plan["execution_manifest"]["ordered_runs"]
-    assert sorted(row["run_index"] for row in ordered) == list(range(len(first)))
-    assert [row["run_index"] for row in ordered] != list(range(len(first)))
-    assert first_plan["execution_manifest"]["concurrency_effective"] == 1
+    schedule = _read(root / "execution_manifest.json")
+    assert schedule == plan["execution_manifest"]
+    assert schedule["concurrency_effective"] == 1
+    ordered = _rows(root / "execution_manifest.jsonl")
+    assert ordered == schedule["ordered_runs"]
+    indices = [row["run_index"] for row in ordered]
+    assert sorted(indices) == list(range(8)) and indices != sorted(indices)
+    assert all(row["prompt_pipeline"]["status"] == "unchanged" for row in rows)
+    _check_inventory(root)
 
 
 def test_frontier_campaign_rows_pin_provider_routes_without_sampling_overrides() -> (
@@ -168,314 +135,134 @@ def test_baseline_mix_campaign_rows_expose_runner_baseline_strategies() -> None:
     }
 
 
-def test_write_campaign_plan_writes_research_artifacts(tmp_path: Path) -> None:
-    campaign_dir = write_campaign_plan(_campaign_config(), runs_dir=tmp_path)
-    expected = {
-        "campaign_config.json",
-        "campaign_manifest.json",
-        "seed_manifest.json",
-        "model_roster.json",
-        "baseline_roster.json",
-        "run_matrix.json",
-        "run_matrix.jsonl",
-        "execution_manifest.json",
-        "execution_manifest.jsonl",
-        "batch_runner_compatibility.json",
-        "artifact_manifest.json",
-    }
-    assert {path.name for path in campaign_dir.iterdir() if path.is_file()} == expected
+class _Account:
+    def __init__(self, available):
+        self.available = available
 
-    matrix_lines = (
-        (campaign_dir / "run_matrix.jsonl").read_text(encoding="utf-8").splitlines()
-    )
-    assert len(matrix_lines) == 8
-    first_row = json.loads(matrix_lines[0])
-    assert first_row["prompt_pipeline"]["status"] == "unchanged"
+    async def create_chat_completion(self, **_kwargs):
+        pytest.fail("A closed campaign gate allowed generation")
 
-    artifact_manifest = json.loads(
-        (campaign_dir / "artifact_manifest.json").read_text(encoding="utf-8")
-    )
-    assert artifact_manifest["prompt_pipeline"]["status"] == "unchanged"
-    existing = {
-        entry["label"] for entry in artifact_manifest["artifacts"] if entry["exists"]
-    }
-    planned = {
-        entry["label"]
-        for entry in artifact_manifest["artifacts"]
-        if not entry["exists"]
-    }
-    assert {
-        "campaign_config",
-        "campaign_manifest",
-        "seed_manifest",
-        "model_roster",
-        "baseline_roster",
-        "run_matrix",
-        "run_matrix_jsonl",
-        "execution_manifest",
-        "execution_manifest_jsonl",
-        "batch_runner_compatibility",
-    }.issubset(existing)
-    assert {
-        "results",
-        "run_results",
-        "leaderboard",
-        "statistics",
-        "paper_report",
-    }.issubset(planned)
+    async def get_models(self):
+        return OpenRouterResult(True, 200, {"data": []}, None, None, "models")
+
+    async def get_credits(self):
+        data = {"total_credits": 200, "total_usage": 200 - self.available}
+        return OpenRouterResult(True, 200, {"data": data}, None, None, "credits")
 
 
-class _NoOpenRouter:
-    async def create_chat_completion(self, *_args: object, **_kwargs: object) -> None:
-        raise AssertionError("all-baseline campaign execution must not call OpenRouter")
-
-    async def aclose(self) -> None:
-        return None
+def _offline():
+    pytest.fail("An offline campaign tried to construct an OpenRouter client")
 
 
-class _LowCreditOpenRouter:
-    generation_call_count = 0
-
-    async def create_chat_completion(self, *_args: object, **_kwargs: object) -> None:
-        type(self).generation_call_count += 1
-        raise AssertionError(
-            "credit-gated campaign must not call a generation endpoint"
-        )
-
-    async def get_models(self) -> OpenRouterResult:
-        return OpenRouterResult(
-            ok=True,
-            status_code=200,
-            response_json={"data": []},
-            error=None,
-            error_type=None,
-            request_id="models-request",
-        )
-
-    async def get_credits(self) -> OpenRouterResult:
-        return OpenRouterResult(
-            ok=True,
-            status_code=200,
-            response_json={
-                "data": {
-                    "total_credits": 100.0,
-                    "total_usage": 90.0,
-                }
-            },
-            error=None,
-            error_type=None,
-            request_id="credits-request",
-        )
-
-    async def aclose(self) -> None:
-        return None
+def _baseline(**overrides):
+    return {**_campaign_config(), "model_roster": "baseline_field", "seat_permutation": "configured_order",
+            "max_turns": 2, "cost_budget": 1, **overrides}
 
 
-class _HighCreditOpenRouter(_LowCreditOpenRouter):
-    async def get_credits(self) -> OpenRouterResult:
-        return OpenRouterResult(
-            ok=True,
-            status_code=200,
-            response_json={
-                "data": {
-                    "total_credits": 100.0,
-                    "total_usage": 0.0,
-                }
-            },
-            error=None,
-            error_type=None,
-            request_id="credits-request",
-        )
+def _execute(root: Path, config: dict, **kwargs):
+    return asyncio.run(run_campaign(config, runs_dir=root, openrouter_factory=_offline, force_execute=True, **kwargs))
 
 
-def test_run_campaign_executes_one_all_baseline_cell_without_prompt_artifacts(
-    tmp_path: Path,
-) -> None:
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-baseline-field-exec-test"
-    config["model_roster"] = "baseline_field"
-    config["seat_permutation"] = "configured_order"
-    config["max_turns"] = 3
-    config["continue_on_failure"] = True
+def test_offline_execution_preserves_evidence_across_planning_and_limited_resume(tmp_path: Path) -> None:
+    config = _baseline()
+    first = _execute(tmp_path, config, max_runs=1)
+    assert first["status_counts"] == {"completed": 1, "not_started_max_runs_limit": 1}
+    root = Path(first["campaign_dir"])
+    original = _rows(root / "results.jsonl")[0]
+    launch = _read(root / "credits_before.json")
+    result = _execute(tmp_path, config, max_runs=1)
+    assert result["status_counts"] == {"completed": 1, "resumed_completed": 1}
+    assert result["actual_cost"] == 0 and result["cost_coverage"] == "complete"
+    entries = _read(root / "run_results.json")["runs"]
+    assert entries[0] == {**original, "status": "resumed_completed"}
+    assert _read(root / "credits_before.json") == launch
+    assert _rows(root / "results.jsonl") == entries
+    for row in entries:
+        assert row["artifact_counts"]["prompts"] == row["usage"]["attempt_count"] == 0
+        assert row["cost_report"]["total_actual_cost"] == 0
+        assert row["cost_report"]["cost_coverage"] == "complete"
+        assert all(player["actor_type"] == "baseline" for player in row["players"])
+    leaders = _read(root / "leaderboard.json")["rows"]
+    assert leaders and all(row["actor_type"] == "baseline" for row in leaders)
+    assert "does not change prompt text" in (root / "paper_report.md").read_text()
+    _check_inventory(root)
 
-    result = asyncio.run(
-        run_campaign(
-            config,
-            runs_dir=tmp_path,
-            openrouter_factory=_NoOpenRouter,
-            max_runs=1,
-            force_execute=True,
-        )
-    )
+    def evidence():
+        return {file.name: file.read_bytes() for file in root.iterdir() if file.is_file()}
 
-    assert result["completed_count"] == 1
-    assert result["failed_count"] == 0
-
-    campaign_dir = Path(result["campaign_dir"])
-    for name in [
-        "results.jsonl",
-        "results.csv",
-        "run_results.json",
-        "leaderboard.json",
-        "leaderboard.csv",
-        "statistics.json",
-        "baseline_comparison.json",
-        "paper_report.md",
-        "execution_result.json",
-        "endpoint_snapshot_before.json",
-        "endpoint_snapshot_after.json",
-        "credits_before.json",
-        "credits_after.json",
-        "execution_preflight_snapshot.json",
-        "budget_report.json",
-    ]:
-        assert (campaign_dir / name).exists()
-
-    run_results = json.loads(
-        (campaign_dir / "run_results.json").read_text(encoding="utf-8")
-    )
-    completed = [
-        entry for entry in run_results["runs"] if entry["status"] == "completed"
-    ]
-    assert len(completed) == 1
-    assert all(player["actor_type"] == "baseline" for player in completed[0]["players"])
-    assert completed[0]["artifact_counts"]["prompts"] == 0
-
-    leaderboard = json.loads(
-        (campaign_dir / "leaderboard.json").read_text(encoding="utf-8")
-    )
-    assert leaderboard["rows"]
-    assert all(row["actor_type"] == "baseline" for row in leaderboard["rows"])
-
-    report = (campaign_dir / "paper_report.md").read_text(encoding="utf-8")
-    assert "Prompt Invariant" in report
-    assert "does not change prompt text" in report
+    original = evidence()
+    dry = asyncio.run(run_campaign(config, runs_dir=tmp_path, openrouter_factory=_offline))
+    assert dry["status"] == "dry_run_only"
+    write_campaign_plan(config, runs_dir=tmp_path)
+    with pytest.raises(ValueError, match="campaign_id"):
+        write_campaign_plan(_baseline(max_turns=3), runs_dir=tmp_path)
+    assert evidence() == original
+    expected = {"resumed_completed": 2}
+    assert _execute(tmp_path, config, max_runs=0)["status_counts"] == expected
+    assert _execute(tmp_path, _baseline(cost_budget=0))["status_counts"] == expected
+    with pytest.raises(FileExistsError, match="resume"):
+        _execute(tmp_path, _baseline(resume=False))
+    archived = tmp_path / entries[0]["run_id"]
+    archived.rename(tmp_path / "moved")
+    with pytest.raises(ValueError, match="missing run"):
+        _execute(tmp_path, config)
+    assert not archived.exists() and evidence() == original
 
 
-def test_e1_pilot_config_fails_closed_with_all_eight_cells_on_low_credit(
-    tmp_path: Path,
-) -> None:
-    config = load_campaign_config(
-        Path("campaigns/monopoly-long-v1-e1-pilot-random-v1.json")
-    )
-    _LowCreditOpenRouter.generation_call_count = 0
+def test_dry_run_cannot_be_overridden_by_execution_flags(tmp_path: Path, monkeypatch) -> None:
+    import monopoly_arena.long_campaign as campaign
 
-    result = asyncio.run(
-        run_campaign(
-            config,
-            runs_dir=tmp_path,
-            openrouter_factory=_LowCreditOpenRouter,
-            force_execute=True,
-        )
-    )
-
-    run_results = json.loads(
-        (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
-    )
-    assert len(run_results["runs"]) == 8
-    assert result["stop_reason"] == "available_credit_10.0_below_required_110.0"
-    assert {entry["status"] for entry in run_results["runs"]} == {
-        "not_started_credit_gate"
-    }
-    assert result["actual_cost"] == 0
-    assert _LowCreditOpenRouter.generation_call_count == 0
+    monkeypatch.setattr(campaign, "run_campaign", lambda *a, **kw: pytest.fail("CLI started execution"))
+    args = ["--config", "campaigns/monopoly-long-v1-smoke.json", "--runs-dir", str(tmp_path)]
+    for flags in (["--dry-run", "--execute", "--force-execute"], ["--execute", "--max-runs", "-1"]):
+        with pytest.raises(SystemExit) as exc:
+            campaign.main([*args, *flags])
+        assert exc.value.code == 2
+    assert not list(tmp_path.iterdir())
 
 
-def test_required_preflight_gate_fails_closed_before_generation(
-    tmp_path: Path,
-) -> None:
-    preflight_path = tmp_path / "preflight.json"
-    preflight_path.write_text(
-        json.dumps(
-            {
-                "schema_version": "v1",
-                "preflight_version": "openrouter_campaign_preflight_v2",
-                "observed_at_utc": "2026-07-29T00:00:00Z",
-                "roster_id": "frontier_medium_4lab",
-                "credits": {
-                    "available_credits": 100.0,
-                },
-                "verdict": {
-                    "all_tool_calls_ready": True,
-                    "all_billing_policies_satisfied": True,
-                    "openai_byok_ready": True,
-                    "all_routes_ready": True,
-                    "paid_pilot_authorized_by_preflight": False,
-                },
-                "provenance": {
-                    "registry_sha256": "not-reached-because-authorization-is-false",
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-preflight-gate-test"
-    config["model_roster"] = "frontier_medium_4lab"
-    config["seat_permutation"] = "configured_order"
-    config["minimum_available_credits"] = 20.0
-    config["execution_preflight_path"] = str(preflight_path)
-    config["maximum_preflight_age_hours"] = 6.0
-    config["require_preflight_authorization"] = True
-    _HighCreditOpenRouter.generation_call_count = 0
-
-    result = asyncio.run(
-        run_campaign(
-            config,
-            runs_dir=tmp_path / "runs",
-            openrouter_factory=_HighCreditOpenRouter,
-            force_execute=True,
-        )
-    )
-
-    run_results = json.loads(
-        (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
-    )
-    assert {entry["status"] for entry in run_results["runs"]} == {
-        "not_started_preflight_gate"
-    }
-    assert result["stop_reason"] == "preflight_gate_not_authorized"
-    assert _HighCreditOpenRouter.generation_call_count == 0
+def _pilot():
+    return load_campaign_config("campaigns/monopoly-long-v1-e1-pilot-random-v1.json")
 
 
-def test_current_authorized_preflight_shape_opens_the_preflight_gate() -> None:
-    registry_path = (
-        resolve_repo_root()
-        / "contracts"
-        / "research"
-        / "monopoly_long_v1_model_rosters.json"
-    )
-    registry_sha256 = hashlib.sha256(registry_path.read_bytes()).hexdigest()
-    config = {
-        "require_preflight_authorization": True,
-        "model_roster": "frontier_medium_4lab",
-        "maximum_preflight_age_hours": 6.0,
-        "minimum_available_credits": 110.0,
-    }
-    snapshot = {
-        "status": "ok",
-        "payload": {
-            "preflight_version": "openrouter_campaign_preflight_v2",
-            "observed_at_utc": datetime.now(timezone.utc).isoformat(),
-            "roster_id": "frontier_medium_4lab",
-            "credits": {
-                "available_credits": 110.0,
-            },
-            "verdict": {
-                "all_tool_calls_ready": True,
-                "all_billing_policies_satisfied": True,
-                "openai_byok_ready": True,
-                "all_routes_ready": True,
-                "paid_pilot_authorized_by_preflight": True,
-            },
-            "provenance": {
-                "registry_sha256": registry_sha256,
-            },
+def _preflight():
+    registry = resolve_repo_root() / "contracts/research/monopoly_long_v1_model_rosters.json"
+    return {
+        "preflight_version": "openrouter_campaign_preflight_v2",
+        "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "roster_id": "frontier_medium_4lab",
+        "credits": {"available_credits": 110.0},
+        "verdict": {
+            "all_tool_calls_ready": True, "all_billing_policies_satisfied": True,
+            "openai_byok_ready": True, "all_routes_ready": True,
+            "paid_pilot_authorized_by_preflight": True,
         },
+        "provenance": {"registry_sha256": hashlib.sha256(registry.read_bytes()).hexdigest()},
     }
 
+
+def test_pilot_stops_before_first_call_on_low_credit_or_missing_authorization(tmp_path):
+    path = tmp_path / "preflight.json"
+    config = {**_pilot(), "execution_preflight_path": str(path)}
+    receipt = _preflight()
+    for credits, status, reason in (
+        (10, "credit", "available_credit_10.0_below_required_110.0"),
+        (110, "preflight", "preflight_gate_not_authorized"),
+    ):
+        receipt["verdict"]["paid_pilot_authorized_by_preflight"] = status == "credit"
+        path.write_text(json.dumps(receipt))
+        result = asyncio.run(run_campaign(config, runs_dir=tmp_path / status,
+                                          openrouter_factory=_Account(credits), force_execute=True))
+        assert result["stop_reason"] == reason and result["actual_cost"] == 0
+        rows = _read(Path(result["campaign_dir"]) / "run_results.json")["runs"]
+        assert len(rows) == 8 and all(row["status"] == f"not_started_{status}_gate" for row in rows)
+
+
+def test_only_current_authorized_receipts_and_valid_accounting_can_open_gate():
+    config = _pilot()
+    payload = _preflight()
+    snapshot = {"status": "ok", "payload": payload}
     assert _preflight_gate_stop_reason(config, snapshot) is None
-    payload = snapshot["payload"]
     for flag in payload["verdict"]:
         payload["verdict"][flag] = "false"
         assert _preflight_gate_stop_reason(config, snapshot)
@@ -488,178 +275,103 @@ def test_current_authorized_preflight_shape_opens_the_preflight_gate() -> None:
             live = {"status": "ok", "data": {"data": credits}}
             assert _credit_gate_stop_reason(config, live) == "credit_gate_accounting_missing_required_110.0"
     payload["credits"]["available_credits"] = 110.0
-    payload["observed_at_utc"] = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    now = datetime.now(timezone.utc)
+    payload["observed_at_utc"] = (now - timedelta(hours=7)).isoformat()
+    assert _preflight_gate_stop_reason(config, snapshot).startswith("preflight_gate_stale")
+    payload["observed_at_utc"] = (now + timedelta(days=1)).isoformat()
     assert _preflight_gate_stop_reason(config, snapshot) == "preflight_gate_timestamp_invalid"
 
 
-class _BillingResponseOpenRouter:
-    def __init__(self, *, is_byok: bool, provider: str = "OpenAI") -> None:
+class _BillingAccount(_Account):
+    def __init__(self, is_byok, *, missing_cost=False):
+        super().__init__(100)
         self.is_byok = is_byok
-        self.provider = provider
+        self.missing_cost = missing_cost
+        self.calls = 0
 
-    async def create_chat_completion(self, **kwargs: object) -> OpenRouterResult:
-        return OpenRouterResult(
-            ok=True,
-            status_code=200,
-            response_json={
-                "id": "generation-test",
-                "model": kwargs["model"],
-                "provider": self.provider,
-                "choices": [],
-                "usage": {"is_byok": self.is_byok, "cost": 0.0},
-            },
-            error=None,
-            error_type=None,
-            request_id="generation-test",
-        )
-
-    async def aclose(self) -> None:
-        return None
-
-
-def _openai_billing_guard(tmp_path: Path, *, is_byok: bool) -> _CampaignBillingGuard:
-    return _CampaignBillingGuard(
-        delegate=_BillingResponseOpenRouter(is_byok=is_byok),
-        policies_by_model={
-            "openai/gpt-5.5": {
-                "actor_id": "openai_gpt_55_medium",
-                "provider_route": {"only": ["openai"], "allow_fallbacks": False},
-                "billing_policy": {
-                    "mode": "byok_required",
-                    "expected_provider": "OpenAI",
-                },
-            }
-        },
-        run_dir=tmp_path,
-    )
+    async def create_chat_completion(self, **request):
+        self.calls += 1
+        assert request["provider"] == {"only": ["openai"], "allow_fallbacks": False}
+        tool = request["tools"][0]["function"]["name"]
+        response = {
+            "id": f"generation-{self.calls}", "model": request["model"], "provider": "OpenAI",
+            "usage": {"is_byok": self.is_byok, "cost": 0.25, "total_tokens": 30,
+                      "cost_details": {"upstream_inference_cost": 0.01}},
+            "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                {"type": "function", "function": {"name": tool,
+                    "arguments": '{"public_message":"","private_thought":"fixture"}'}}
+            ]}}],
+        }
+        if self.missing_cost and self.calls == 2:
+            del response["usage"]["cost"]
+        return OpenRouterResult(True, 200, response, None, None, response["id"])
 
 
-def test_campaign_billing_guard_accepts_confirmed_openai_byok(tmp_path: Path) -> None:
-    guard = _openai_billing_guard(tmp_path, is_byok=True)
-    result = asyncio.run(
-        guard.create_chat_completion(
-            model="openai/gpt-5.5",
-            provider={"only": ["openai"], "allow_fallbacks": False},
-        )
-    )
-    assert result.ok is True
-    assert not (tmp_path / "billing_policy_violation.json").exists()
+def _billing_run(root, account):
+    config = {**_campaign_config(), "model_roster": "frontier_medium_4lab", "max_turns": 1,
+              "seat_permutation": "configured_order", "continue_on_failure": True}
+    result = asyncio.run(run_campaign(config, runs_dir=root, openrouter_factory=account, force_execute=True))
+    rows = _rows(Path(result["campaign_dir"]) / "results.jsonl")
+    return result, Path(rows[0]["run_dir"])
 
 
-def test_campaign_billing_guard_fails_before_action_when_openai_is_not_byok(
-    tmp_path: Path,
-) -> None:
-    guard = _openai_billing_guard(tmp_path, is_byok=False)
-    with pytest.raises(RuntimeError, match="required_byok_not_confirmed"):
-        asyncio.run(
-            guard.create_chat_completion(
-                model="openai/gpt-5.5",
-                provider={"only": ["openai"], "allow_fallbacks": False},
-            )
-        )
-    violation = json.loads(
-        (tmp_path / "billing_policy_violation.json").read_text(encoding="utf-8")
-    )
-    assert violation["action_applied"] is False
-    assert violation["violations"] == ["required_byok_not_confirmed"]
+def test_confirmed_billing_allows_the_requested_move(tmp_path):
+    account = _BillingAccount(True)
+    result, run = _billing_run(tmp_path, account)
+    assert result["completed_count"] == 2 and result["actual_cost"] == 1.04
+    assert account.calls == 4
+    first = _rows(run / "actions.jsonl")[0]
+    assert first["action"]["action"] == "buy_property" and first["decision_meta"]["valid"]
+    assert not (run / "billing_policy_violation.json").exists()
 
 
-def test_zero_budget_preserves_every_planned_cell_as_not_started(
-    tmp_path: Path,
-) -> None:
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-zero-budget-test"
-    config["model_roster"] = "baseline_field"
-    config["seat_permutation"] = "configured_order"
-    config["cost_budget"] = 0
+def test_billing_failure_preserves_the_charge_and_stops_before_action(tmp_path):
+    account = _BillingAccount(False)
+    result, run = _billing_run(tmp_path, account)
+    assert account.calls == 1
+    assert _read(run / "billing_policy_violation.json")["violations"] == ["required_byok_not_confirmed"]
+    assert not (run / "actions.jsonl").exists() or not _rows(run / "actions.jsonl")
+    call, = (run / "calls").glob("*.json")
+    assert _read(call)["status"] == "received"
+    assert result["actual_cost"] == 0.25
+    assert result["status_counts"] == {"failed": 1, "not_started_after_failure": 1}
+    retried, _ = _billing_run(tmp_path, account)
+    assert account.calls == 1 and retried["status_counts"] == result["status_counts"]
 
-    result = asyncio.run(
-        run_campaign(
-            config,
-            runs_dir=tmp_path,
-            openrouter_factory=_NoOpenRouter,
-            force_execute=True,
-        )
-    )
 
-    run_results = json.loads(
-        (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
-    )
-    assert len(run_results["runs"]) == 2
-    assert {entry["status"] for entry in run_results["runs"]} == {
-        "not_started_budget_stop"
-    }
+def test_zero_budget_stops_before_first_cell(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="budget_policy"):
+        _execute(tmp_path, _baseline(budget_policy="stop_immediatly", cost_budget=0))
+    assert not list(tmp_path.iterdir())
+    result = _execute(tmp_path, _baseline(cost_budget=0))
+    assert result["status_counts"] == {"not_started_budget_stop": 2}
     assert result["actual_cost"] == 0
 
 
-@pytest.mark.parametrize("first_status", ["completed", "failed"])
-def test_partial_cost_stops_campaign_even_when_failures_may_continue(tmp_path, monkeypatch, first_status):
-    import monopoly_arena.long_campaign as campaign
-    config = _campaign_config()
-    config.update(campaign_id="partial-cost-stop", model_roster="baseline_field",
-                  seat_permutation="configured_order", cost_budget=50, continue_on_failure=True)
-    original = campaign._run_campaign_row
-    calls = []
-
-    async def partially_reported_run(row, **kwargs):
-        calls.append(row["run_id"])
-        entry = await original(row, **kwargs)
-        entry["status"] = first_status
-        entry["cost_report"] = {"total_actual_cost": None, "known_cost_subtotal": 5.0,
-                                "cost_coverage": "partial_or_missing", "missing_cost_attempt_count": 1}
-        return entry
-
-    monkeypatch.setattr(campaign, "_run_campaign_row", partially_reported_run)
-    result = asyncio.run(run_campaign(config, runs_dir=tmp_path, openrouter_factory=_NoOpenRouter, force_execute=True))
-    assert len(calls) == 1
-    assert result["stop_reason"] == "incomplete_cost_coverage_cannot_verify_remaining_budget"
-    assert result["actual_cost"] is None and result["known_cost_subtotal"] == 5.0
-    report = json.loads((Path(result["campaign_dir"]) / "budget_report.json").read_text())
-    assert report["actual_cost"] is None and report["known_cost_subtotal"] == 5.0
-    rows = json.loads((Path(result["campaign_dir"]) / "run_results.json").read_text())["runs"]
-    assert [row["status"] for row in rows] == [first_status, "not_started_budget_stop"]
-
-
-def test_budgeted_baseline_campaign_executes_every_zero_call_cell(tmp_path):
-    config = _campaign_config()
-    config.update(campaign_id="baseline-zero-cost", model_roster="baseline_field",
-                  seat_permutation="configured_order", cost_budget=1.0)
-    result = asyncio.run(run_campaign(config, runs_dir=tmp_path, openrouter_factory=_NoOpenRouter, force_execute=True))
-    assert result["completed_count"] == 2 and result["stop_reason"] is None
-    assert result["actual_cost"] == 0.0 and result["cost_coverage"] == "complete"
-    rows = json.loads((Path(result["campaign_dir"]) / "run_results.json").read_text())["runs"]
-    for row in rows:
-        assert row["usage"]["attempt_count"] == 0
-        assert row["cost_report"]["total_actual_cost"] == 0.0
-        assert row["cost_report"]["cost_coverage"] == "complete"
-
-
-def test_failure_halt_preserves_later_planned_cells(tmp_path: Path) -> None:
-    config = _campaign_config()
-    config["campaign_id"] = "monopoly-long-v1-failure-ledger-test"
-    config["model_roster"] = "baseline_field"
-    config["seat_permutation"] = "configured_order"
-    config["continue_on_failure"] = False
+def test_incomplete_cell_halts_and_prior_spend_survives_reordering(tmp_path: Path) -> None:
+    config = _baseline()
     plan = build_campaign_plan(config)
-    first = min(plan["run_matrix"], key=lambda row: row["execution_rank"])
-    blocked_run_dir = tmp_path / first["run_id"]
-    blocked_run_dir.mkdir(parents=True)
-    (blocked_run_dir / "incomplete.marker").write_text(
-        "intentional test fixture", encoding="utf-8"
-    )
+    first, last = sorted(plan["run_matrix"], key=lambda row: row["execution_rank"])
+    prior = tmp_path / last["run_id"]
+    prior.mkdir()
+    (prior / "cost_report.json").write_text('{"total_actual_cost":1,"cost_coverage":"complete"}')
+    result = _execute(tmp_path, {**config, "continue_on_failure": True})
+    assert result["actual_cost"] == 1
+    assert result["status_counts"] == {"not_started_budget_stop": 1, "failed": 1}
+    assert not (tmp_path / first["run_id"]).exists()
 
-    result = asyncio.run(
-        run_campaign(
-            config,
-            runs_dir=tmp_path,
-            openrouter_factory=_NoOpenRouter,
-            force_execute=True,
-        )
-    )
+    # With the cost gate open, the incomplete cell itself must still halt new work.
+    result = _execute(tmp_path, {**config, "cost_budget": 10})
+    assert result["status_counts"] == {"failed": 1, "not_started_after_failure": 1}
+    assert not (tmp_path / first["run_id"]).exists()
 
-    run_results = json.loads(
-        (Path(result["campaign_dir"]) / "run_results.json").read_text(encoding="utf-8")
-    )
-    assert len(run_results["runs"]) == 2
-    assert run_results["runs"][0]["status"] == "failed"
-    assert run_results["runs"][1]["status"] == "not_started_after_failure"
+
+def test_incomplete_receipt_stops_new_work_even_if_failures_may_continue(tmp_path):
+    account = _BillingAccount(True, missing_cost=True)
+    result, _ = _billing_run(tmp_path, account)
+    assert account.calls == 2
+    assert result["stop_reason"] == "incomplete_cost_coverage_cannot_verify_remaining_budget"
+    assert result["status_counts"] == {"completed": 1, "not_started_budget_stop": 1}
+    report = _read(Path(result["campaign_dir"]) / "budget_report.json")
+    for totals in (result, report):
+        assert totals["actual_cost"] is None and totals["known_cost_subtotal"] == 0.26
