@@ -27,6 +27,7 @@ from .batch_artifacts import (
 from .decision_resolver import BillingCheck
 from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient, OpenRouterResult, read_openrouter_metadata
+from .ownership import claim_output
 from .paths import artifact_id, resolve_repo_path, resolve_repo_root
 from .player_config import (
     DEFAULT_SYSTEM_PROMPT,
@@ -111,8 +112,9 @@ def write_campaign_plan(
         else resolve_repo_root() / DEFAULT_RUNS_DIR,
         str(config["campaign_id"]),
     )
-    if not _has_campaign_results(plan, paths):
-        _write_campaign_plan(plan, paths)
+    with claim_output(paths["campaign_dir"]):
+        if not _has_campaign_results(plan, paths):
+            _write_campaign_plan(plan, paths)
     return paths["campaign_dir"]
 
 
@@ -188,6 +190,16 @@ async def run_campaign(
     paths = campaign_paths(root, str(config["campaign_id"]))
     if max_runs is not None and (type(max_runs) is not int or max_runs < 0):
         raise ValueError("max_runs must be a nonnegative integer")
+    with claim_output(paths["campaign_dir"]):
+        return await _execute_campaign(
+            config, root, paths, plan, openrouter_factory, max_runs, force_execute,
+        )
+
+
+async def _execute_campaign(
+    config: dict[str, Any], root: Path, paths: dict[str, Path], plan: dict[str, Any],
+    openrouter_factory: Any, max_runs: int | None, force_execute: bool,
+) -> dict[str, Any]:
     published = _has_campaign_results(plan, paths)
     if not published:
         _write_campaign_plan(plan, paths)
@@ -212,7 +224,11 @@ async def run_campaign(
     resume = bool(config.get("resume", True))
     existing = {}
     for row in rows:
-        prior = _existing_campaign_result(row, root / row["run_id"], resume)
+        run_dir = root / row["run_id"]
+        if not run_dir.exists():
+            continue
+        with claim_output(run_dir):
+            prior = _existing_campaign_result(row, run_dir, resume)
         if prior is not None:
             existing[row["run_id"]] = prior
     if existing and not resume:
@@ -252,9 +268,10 @@ async def run_campaign(
                 error=stop_reason,
             )
         else:
-            entry = await _run_campaign_row(
-                row, runs_root=root, openrouter_factory=openrouter_factory, resume=resume,
-            )
+            with claim_output(root / run_id):
+                entry = await _run_campaign_row(
+                    row, runs_root=root, openrouter_factory=openrouter_factory, resume=resume,
+                )
             if entry["status"] != "not_runnable":
                 accounted.append(entry)
                 if entry["status"] != "resumed_completed":

@@ -13,6 +13,7 @@ from fastapi import WebSocket
 
 from monopoly_arena import LlmRunner, OpenRouterClient, PlayerConfig
 from monopoly_arena.ownership import claim_output
+from monopoly_arena.paths import artifact_id
 from monopoly_arena.player_config import DEFAULT_SYSTEM_PROMPT, derive_model_display_name, validate_player_entries
 from monopoly_arena.treatment import local_run_id, treatment_fingerprint
 from monopoly_engine import create_initial_state
@@ -84,6 +85,15 @@ class RunManager:
             raise ValueError("An operator-stopped game cannot be resumed.")
         if _metadata(files.run_dir / "completion.json").get("complete"):
             raise ValueError("Completed runs cannot be recovered as interrupted runs.")
+
+        # Prevent the parent launcher from counting a failure while recovery
+        # is still spending against the same batch or campaign.
+        batch_id = _metadata(files.seat_assignment_path).get("batch_id")
+        if batch_id is not None:
+            for folder in ("batches", "campaigns"):
+                parent = self.saved.root / folder / artifact_id(batch_id)
+                if parent.is_dir():
+                    owner.enter_context(claim_output(parent))
 
         config = _metadata(files.run_config_path)
         if config.get("treatment_fingerprint") != treatment_fingerprint():

@@ -4,7 +4,7 @@ Use the version on each file when comparing runs. Keep original reports with the
 
 ## Full games
 
-Local launches and recovery reserve the run name through finalization. The hidden `.<digest>.lock` beside a game can remain after exit. Only an open lock indicates a writer. Leave it in place, use one launcher version per runs directory and recover cloud jobs on the dashboard. A paused game still owns its files.
+Local launches and recovery reserve names through finalization. A mixed batch reserves both component names before spending. The hidden `.<digest>.lock` beside a game, batch or campaign can remain after exit. Only an active lock indicates a writer. Leave it in place, use one launcher version per runs directory and recover cloud jobs on the dashboard. A paused game still owns its files.
 
 Each game lives in `runs/<run_id>/`. Investigate an unexpected move in this order.
 

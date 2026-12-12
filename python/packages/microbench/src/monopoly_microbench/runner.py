@@ -253,6 +253,8 @@ class MicroBatch:
         self.selected = request.scenario_ids if request.scenario_ids is not None else suite["scenario_ids"]
         if not request.openrouter_model_ids or any(not m.strip() for m in request.openrouter_model_ids):
             raise ValueError("At least one OpenRouter model id is required.")
+        if len(set(request.openrouter_model_ids)) != len(request.openrouter_model_ids):
+            raise ValueError("Duplicate model IDs would repeat the same request.")
         if not self.selected:
             raise ValueError("Select at least one scenario.")
         _system_prompt_for_condition(request.prompt_condition)

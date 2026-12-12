@@ -223,6 +223,12 @@ def test_direct_and_streamed_batches_screen_the_whole_selection_before_submissio
     assert QUARANTINED in events[0][1]["message"]
     empty = _events(client.post("/micro/batches/stream", json={"openrouter_model_ids": [MODEL], "scenario_ids": []}))
     assert empty[0][0] == "error" and "at least one scenario" in empty[0][1]["message"]
+    repeated = client.post("/micro/batches", json={**request, "scenario_ids": [VERMONT, VERMONT]})
+    assert repeated.status_code == 400 and "Duplicate scenario" in repeated.json()["detail"]
+    repeated_models = {"openrouter_model_ids": [MODEL, MODEL], "scenario_ids": [VERMONT]}
+    error, = _events(client.post("/micro/batches/stream", json=repeated_models))
+    assert error[0] == "error" and "Duplicate model" in error[1]["message"]
+    assert not (tmp_path / "runs").exists()
 
 
 @pytest.mark.parametrize(("mode", "disconnect"), [

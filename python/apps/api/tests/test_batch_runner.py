@@ -302,10 +302,24 @@ def test_micro_batch_uses_recorded_spend_before_another_scenario(tmp_path, budge
 
 
 def test_mixed_batch_keeps_full_game_expenses_in_the_shared_cap(tmp_path):
-    client = DeterministicOpenRouter([0.5])
     config = {"batch_type": "mixed", "model_ids": ["test/model"], "scenario_ids": SCENARIOS,
               "cost_budget": 0.5, "seeds": [11], "max_turns": 2, "seat_permutation": " None "}
+
+    class Overlapping(DeterministicOpenRouter):
+        checked = False
+
+        async def get_models(self):
+            if not self.checked:
+                # The full-game part is launching, and no Micro output exists yet.
+                competing = {**config, "batch_type": "micro_suite", "batch_id": "batch-micro-suite"}
+                with pytest.raises(ValueError, match="active writer"):
+                    await run_batch(competing, runs_dir=tmp_path, openrouter_factory=no_client)
+                self.checked = True
+            return OpenRouterResult(True, 200, {"data": []}, None, None, "models")
+
+    client = Overlapping([0.5])
     index = asyncio.run(run_batch(config, runs_dir=tmp_path, openrouter_factory=lambda: client))
+    assert client.checked
     full, micro = [Path(row["run_index_jsonl"]) for row in read_jsonl_strict(index)]
     game, = read_jsonl_strict(full)
     assert game["status"] == "completed"

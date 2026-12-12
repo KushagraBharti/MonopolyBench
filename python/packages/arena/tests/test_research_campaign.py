@@ -251,8 +251,14 @@ def test_pilot_stops_before_first_call_on_low_credit_or_missing_authorization(tm
     ):
         receipt["verdict"]["paid_pilot_authorized_by_preflight"] = status == "credit"
         path.write_text(json.dumps(receipt))
+        class Account(_Account):
+            async def get_credits(self):
+                with pytest.raises(ValueError, match="active writer"):
+                    write_campaign_plan(config, runs_dir=tmp_path / status)
+                return await super().get_credits()
+
         result = asyncio.run(run_campaign(config, runs_dir=tmp_path / status,
-                                          openrouter_factory=_Account(credits), force_execute=True))
+                                          openrouter_factory=Account(credits), force_execute=True))
         assert result["stop_reason"] == reason and result["actual_cost"] == 0
         rows = _read(Path(result["campaign_dir"]) / "run_results.json")["runs"]
         assert len(rows) == 8 and all(row["status"] == f"not_started_{status}_gate" for row in rows)
