@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -12,13 +13,14 @@ from pathlib import Path
 from statistics import mean, median, stdev
 from typing import Any
 
-from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, usage_calls_jsonl
+from monopoly_telemetry import build_experiment_manifest
 from monopoly_telemetry.execution_cost import first_number, reported_amount as nonnegative_amount, token_count
 from monopoly_telemetry.inventory import file_fingerprint
 from monopoly_telemetry.run_files import read_json_object
-from monopoly_telemetry.writer_jsonl import atomic_write_text, read_jsonl_lenient, read_jsonl_strict, write_jsonl
-from monopoly_telemetry.analysis import FAILURE_TAXONOMY_VERSION
+from monopoly_telemetry.writer_jsonl import atomic_write_text, iter_jsonl_strict, read_jsonl_strict, write_jsonl
 
+from .batch_findings import failure_leaderboard
+from .batch_reports import BatchReports
 from .paths import artifact_id
 from .player_config import PlayerConfig
 
@@ -302,41 +304,40 @@ def write_batch_dynamic_artifacts(
     credits_before: dict[str, Any],
     credits_after: dict[str, Any],
     budget_stop_reason: str | None,
+    reports: BatchReports | None = None,
 ) -> None:
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(paths["run_index"], json.dumps({"schema_version": "v1", "runs": run_entries}, separators=(",", ":")))
     write_jsonl(paths["run_index_jsonl"], run_entries)
+    reports = reports or BatchReports()
+    reports.refresh(run_entries)
+    failures = reports.findings.report("failure")
+    traces = reports.findings.report("trace")
     results = [_result_entry(entry) for entry in run_entries]
     write_jsonl(paths["results"], results)
     leaderboard = _leaderboard(run_entries)
-    failures, traces, top_findings = _batch_findings(run_entries)
     model_cards = _write_model_cards(paths["model_cards_dir"], run_entries, leaderboard, failures["models"])
     _write_json(paths["leaderboard"], leaderboard)
     _write_json(paths["scorecard_summary"], _scorecard_summary(run_entries, leaderboard))
     _write_json(paths["category_breakdown"], _category_breakdown(run_entries))
     _write_json(paths["statistical_summary"], _statistical_summary(run_entries))
     _write_json(paths["replay_report"], _batch_replay_report(run_entries))
-    for name in ("trace_summary", "failure_summary"):
-        _write_json(paths[name], _batch_finding_summary(run_entries, name))
+    for name, report in (("trace_summary", traces), ("failure_summary", failures)):
+        summary = {key: value for key, value in report.items() if key != "models"}
+        _write_json(paths[name], {**summary, f"{name}_version": f"batch_{name}_v2"})
     usage = _batch_usage_summary(run_entries)
     _write_json(paths["cost_report"], usage["cost_report"])
     _write_json(paths["token_report"], usage["token_report"])
     _write_json(paths["usage_summary"], usage)
-    review_cost_aggregate = build_review_cost_aggregate(
-        batch_id=str(config.get("batch_id") or "batch"),
-        batch_type=str(config.get("batch_type") or "full_game"),
-        entries=run_entries,
-    )
-    _write_json(paths["review_cost_aggregate"], review_cost_aggregate)
-    write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
+    reports.write_costs(paths, config, run_entries)
     _write_json(paths["model_failure_breakdown"], failures)
-    _write_json(paths["failure_leaderboard"], _failure_leaderboard(failures["models"]))
-    write_jsonl(paths["top_findings"], top_findings)
+    _write_json(paths["failure_leaderboard"], failure_leaderboard(failures))
+    write_jsonl(paths["top_findings"], reports.findings.top)
     _write_json(paths["model_trace_breakdown"], traces)
     _write_json(paths["failure_trace_breakdown"], {
         "schema_version": "v1",
-        "trace_analyzer_version": "batch_failure_trace_breakdown_v1",
+        "breakdown_version": "batch_failure_trace_breakdown_v2",
         "failure_breakdown": failures,
         "trace_breakdown": traces,
     })
@@ -352,7 +353,7 @@ def write_batch_dynamic_artifacts(
     )
     write_jsonl(paths["review_queue"], _batch_review_queue(run_entries))
     _write_json(paths["batch_manifest"], _batch_manifest(config, run_entries, paths, model_cards))
-    _write_json(paths["artifact_manifest"], batch_artifact_manifest(paths))
+    _write_json(paths["artifact_manifest"], batch_artifact_manifest(paths, reports))
 
 
 def build_run_entry(
@@ -849,16 +850,6 @@ def _batch_replay_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _batch_finding_summary(run_entries: list[dict[str, Any]], name: str) -> dict[str, Any]:
-    counts: dict[str, int] = {}
-    for entry in run_entries:
-        by_type = _dict(_dict(entry.get(name)).get("by_finding_type"))
-        for key, value in by_type.items():
-            if isinstance(value, int):
-                counts[key] = counts.get(key, 0) + value
-    return {"schema_version": "v1", f"{name}_version": f"batch_{name}_v1", "by_finding_type": counts}
-
-
 def _batch_cost_report(run_entries: list[dict[str, Any]]) -> dict[str, Any]:
     by_model: dict[str, dict[str, Any]] = {}
     by_run: dict[str, Any] = {}
@@ -1026,61 +1017,6 @@ def _add_token_row(target: dict[str, Any], row: dict[str, Any]) -> None:
             target[key] = int(target.get(key) or 0) + int(value)
 
 
-def _batch_findings(
-    run_entries: list[dict[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    """Read each findings file once for the cards, rankings and review queue."""
-    failures: dict[str, dict[str, Any]] = {}
-    traces: dict[str, dict[str, Any]] = {}
-    rows = []
-    for entry in run_entries:
-        run_dir = Path(str(entry.get("run_dir")))
-        for name, groups, total in (("failure", failures, "total_failures"), ("trace", traces, "total_findings")):
-            for finding in read_jsonl_lenient(run_dir / f"{name}_findings.jsonl"):
-                model_id = str(finding.get("model_id") or "unknown")
-                row = groups.setdefault(model_id, {
-                    "model_id": model_id, total: 0, "by_finding_type": {}, "by_severity": {},
-                })
-                row[total] += 1
-                _increment(row["by_finding_type"], str(finding.get("finding_type") or "unknown"))
-                _increment(row["by_severity"], str(finding.get("severity") or "unknown"))
-                finding.update(batch_run_id=entry.get("run_id"), batch_run_index=entry.get("run_index"))
-                rows.append(finding)
-    severity_order = {"high": 3, "medium": 2, "low": 1}
-    rows.sort(key=lambda row: (
-        severity_order.get(str(row.get("severity") or ""), 0),
-        bool(row.get("human_review_required")),
-        str(row.get("finding_type") or ""),
-    ), reverse=True)
-    failure_report = {
-        "schema_version": "v1",
-        "failure_taxonomy_version": "batch_model_failure_breakdown_v1",
-        "models": sorted(failures.values(), key=lambda row: row["total_failures"], reverse=True),
-    }
-    trace_report = {
-        "schema_version": "v1",
-        "trace_analyzer_version": "batch_model_trace_breakdown_v1",
-        "models": sorted(traces.values(), key=lambda row: row["total_findings"], reverse=True),
-    }
-    return failure_report, trace_report, rows[:200]
-
-
-def _failure_leaderboard(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "failure_taxonomy_version": "failure_leaderboard_v1",
-        "ranking_mode": "fewest_total_failures_then_fewest_high_severity",
-        "rankings": sorted(
-            rows,
-            key=lambda row: (
-                row.get("total_failures") or 0,
-                _dict(row.get("by_severity")).get("high", 0),
-                str(row.get("model_id")),
-            ),
-        ),
-    }
-
-
 def _budget_report(
     config: dict[str, Any],
     run_entries: list[dict[str, Any]],
@@ -1121,18 +1057,18 @@ def _budget_report(
     }
 
 
-def _batch_review_queue(run_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+def _batch_review_queue(run_entries: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     for entry in run_entries:
-        run_dir = Path(str(entry.get("run_dir")))
-        review_path = run_dir / "review_queue.jsonl"
-        for item in read_jsonl_lenient(review_path):
-            item = dict(item)
-            seat_assignment = _dict(entry.get("seat_assignment"))
-            item["batch_id"] = item.get("batch_id") or seat_assignment.get("batch_id")
-            item["run_id"] = item.get("run_id") or entry.get("run_id")
-            rows.append(item)
-    return rows
+        if not entry.get("run_dir"):
+            continue
+        path = Path(entry["run_dir"]) / "review_queue.jsonl"
+        batch = _dict(entry.get("seat_assignment")).get("batch_id")
+        for item in iter_jsonl_strict(path, allow_partial_tail=entry.get("status") == "failed"):
+            if item.get("run_id") and item["run_id"] != entry["run_id"]:
+                raise ValueError(f"{path}: review item belongs to another run")
+            item["batch_id"] = item.get("batch_id") or batch
+            item["run_id"] = entry["run_id"]
+            yield item
 
 
 def _write_model_cards(
@@ -1142,8 +1078,8 @@ def _write_model_cards(
     failures: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     model_cards_dir.mkdir(parents=True, exist_ok=True)
-    counts = {row["model_id"]: row["by_finding_type"] for row in failures}
-    cards = [_model_card(model_id, run_entries, leaderboard, counts.get(model_id, {}))
+    by_model = {row["model_id"]: row for row in failures}
+    cards = [_model_card(model_id, run_entries, leaderboard, by_model.get(model_id, {}))
              for model_id in _model_ids(run_entries)]
     written: list[dict[str, Any]] = []
     for card in cards:
@@ -1163,7 +1099,7 @@ def _write_model_cards(
 
 
 def _model_card(
-    model_id: str, run_entries: list[dict[str, Any]], leaderboard: dict[str, Any], failure_counts: dict[str, int],
+    model_id: str, run_entries: list[dict[str, Any]], leaderboard: dict[str, Any], findings: dict[str, Any],
 ) -> dict[str, Any]:
     player_rows: list[dict[str, Any]] = []
     model_run_entries: list[dict[str, Any]] = []
@@ -1223,7 +1159,8 @@ def _model_card(
         "engine_version": None,
         "contract_version": "v1",
         "scoring_version": next(iter(versions)) if len(versions) == 1 else "mixed",
-        "failure_taxonomy_version": FAILURE_TAXONOMY_VERSION,
+        "failure_taxonomy_version": findings.get("failure_taxonomy_version", "unavailable"),
+        "trace_analyzer_version": findings.get("trace_analyzer_version", "unavailable"),
         "prompt_pipeline": {
             "status": "unchanged",
             "markdown_private_thought_policy": "links_only_no_private_thought_excerpts",
@@ -1293,7 +1230,9 @@ def _model_card(
                 player_rows,
                 ["houses_built", "hotels_built", "mortgages", "unmortgages"],
             ),
-            "failure_taxonomy_counts": failure_counts,
+            "failure_taxonomy_counts": findings.get("by_finding_type", {}),
+            "failure_sources": findings.get("sources", []),
+            "missing_failure_run_ids": findings.get("missing_run_ids", []),
             "reviewed_behavioral_labels": {},
         },
         "representative_runs": {
@@ -1301,7 +1240,7 @@ def _model_card(
             "losing_run": _representative_run(player_rows, model_run_entries, winner=False),
         },
         "caveats": [
-            "Model card is derived from available run and batch artifacts.",
+            "Finding counts describe recorded diagnostics. Compare only like versions and inspect coverage.",
             "Private thoughts are not quoted in markdown by default; inspect replay/review artifacts for full text.",
             "OpenRouter usage fields are null or zero when OpenRouter did not return actual accounting data.",
         ],
@@ -1356,9 +1295,12 @@ def _model_card_markdown(card: dict[str, Any]) -> str:
             f"- Total cost: {usage.get('total_cost')}",
             f"- Cost per decision: {usage.get('cost_per_decision')}",
             "",
-            "## Failure Counts",
+            "## Recorded diagnostics by source version",
             "",
-            json.dumps(behavior.get("failure_taxonomy_counts", {}), indent=2, sort_keys=True),
+            "A failed attempt and a deterministic fallback can describe the same decision.",
+            f"Runs missing evidence: {len(behavior['missing_failure_run_ids'])}.",
+            "",
+            json.dumps(behavior["failure_sources"], indent=2, sort_keys=True),
             "",
             "## Artifact Links",
             "",
@@ -1456,7 +1398,9 @@ def _batch_manifest(
     }
 
 
-def batch_artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
+def batch_artifact_manifest(
+    paths: dict[str, Path], reports: BatchReports | None = None,
+) -> dict[str, Any]:
     artifacts = []
     batch_dir = paths["batch_dir"]
     for label, path in sorted(paths.items()):
@@ -1467,7 +1411,7 @@ def batch_artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
                 if child.is_file():
                     artifacts.append(_artifact_manifest_entry(f"{label}:{child.name}", batch_dir, child))
             continue
-        artifacts.append(_artifact_manifest_entry(label, batch_dir, path))
+        artifacts.append(_artifact_manifest_entry(label, batch_dir, path, reports))
     return {
         "schema_version": "v1",
         "manifest_version": "batch_artifact_manifest_v1",
@@ -1477,7 +1421,9 @@ def batch_artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
     }
 
 
-def _artifact_manifest_entry(label: str, batch_dir: Path, path: Path) -> dict[str, Any]:
+def _artifact_manifest_entry(
+    label: str, batch_dir: Path, path: Path, reports: BatchReports | None = None,
+) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "label": label,
         "path": str(path),
@@ -1485,7 +1431,7 @@ def _artifact_manifest_entry(label: str, batch_dir: Path, path: Path) -> dict[st
         "exists": path.is_file(),
     }
     if entry["exists"]:
-        entry.update(file_fingerprint(path))
+        entry.update(reports.fingerprint(path) if reports else file_fingerprint(path))
     return entry
 
 
@@ -1528,10 +1474,6 @@ def _distribution(values: list[Any]) -> dict[str, int]:
             key = str(int(value))
             counts[key] = counts.get(key, 0) + 1
     return counts
-
-
-def _increment(mapping: dict[str, int], key: str) -> None:
-    mapping[key] = mapping.get(key, 0) + 1
 
 
 def _add_cost_for_model(row: dict[str, Any], entry: dict[str, Any], model_id: str) -> None:

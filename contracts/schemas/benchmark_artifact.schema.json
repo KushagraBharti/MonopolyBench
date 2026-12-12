@@ -175,8 +175,13 @@
         "required": ["missing_usage_ledger_count", "by_model", "by_run", "by_player", "by_decision_type", "by_turn"],
         "properties": {
           "missing_usage_ledger_count": { "$ref": "#/$defs/count" },
+          "missing_decision_ledger_count": { "$ref": "#/$defs/count" },
+          "review_metrics_version": { "const": "review_metrics_v2" },
+          "eligible_review_items": { "$ref": "#/$defs/count" },
+          "omitted_review_items": { "$ref": "#/$defs/count" },
           "totals": { "$ref": "#/$defs/costTotals" },
           "by_model": { "$ref": "#/$defs/costGroups" },
+          "by_participant": { "$ref": "#/$defs/costGroups" },
           "by_run": { "$ref": "#/$defs/costGroups" },
           "by_player": { "$ref": "#/$defs/costGroups" },
           "by_decision_type": { "$ref": "#/$defs/costGroups" },
@@ -559,6 +564,8 @@
         "model_id": { "type": "string" },
         "benchmark_version": { "type": "string" },
         "scoring_version": { "type": ["string", "null"] },
+        "failure_taxonomy_version": { "type": "string" },
+        "trace_analyzer_version": { "type": "string" },
         "decisions": {
           "type": "object",
           "properties": {
@@ -570,7 +577,26 @@
         "prompt_pipeline": { "$ref": "research_registry.schema.json#/$defs/promptPipelineMarker" },
         "usage": { "type": "object", "additionalProperties": true },
         "performance": { "type": "object", "additionalProperties": true },
-        "behavior": { "type": "object", "properties": { "failure_taxonomy_counts": { "$ref": "#/$defs/counts" } } },
+        "behavior": {
+          "type": "object",
+          "properties": {
+            "failure_taxonomy_counts": { "$ref": "#/$defs/counts" },
+            "missing_failure_run_ids": { "type": "array", "items": { "type": "string" } },
+            "failure_sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["failure_taxonomy_version", "trace_analyzer_version", "run_count", "by_finding_type"],
+                "properties": {
+                  "failure_taxonomy_version": { "type": "string" },
+                  "trace_analyzer_version": { "type": "string" },
+                  "run_count": { "type": "integer", "minimum": 1 },
+                  "by_finding_type": { "$ref": "#/$defs/counts" }
+                }
+              }
+            }
+          }
+        },
         "failures": { "type": "object", "additionalProperties": true }
       }
     }

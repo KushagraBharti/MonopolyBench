@@ -1,6 +1,7 @@
 {
   "schema_version": "v1",
   "review_cost_aggregate_version": "review_cost_aggregate_v2",
+  "review_metrics_version": "review_metrics_v2",
   "batch_id": "batch-example",
   "batch_type": "full_game",
   "source": "openrouter_actuals_only",
@@ -9,7 +10,16 @@
   "call_count": 2,
   "decision_count": 1,
   "missing_usage_ledger_count": 1,
-  "totals": { "cost": null, "known_cost_subtotal": 0.01, "missing_cost_attempt_count": 1 },
+  "missing_decision_ledger_count": 1,
+  "eligible_review_items": 3,
+  "omitted_review_items": 0,
+  "totals": {
+    "cost": null, "known_cost_subtotal": 0.01, "missing_cost_attempt_count": 1,
+    "retry_call_count": 1, "retry_decision_count": 1, "calls_on_retried_decisions": 2,
+    "fallback_call_count": 0, "fallback_decision_count": 0, "calls_on_fallback_decisions": 0,
+    "total_tokens": null, "known_subtotals": { "total_tokens": 43 }, "missing_by_field": { "total_tokens": 1 }
+  },
+  "by_participant": { "test/model": { "cost": null, "known_cost_subtotal": 0.01, "missing_cost_attempt_count": 1, "count": 2 } },
   "by_model": { "test/model": { "cost": null, "known_cost_subtotal": 0.01, "missing_cost_attempt_count": 1, "count": 2 } },
   "by_run": { "run-example": { "cost": null, "known_cost_subtotal": 0.01, "missing_cost_attempt_count": 1, "count": 2 } },
   "by_player": { "p1": { "cost": null, "known_cost_subtotal": 0.01, "missing_cost_attempt_count": 1, "count": 2 } },

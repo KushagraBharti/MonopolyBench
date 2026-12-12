@@ -4,7 +4,7 @@ import json
 import math
 import os
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -48,18 +48,18 @@ def fsync_directory(path: Path) -> None:
 
 
 def atomic_write(path: Path, data: bytes) -> None:
-    _atomic_write_chunks(path, (data,))
+    atomic_write_chunks(path, (data,))
 
 
 def write_jsonl(path: Path, rows: Iterable[dict[str, Any]], *, sort_keys: bool = False) -> None:
     """Replace a derived report as a unit. Use append_jsonl for live journals."""
-    _atomic_write_chunks(path, (
+    atomic_write_chunks(path, (
         (encode_json(row, sort_keys=sort_keys) + "\n").encode()
         for row in rows
     ))
 
 
-def _atomic_write_chunks(path: Path, chunks: Iterable[bytes]) -> None:
+def atomic_write_chunks(path: Path, chunks: Iterable[bytes]) -> None:
     missing = []
     parent = path.parent
     while not parent.exists():
@@ -85,7 +85,9 @@ def read_jsonl_strict(path: Path, *, allow_partial_tail: bool = False) -> list[d
     return list(iter_jsonl_strict(path, allow_partial_tail=allow_partial_tail))
 
 
-def iter_jsonl_strict(path: Path, *, allow_partial_tail: bool = False) -> Iterator[dict[str, Any]]:
+def iter_jsonl_strict(
+    path: Path, *, allow_partial_tail: bool = False, observe_bytes: Callable[[bytes], None] | None = None
+) -> Iterator[dict[str, Any]]:
     """Parse every complete row strictly. Readers that can race an in-progress append
     may ignore an unterminated final fragment; recovery must not."""
     if not path.exists():
@@ -102,6 +104,8 @@ def iter_jsonl_strict(path: Path, *, allow_partial_tail: bool = False) -> Iterat
                 raise ValueError(f"{path}:{index}: malformed JSON") from exc
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{index}: expected object")
+            if observe_bytes is not None:
+                observe_bytes(line)
             yield row
 
 

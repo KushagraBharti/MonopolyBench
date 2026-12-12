@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from .execution_cost import call_cost, generation_id_from_response, reported_amount, token_count
@@ -141,6 +142,29 @@ def _attempt_usage_rows(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]
     return rows
 
 
+def checked_attempts(
+    rows: Iterable[dict[str, Any]], run_id: str, *, call_ids: set[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Physical call IDs are unique. Only resolved calls occupy an attempt index."""
+    seen = call_ids if call_ids is not None else set()
+    stages: dict[str, int] = {}
+    for line, row in enumerate(rows, 1):
+        key, n = row.get("decision_id"), row.get("attempt_index")
+        call_id, linked = row.get("call_id"), row.get("applied", True)
+        if (row.get("run_id") != run_id or not isinstance(key, str) or not key or type(n) is not int or n < 0
+                or type(linked) is not bool or (not linked and not call_id)
+                or any(type(row[k]) is not bool for k in ("retry_used", "fallback_used", "fallback_model_used") if k in row)
+                or (call_id is not None and (not isinstance(call_id, str) or not call_id or call_id in seen))):
+            raise ValueError(f"{run_id}: invalid or repeated usage call on line {line}")
+        if call_id is not None:
+            seen.add(call_id)
+        if linked:
+            if stages.get(key, 0) != n:
+                raise ValueError(f"{key}: missing or repeated resolved attempt {n}")
+            stages[key] = n + 1
+        yield row
+
+
 def _decision_usage_rows(attempt_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in attempt_rows:
@@ -209,22 +233,35 @@ def _participant(row: dict[str, Any]) -> str:
     return str(row.get("participant_model_id") or row.get("openrouter_model_id") or "unknown")
 
 
-def cost_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Only an empty ledger or a price for every call establishes the full cost."""
-    subtotal = 0.0
-    missing = 0
-    for row in rows:
-        value = reported_amount(row.get("cost"))
+class Charges:
+    """Accumulate in request order. Round only when publishing a snapshot."""
+
+    def __init__(self) -> None:
+        self.subtotal = 0.0
+        self.missing = 0
+
+    def add(self, raw: Any) -> None:
+        value = reported_amount(raw)
         if value is None:
-            missing += 1
+            self.missing += 1
         else:
-            subtotal += value
-    subtotal = round(subtotal, 10)
-    return {
-        "cost": None if missing else subtotal,
-        "known_cost_subtotal": subtotal,
-        "missing_cost_attempt_count": missing,
-    }
+            self.subtotal += value
+
+    def totals(self) -> dict[str, Any]:
+        subtotal = round(self.subtotal, 10)
+        return {
+            "cost": None if self.missing else subtotal,
+            "known_cost_subtotal": subtotal,
+            "missing_cost_attempt_count": self.missing,
+        }
+
+
+def cost_totals(rows: list[dict[str, Any]], *, field: str = "cost") -> dict[str, Any]:
+    """Only an empty ledger or a price for every call establishes the full cost."""
+    charges = Charges()
+    for row in rows:
+        charges.add(row.get(field))
+    return charges.totals()
 
 
 def _usage_groups(
