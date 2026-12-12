@@ -36,7 +36,8 @@ class OpenRouterClient:
     ) -> None:
         self._api_key = api_key or os.getenv("OPENROUTER_API_KEY")
         self._base_url = base_url.rstrip("/")
-        if os.getenv("MB_TEST_MODE") == "1":
+        test_mode = os.getenv("MB_TEST_MODE") == "1"
+        if test_mode:
             from urllib.parse import urlparse
             if urlparse(self._base_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
                 raise ValueError("Test mode refuses non-loopback OpenRouter hosts")
@@ -45,7 +46,8 @@ class OpenRouterClient:
         self._max_retries = max_retries
         self._extra_headers = extra_headers or {}
         self._stream_callback = stream_callback
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(self._timeout_s))
+        # A host-level HTTP_PROXY must never receive a loopback demo request.
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(self._timeout_s), trust_env=not test_mode)
         self._rng = random.Random(0)
 
     def _backoff_delay(self, attempt: int) -> float:

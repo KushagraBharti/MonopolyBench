@@ -411,6 +411,17 @@ def test_production_shaped_preflight_against_mock(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     store, _, _ = setup_job(tmp_path, monkeypatch)
     use_transport(monkeypatch, httpx.ASGITransport(app=module.app))
+    monkeypatch.setenv("MB_TEST_MODE", "0")
+    real = OpenRouterClient()
+    assert real._client.trust_env
+    asyncio.run(real.aclose())
+    monkeypatch.setenv("MB_TEST_MODE", "1")
+    monkeypatch.setenv("MB_OPENROUTER_BASE_URL", "http://127.0.0.1:8765/api/v1")
+    with pytest.raises(ValueError, match="non-loopback"):
+        OpenRouterClient()
+    local = OpenRouterClient(base_url="http://127.0.0.1:8765/api/v1")
+    assert not local._client.trust_env
+    asyncio.run(local.aclose())
     report = asyncio.run(preflight(store))
     assert report["passed"], report.get("error")
 
