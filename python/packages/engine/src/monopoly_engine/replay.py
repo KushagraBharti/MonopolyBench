@@ -43,7 +43,6 @@ def replay_actions(
     max_auction_actions: int = 200,
     assert_decision_ids: bool = True,
 ) -> list[dict[str, Any]]:
-    action_entries = list(actions)
     engine = Engine(
         seed=seed,
         players=players,
@@ -57,9 +56,8 @@ def replay_actions(
     events: list[dict[str, Any]] = []
 
     max_auto_steps = UNCAPPED_MAX_AUTO_STEPS if max_turns is None else max(1, max_turns + len(players) + 1)
-    for entry in action_entries:
-        _, new_events, decision, _ = engine.advance_until_decision(max_steps=max_auto_steps)
-        events.extend(new_events)
+    for entry in actions:
+        decision = engine._advance(events, max_auto_steps)
         if decision is None:
             if engine.is_game_over():
                 raise ValueError("Extra action after terminal game state.")
@@ -72,12 +70,10 @@ def replay_actions(
         if not isinstance(action_payload, dict):
             raise ValueError("Invalid action payload for replay.")
         decision_meta = entry.get("decision_meta") if isinstance(entry.get("decision_meta"), dict) else None
-        _, action_events, _, _ = engine.apply_action(action_payload, decision_meta=decision_meta)
-        events.extend(action_events)
+        engine._apply_action(action_payload, events, decision_meta=decision_meta)
 
     if not engine.is_game_over():
-        _, tail_events, _, _ = engine.advance_until_decision(max_steps=max_auto_steps)
-        events.extend(tail_events)
+        engine._advance(events, max_auto_steps)
 
     return events
 
