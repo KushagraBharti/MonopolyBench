@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZipFile
 
 from ..portfolios import BOARD
 from . import collect, design as sampling, ledger, review, usage
@@ -18,6 +18,7 @@ from .oracle import witnesses
 from .prepare import encode, private_root, publish
 from .references import REFERENCES, controls
 from .statistics import aggregate
+from .traces import GROUPS, export, extract, member
 
 
 @contextmanager
@@ -214,11 +215,6 @@ def package(stage, design, plan, result):
            "phase": result["phase"], "primary": aliases[result["primary"]], "models": models,
            "cases": design["cases"], "schedule": design["schedule"], "counts": counts}
 
-    def member(filename):
-        info = ZipInfo(filename)
-        info.compress_type = ZIP_DEFLATED
-        return info
-
     path = stage / "review.zip"
     with ZipFile(path, "x") as z:
         z.writestr(member("board.json"), BOARD.read_bytes())
@@ -278,71 +274,27 @@ def report(folder, expected, *, check=False):
     return manifest
 
 
-def extract(folder, expected, name, slot, destination):
-    """Expand exactly one trajectory for manual inspection, with the supplied prior pledge."""
-    folder, destination = private_root(folder), private_root(destination)
-    require(not destination.exists(), "Trace destination already exists")
-    design, plan, identity = collect.load(folder)
-    path = folder / "collection/ledger.sqlite"
-    selected = []
-
-    def capture(index, cell, route, position, records, stop, replay):
-        if name == route["name"] and slot == index:
-            selected.append((position, records, cell, replay))
-
-    with ledger.locked(path, identity) as db:
-        require(ledger.is_closed(db) and collect.checksum(path) == expected, "Unsealed or changed ledger")
-        collect.walk(db, design, plan, observe=capture)
-    require(len(selected) == 1, "Unknown route or slot")
-    position, records, cell, replay = selected[0]
-    require(records, "No attempt for slot")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent) as tmp:
-        stage = Path(tmp)
-        (stage / "state").mkdir()
-        (stage / "prompts").mkdir()
-        publish(stage / "state/opening.json", position.opening_snapshot)
-        events, actions, decisions = list(position.opening_events), [], []
-        for i, move in enumerate(position.transitions):
-            d, changes = move["decision"], move["events"]
-            decisions.append(d)
-            actions.append({"decision_id": d["decision_id"], "source": "prior" if i == 0 else "respondent",
-                            "action": move["action"], "first_seq": changes[0]["seq"], "last_seq": changes[-1]["seq"]})
-            events.extend(changes)
-            publish(stage / "state" / (d["decision_id"] + ".after.json"), move["after"])
-        if position.pending:
-            decisions.append(position.pending)
-        for row, body, raw, result in records:
-            prefix = row["decision"] + ".attempt-0"
-            (stage / "prompts" / (prefix + ".request.json")).write_bytes(body)
-            if row["code"]:
-                (stage / "prompts" / (prefix + ".response.bin")).write_bytes(raw)
-            publish(stage / "prompts" / (prefix + ".meta.json"), usage.step_record(row, body, raw, result))
-        for stem, rows in (("events", events), ("decisions", decisions), ("actions", actions)):
-            (stage / f"{stem}.jsonl").write_bytes(b"".join(encode(r) + b"\n" for r in rows))
-        publish(stage / "manifest.json", {"ledger_sha256": expected, "plan_sha256": identity,
-                "slot": slot, "route": name, "cell": cell, "position": position.case,
-                "pending_decision_id": position.pending["decision_id"] if position.pending else None,
-                "replay_sha256": replay.hex(),
-                "files": {p.relative_to(stage).as_posix(): collect.checksum(p)
-                          for p in sorted(stage.rglob("*")) if p.is_file()}})
-        stage.rename(destination)
-
-
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     subs = cli.add_subparsers(dest="mode", required=True)
-    for action in ("grade", "verify", "extract"):
+    for action in ("grade", "verify", "extract", "pack"):
         cmd = subs.add_parser(action)
         cmd.add_argument("folder", type=Path)
         cmd.add_argument("--ledger-sha256", required=True)
+        if action in ("extract", "pack"):
+            cmd.add_argument("--out", required=True, type=Path)
         if action == "extract":
             cmd.add_argument("--route", required=True)
             cmd.add_argument("--slot", required=True, type=int)
-            cmd.add_argument("--out", required=True, type=Path)
+        if action == "pack":
+            cmd.add_argument("--report-sha256", required=True)
+            cmd.add_argument("--group", action="append", choices=GROUPS, help="Repeat to include several groups")
     args = cli.parse_args()
     if args.mode == "extract":
         extract(args.folder, args.ledger_sha256, args.route, args.slot, args.out)
+    elif args.mode == "pack":
+        print(json.dumps(export(args.folder, args.ledger_sha256, args.out, report_sha=args.report_sha256,
+                                groups=args.group or GROUPS)))
     else:
         print("Report SHA-256", report(args.folder, args.ledger_sha256, check=args.mode == "verify"))
 
