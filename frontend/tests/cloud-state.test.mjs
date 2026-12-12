@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { budgetLabel, parseBudget } from '../src/domain/spend.ts'
 import { liveQuery, mergeCloudView, useCloudStore } from '../src/state/cloud.ts'
 import { useGameStore } from '../src/state/store.ts'
 
 const event = (seq, run_id = 'run-a') => ({ seq, run_id, event_id: `e${seq}`, type: 'TURN_STARTED', payload: {} })
 const message = (overrides = {}) => ({ job_id: 'job-a', run_id: 'run-a', commit_seq: 5, recovery_generation: 0, reset: false, snapshot: { run_id: 'run-a', turn_index: 2 }, events: [event(1)], ...overrides })
+
+test('only a blank spend pause opts out and review preserves sub-cent thresholds', () => {
+  assert.deepEqual(parseBudget('  '), { value: null, problem: '' })
+  for (const invalid of ['$', '0', '-2', '0x10', '1,200', '1e400']) assert.ok(parseBudget(invalid).problem, invalid)
+  for (const [text, amount] of [['$ 1.125', 1.125], ['.0005', 0.0005], ['2e-2', 0.02], ['1.50', 1.5]]) {
+    assert.deepEqual(parseBudget(text), { value: amount, problem: '' })
+    assert.equal(parseBudget(budgetLabel(amount)).value, amount)
+  }
+})
 
 test('a new run clears stale highlights and inspector evidence, and Stop rejects late updates', () => {
   const game = useGameStore.getState()
