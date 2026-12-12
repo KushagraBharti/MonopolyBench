@@ -33,7 +33,15 @@ export function costMetric(report: Row): [string, string] {
   const total = report.total_cost ?? report.total_actual_cost ?? record(report.totals).cost
   const partial = report.cost_coverage === 'partial_or_missing' || Number(report.missing_cost_attempt_count) > 0 ||
     (total == null && report.known_cost_subtotal != null)
-  return partial ? ['Partial cost', dollars(report.known_cost_subtotal ?? total)] : ['Cost', dollars(total)]
+  return partial ? ['Partial cost (USD)', dollars(report.known_cost_subtotal ?? total)] : ['Cost (USD)', dollars(total)]
+}
+
+// Legacy usage reports tracked missing attempts before token_coverage existed.
+export function tokenMetric(report: Row): [string, unknown] {
+  const total = record(report.totals).total_tokens
+  const partial = report.token_coverage === 'partial_or_missing' || Number(report.missing_token_attempt_count) > 0 ||
+    Number(report.missing_usage_attempt_count) > 0 || (total == null && report.known_token_subtotal != null)
+  return partial ? ['Partial tokens', report.known_token_subtotal ?? total] : ['Reported tokens', total]
 }
 
 // Historical joined_result_count can cover the source batch, including other suites.

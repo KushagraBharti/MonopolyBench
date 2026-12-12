@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { costMetric, scenarioResults, replayPass } from '../src/domain/archive.ts'
+import { costMetric, tokenMetric, scenarioResults, replayPass } from '../src/domain/archive.ts'
 
 test('archived usage distinguishes a real zero, a partial subtotal and an unreported cost', () => {
-  assert.deepEqual(costMetric({ totals: { cost: 0 } }), ['Cost', '$0.00'])
-  assert.deepEqual(costMetric({ totals: { cost: 1 }, missing_cost_attempt_count: 2 }), ['Partial cost', '$1.00'])
+  assert.deepEqual(costMetric({ totals: { cost: 0 } }), ['Cost (USD)', '$0.00'])
+  assert.deepEqual(costMetric({ totals: { cost: 1 }, missing_cost_attempt_count: 2 }), ['Partial cost (USD)', '$1.00'])
   assert.deepEqual(costMetric({ cost_coverage: 'partial_or_missing', total_actual_cost: null, known_cost_subtotal: 0.00004 }),
-    ['Partial cost', '$0.00004'])
-  assert.deepEqual(costMetric({ total_cost: null, known_cost_subtotal: 0 }), ['Partial cost', '$0.00'])
-  assert.deepEqual(costMetric({}), ['Cost', '—'])
+    ['Partial cost (USD)', '$0.00004'])
+  assert.deepEqual(costMetric({ total_cost: null, known_cost_subtotal: 0 }), ['Partial cost (USD)', '$0.00'])
+  assert.deepEqual(costMetric({}), ['Cost (USD)', '—'])
+  assert.deepEqual(tokenMetric({ totals: { total_tokens: 9 }, missing_usage_attempt_count: 1 }), ['Partial tokens', 9])
+  assert.deepEqual(tokenMetric({ totals: { total_tokens: null }, known_token_subtotal: 0 }), ['Partial tokens', 0])
+  assert.deepEqual(tokenMetric({ totals: { total_tokens: 0 } }), ['Reported tokens', 0])
 })
 
 test('historical cross-suite counts stay separate from results in the visible scenarios', () => {
