@@ -126,20 +126,6 @@ def test_direct_batch_uses_one_screened_fixture_for_both_models(client, tmp_path
     assert all(call["input_tokens"] is None for call in calls)
 
 
-def test_micro_batch_stream_runs_in_limited_waves(client, monkeypatch):
-    monkeypatch.setattr(api_micro, "MICRO_BATCH_PARALLEL_LIMIT", 1)
-    request = {"openrouter_model_ids": [MODEL], "scenario_ids": [VERMONT, ILLINOIS]}
-    events = _events(client.post("/micro/batches/stream", json=request))
-    assert events[0][1]["parallel_limit"] == 1
-    assert [item["wave_scenario_ids"] for _, item in events if item.get("state") == "wave_started"] == [[VERMONT], [ILLINOIS]]
-    for scenario in request["scenario_ids"]:
-        names = [name for name, data in events if data.get("scenario_id") == scenario]
-        assert names == ["scenario_started", "llm_delta", "llm_delta", "scenario_result"]
-    assert events[-2][0] == "batch_result"
-    row, = _leaderboard_rows(client, events[-2][1])
-    assert row["scenario_count"] == 2
-
-
 def test_failed_model_remains_visible_without_diluting_completed_scores(client, monkeypatch):
     class Mixed(StreamingOpenRouter):
         async def create_chat_completion(self, **kwargs):
@@ -148,19 +134,28 @@ def test_failed_model_remains_visible_without_diluting_completed_scores(client, 
             return await super().create_chat_completion(**kwargs)
 
     monkeypatch.setattr(api_micro, "OpenRouterClient", Mixed)
+    monkeypatch.setattr(api_micro, "MICRO_BATCH_PARALLEL_LIMIT", 1)
     events = _events(client.post("/micro/batches/stream", json={
-        "openrouter_model_ids": [MODEL, "test/offline"], "scenario_ids": [VERMONT],
+        "openrouter_model_ids": ["test/offline", MODEL], "scenario_ids": [VERMONT, ILLINOIS],
     }))
-    failure, = [data for name, data in events if name == "scenario_error"]
-    output, = [data for name, data in events if name == "batch_result"]
+    assert events[0][1]["parallel_limit"] == 1
+    waves = [item["wave_scenario_ids"] for _, item in events if item.get("state") == "wave_started"]
+    assert waves == [[VERMONT], [ILLINOIS]] * 2
+    for scenario in (VERMONT, ILLINOIS):
+        names = [name for name, data in events if data.get("scenario_id") == scenario and data.get("model") == MODEL]
+        assert names == ["scenario_started", "llm_delta", "llm_delta", "scenario_result"]
+    errors = [data for name, data in events if name == "scenario_error"]
+    assert events[-2][0] == "batch_result"
+    output = events[-2][1]
     saved = client.get(f"/micro/batches/{output['batch_id']}").json()
     assert saved["leaderboard"] == output["leaderboard"]
-    assert failure["model"] == saved["failures"][0]["model"] == "test/offline"
-    assert failure["message"] == saved["failures"][0]["error"]
-    assert saved["leaderboard"]["failed_by_model"] == {"test/offline": 1}
-    scored, = saved["leaderboard"]["rows"]
-    assert scored["model"] == MODEL and scored["scenario_count"] == 1
-    assert scored["average_score"] == saved["results"][0]["score_total"] == 1
+    for event, failure in zip(errors, saved["failures"], strict=True):
+        assert event["model"] == failure["model"] == "test/offline"
+        assert event["message"] == failure["error"]
+    assert len(errors) == 2 and saved["leaderboard"]["failed_by_model"] == {"test/offline": 2}
+    scored, = _leaderboard_rows(client, output)
+    assert scored["model"] == MODEL and scored["scenario_count"] == 2
+    assert scored["average_score"] == sum(row["score_total"] for row in saved["results"]) / 2 == 1
 
 
 def test_stream_preflights_all_waves_before_constructing_a_client(client, monkeypatch, tmp_path):

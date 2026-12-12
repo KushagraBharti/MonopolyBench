@@ -14,7 +14,7 @@ from monopoly_api.jobs_api import create_cloud_app
 from monopoly_api.live import LiveHub, live
 from monopoly_arena import worker
 from monopoly_arena.cloud_campaign import run_config
-from monopoly_arena.execution_policy import OperationalPause
+from monopoly_arena.execution_policy import MODELS, OperationalPause
 from monopoly_arena.finalizer import finalize
 from monopoly_arena.job_store import JobStore
 from monopoly_arena.journal import Journal, JournalRunFiles
@@ -146,7 +146,11 @@ def test_review_and_retry_after_interrupted_launch(setup_client, monkeypatch, ki
     path = "/api/" + kind
     monkeypatch.setenv("MB_TEST_MODE", "1")
     assert client.get("/api/dashboard?view=cards").json()["status"]["demo"]
-    review = client.post(path + "/prepare?summary=true", json={"count": 2} if kind == "smoke" else {}).json()
+    seats = [MODELS[3], MODELS[1], MODELS[3], MODELS[0]]
+    settings = {"models": seats, "cost_budget": 2.5, "max_turns": None, "effort": "high"}
+    if kind == "smoke":
+        settings.update(count=2, max_turns=10, effort="low")
+    review = client.post(path + "/prepare?summary=true", json=settings).raise_for_status().json()
     validate(review, "gameReview")
     assert review["demo"] and not store.rows("SELECT * FROM jobs")
     prepared = store.state("prepare:" + review["preparation_id"])
@@ -174,7 +178,10 @@ def test_review_and_retry_after_interrupted_launch(setup_client, monkeypatch, ki
             client.post(path + "?summary=true", json=body)
     committed = store.rows("SELECT job_id FROM jobs ORDER BY rowid")
     assert len(committed) == len(review["configs"])
-    other = client.post(path + "/prepare?summary=true", json={}).json()
+    other_settings = {"max_turns": 10_000} if kind == "games" else {}
+    other = client.post(path + "/prepare?summary=true", json=other_settings).raise_for_status().json()
+    if other_settings:
+        assert other["configs"][0]["max_turns"] == 10_000
     assert client.post(path, json={**body, "preparation_id": other["preparation_id"]}).status_code == 409
     links = client.post(path + "?summary=true", json=body).json()
     validate(links, "gameLinks")
@@ -183,16 +190,26 @@ def test_review_and_retry_after_interrupted_launch(setup_client, monkeypatch, ki
     assert links == [{"job_id": job["job_id"]} for job in full]
     assert [job["config"] for job in full] == review["configs"]
     assert len(store.rows("SELECT * FROM jobs")) == len(links) == (2 if kind == "smoke" else 1)
+    for job in full:
+        assert job["kind"] == ("smoke" if kind == "smoke" else "single") and job["campaign_id"] is None
+        config = job["config"]
+        assert config["max_turns"] == settings["max_turns"] and config["cost_budget"] == settings["cost_budget"]
+        assert [p["openrouter_model_id"] for p in config["players"]] == seats
+        assert all(p["reasoning"]["effort"] == settings["effort"] for p in config["players"])
+    assert not store.rows("SELECT * FROM calls")
 
 
-def test_live_board_reconnects_after_worker_recovery(setup_client):
+def test_live_board_reconnects_after_worker_recovery(setup_client, monkeypatch):
     client, store, _ = setup_client
-    review = client.post("/api/games/prepare", json={"max_turns": 5}).json()
+    # Leave a pending decision at the first commit, even under the one-turn limit.
+    monkeypatch.setattr("monopoly_api.jobs_api.secrets.randbits", lambda bits: 123)
+    review = client.post("/api/games/prepare", json={"max_turns": 1}).json()
     body = {"preparation_id": review["preparation_id"], "idempotency_key": "live-board"}
     job, = client.post("/api/games", json=body).json()
     job_id, config = job["job_id"], job["config"]
     base = f"/api/jobs/{job_id}"
-    engine = Engine(seed=config["seed"], run_id=config["run_id"], players=config["players"], max_turns=5)
+    assert config["max_turns"] == 1 and client.post(base + "/resume").status_code == 409
+    engine = Engine(seed=config["seed"], run_id=config["run_id"], players=config["players"], max_turns=1)
     assert job["snapshot_kind"] == "initial_preview" and job["snapshot"] == engine.get_snapshot()
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect(base + "/ws"):

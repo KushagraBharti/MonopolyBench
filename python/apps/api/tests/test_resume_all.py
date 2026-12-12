@@ -117,14 +117,19 @@ def test_job_shared_and_unknown_budgets_fail_closed(setup_client):
 
 def test_demo_mode_resumes_test_games_only(setup_client, monkeypatch):
     client, store, _ = setup_client
-    _, jobs = campaign_jobs(client)
+    path, jobs = campaign_jobs(client)
     test_game = smoke(store, "demo-smoke")
+    legacy = store.create_job(run_config(123, "legacy"), kind="single", key="legacy")["job_id"]
+    store.pause(legacy, "operator")
     store.pause(test_game, "account_error", "401")
     store.pause(jobs[0], "account_error", "401")
     monkeypatch.setenv("MB_DEMO", "1")
+    store.set_state("preflight", {"passed": False})
     _, skipped = resume_all(client)
     assert store.job(test_game)["status"] == "recovering"
     assert store.job(jobs[0])["status"] == "paused" and any("Demo mode" in reason for reason in skipped[jobs[0]])
+    assert client.post(f"/api/jobs/{legacy}/resume").json()["status"] == "recovering"
+    assert "Demo mode" in client.post(path + "/run").json()["detail"]
 
 
 def test_live_writer_is_reported_as_waiting(setup_client):

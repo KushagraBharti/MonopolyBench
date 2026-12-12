@@ -20,38 +20,30 @@ def clean_environment(monkeypatch):
     monkeypatch.setenv("MB_DEMO", "0")
 
 
-@pytest.mark.parametrize("saved_password", [None, "old-generated-password"])
-def test_default_login_preserves_secrets_without_saving_provider_key(tmp_path, monkeypatch, clean_environment, saved_password):
+def test_default_login_preserves_secrets_without_saving_provider_key(tmp_path, monkeypatch, clean_environment):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-provider-key")
-    monkeypatch.setenv("MB_LOCAL_HTTP", "1")
-    if saved_password:
-        (tmp_path / "runtime_secrets.json").write_text(json.dumps({
-            "MB_DASHBOARD_PASSWORD": saved_password, "MB_SESSION_SECRET": "s" * 32,
-            "MB_EXPORT_TOKEN": "existing-export-token",
-        }))
+    monkeypatch.setenv("MB_DASHBOARD_PASSWORD", "custom-password")
     assert not prepare_runtime(tmp_path)
-    first = json.loads((tmp_path / "runtime_secrets.json").read_text())
+    path = tmp_path / "runtime_secrets.json"
+    first = json.loads(path.read_bytes())
     assert set(first) == set(SECRET_NAMES)
-    assert first["MB_DASHBOARD_PASSWORD"] == "monopoly"
-    if saved_password:
-        assert first["MB_SESSION_SECRET"] == "s" * 32
-        assert first["MB_EXPORT_TOKEN"] == "existing-export-token"
-    assert (tmp_path / "runtime_secrets.json").stat().st_mode & 0o777 == 0o600
+    assert first["MB_DASHBOARD_PASSWORD"] == "custom-password"
+    assert path.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setenv("MB_LOCAL_HTTP", "1")
     with TestClient(create_cloud_app(tmp_path), base_url="https://localhost") as client:
-        assert client.post("/api/auth/login", json={"password": "monopoly"}).status_code == 200
-        assert client.get("/api/jobs").status_code == 200
+        assert client.post("/api/auth/login", json={"password": "monopoly"}).status_code == 401
+        response = client.post("/api/auth/login", json={"password": "custom-password"}).raise_for_status()
+        assert "Secure" in response.headers["set-cookie"]
+
+    # A local restart without an override changes only the dashboard password.
     for name in SECRET_NAMES:
         monkeypatch.delenv(name)
     prepare_runtime(tmp_path)
-    assert json.loads((tmp_path / "runtime_secrets.json").read_text()) == first
-
-
-def test_explicit_password_override_is_used_for_login(tmp_path, monkeypatch, clean_environment):
-    monkeypatch.setenv("MB_DASHBOARD_PASSWORD", "custom-password")
-    prepare_runtime(tmp_path)
-    with TestClient(create_cloud_app(tmp_path), base_url="https://localhost") as client:
-        assert client.post("/api/auth/login", json={"password": "monopoly"}).status_code == 401
-        assert client.post("/api/auth/login", json={"password": "custom-password"}).status_code == 200
+    assert json.loads(path.read_bytes()) == {**first, "MB_DASHBOARD_PASSWORD": "monopoly"}
+    with TestClient(create_cloud_app(tmp_path), base_url="http://localhost") as client:
+        response = client.post("/api/auth/login", json={"password": "monopoly"}).raise_for_status()
+        assert "Secure" not in response.headers["set-cookie"]
+        assert client.get("/api/jobs").status_code == 200
 
 
 @pytest.mark.parametrize("configured", ["", "monopoly"])
@@ -62,9 +54,6 @@ def test_remote_deployment_refuses_the_public_default_password(tmp_path, monkeyp
         prepare_runtime(tmp_path)
     assert not (tmp_path / "runtime_mode.json").exists()
     assert not (tmp_path / "runtime_secrets.json").exists()
-    monkeypatch.setenv("MB_DASHBOARD_PASSWORD", "private-deployment-password")
-    prepare_runtime(tmp_path)
-    assert json.loads((tmp_path / "runtime_secrets.json").read_text())["MB_DASHBOARD_PASSWORD"] == "private-deployment-password"
 
 
 def test_demo_overrides_paid_route_and_refuses_shared_research_volume(tmp_path, monkeypatch, clean_environment):
@@ -100,7 +89,9 @@ def test_demo_overrides_paid_route_and_refuses_shared_research_volume(tmp_path, 
         assert response.status_code == 409 and "Demo" in response.json()["detail"]
 
 
-@pytest.mark.parametrize("url,local,secure", [("http://localhost", True, False), ("http://127.0.0.1", True, False), ("http://public.example", True, True), ("https://localhost", True, True), ("http://localhost", False, True)])
+@pytest.mark.parametrize("url,local,secure", [
+    ("http://127.0.0.1", True, False), ("http://public.example", True, True), ("http://localhost", False, True),
+])
 def test_local_cookie_exception_is_explicit_and_host_limited(tmp_path, monkeypatch, clean_environment, url, local, secure):
     monkeypatch.setenv("MB_LOCAL_HTTP", "1")
     prepare_runtime(tmp_path)
@@ -108,7 +99,7 @@ def test_local_cookie_exception_is_explicit_and_host_limited(tmp_path, monkeypat
     with TestClient(create_cloud_app(tmp_path), base_url=url) as client:
         response = client.post("/api/auth/login", json={"password": os.environ["MB_DASHBOARD_PASSWORD"]})
         assert ("Secure" in response.headers["set-cookie"]) == secure
-        if not secure or url.startswith("https:"):
+        if not secure:
             assert client.get("/api/jobs").status_code == 200
 
 

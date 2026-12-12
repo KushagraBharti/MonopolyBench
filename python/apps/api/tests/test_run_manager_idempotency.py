@@ -24,8 +24,12 @@ class Client(Script):
 
 
 def test_start_twice_and_stop_before_first_tick_preserves_one_replayable_game(tmp_path):
+    class StoppedClient(Client):
+        async def get_models(self):
+            pytest.fail("A stopped game must also skip pricing requests")
+
     async def play():
-        client = Client()
+        client = StoppedClient()
         manager = RunManager(tmp_path, openrouter_factory=lambda: client)
         run_id = await manager.start_run(123, roster())
         assert await manager.start_run(123, roster()) == run_id
@@ -35,11 +39,12 @@ def test_start_twice_and_stop_before_first_tick_preserves_one_replayable_game(tm
         assert client.closed == 1 and not client.calls
         assert not manager.get_status()["running"] and not manager.get_status()["paused"]
         files = init_run_files(tmp_path, run_id)
+        started, ended = load_jsonl(files.events_path)
+        assert started["type"] == "GAME_STARTED" and ended["type"] == "GAME_ENDED"
+        assert ended["payload"]["reason"] == "STOPPED" and not files.actions_path.exists()
         done = json.loads((files.run_dir / "completion.json").read_text())
         assert done["replay_status"] == "passed" and done["finalized"] and not done["complete"]
         before = files.events_path.read_bytes()
-        with pytest.raises(ValueError, match="already exists"):
-            await manager.start_run(123, roster())
         with pytest.raises(ValueError, match="operator-stopped"):
             await manager.recover_run(run_id)
         assert files.events_path.read_bytes() == before

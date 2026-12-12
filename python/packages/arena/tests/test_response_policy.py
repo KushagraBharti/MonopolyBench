@@ -45,6 +45,8 @@ class ScriptedClient:
     async def create_chat_completion(self, **payload):
         self.calls.append(payload)
         response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
         if isinstance(response, OpenRouterResult):
             return response
         return OpenRouterResult(True, 200, response, None, None, "test", response_text=json.dumps(response))
@@ -70,6 +72,39 @@ def resolve(tmp_path, responses, model="anthropic/claude-opus-5.5"):
 
     outcome = asyncio.run(resolver.resolve_decision(decision=decision, player_config=player, log_writer=record))
     return outcome, client, files, decision, player, memory
+
+
+def test_durable_call_reuse_requires_matching_intent_and_unbroken_history(tmp_path):
+    # Each definite rejection allows a fresh submission of the same decision.
+    for failure in (
+        OpenRouterResult(False, None, None, "Missing key", "no_api_key", None),
+        OpenRouterResult(False, 401, None, "Unauthorized", "http_4xx", None),
+        OpenRouterResult(False, 402, None, "Out of credit", "http_4xx", None),
+    ):
+        with pytest.raises(RuntimeError, match=failure.error):
+            resolve(tmp_path, [failure])
+    accepted, _, files, *_ = resolve(tmp_path, [tool_response()])
+    cached, client, *_ = resolve(tmp_path, [])
+    assert not client.calls and cached.action == accepted.action
+    assert cached.attempts[0].call_id == accepted.attempts[0].call_id
+    receipts = files.run_dir / "calls"
+    assert len({json.loads(p.read_bytes())["call_id"] for p in receipts.glob("*.json")}) == 4
+    with pytest.raises(RuntimeError, match="differs"):
+        resolve(tmp_path, [], model="changed")
+    next(receipts.glob("*-1.json")).unlink()
+    with pytest.raises(RuntimeError, match="history has a gap"):
+        resolve(tmp_path, [])
+
+
+@pytest.mark.parametrize("failure", [
+    pytest.param(asyncio.TimeoutError(), id="timeout"),
+    pytest.param(OpenRouterResult(False, 503, None, "Unavailable", "http_5xx", None), id="http-503"),
+])
+def test_unknown_call_outcome_blocks_resubmission(tmp_path, failure):
+    with pytest.raises(RuntimeError, match="Infrastructure failure"):
+        resolve(tmp_path, [failure])
+    with pytest.raises(RuntimeError, match="unknown outcome"):
+        resolve(tmp_path, [])
 
 
 @pytest.mark.parametrize("choices", [
@@ -248,26 +283,22 @@ def test_refused_correction_after_text_falls_back_without_switching_models(tmp_p
     assert outcome.attempts[-1].parsed_tool_calls is None
 
 
-@pytest.mark.parametrize("model,expected", [
-    ("x-ai/grok-4.7", "required"), ("x-ai/grok-4.3", "auto"),
-])
-def test_tool_choice_on_initial_call_and_retry_preserves_prompt(tmp_path, model, expected):
+def test_tool_choice_on_initial_call_and_retry_preserves_prompt(tmp_path):
     # JSON in content remains invalid even when it describes a schema-valid move.
     text = {"choices": [{"message": {"content": json.dumps({"name": "buy_property", "arguments": {
         "public_message": "", "private_thought": "test",
     }})}}]}
     corrected = tool_response()
     corrected["choices"][0]["message"].update(content="I refuse their trade.", refusal=None)
-    outcome, client, _, decision, player, memory = resolve(tmp_path, [text, corrected], model)
+    outcome, client, _, decision, player, memory = resolve(tmp_path, [text, corrected], "x-ai/grok-4.7")
     assert outcome.retry_used and not outcome.fallback_used
     assert outcome.attempts[0].reason == "missing_tool_call"
-    for call in client.calls:
-        assert call["tool_choice"] == expected
+    for index, call in enumerate(client.calls):
+        assert call["tool_choice"] == "required"
         assert call["parallel_tool_calls"] is False
         assert call["reasoning"] == {"effort": "medium"}
         assert call["provider"] == player.provider
         assert call["tools"] == build_openrouter_tools(build_compact_decision(decision))
-    for index, call in enumerate(client.calls):
         bundle = build_prompt_bundle(decision, player, memory=memory, space_key_by_index=build_space_key_by_index(),
             retry_errors=["No tool call found"] if index else None, retry_outcome="malformed" if index else None)
         assert call["messages"] == bundle.messages
@@ -319,18 +350,14 @@ def test_preflight_rejects_refused_primary_and_fallback_tools(tmp_path, monkeypa
         }
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_refusal_recovery_keeps_reasoning_and_attributes_each_attempt(tmp_path, fallback):
-    responses = [refused_response()]
-    if fallback:
-        responses.append(refused_response(with_tool=False))
-    responses.append(tool_response(private=False))
+def test_refusal_recovery_keeps_reasoning_and_attributes_each_attempt(tmp_path):
+    responses = [refused_response(), refused_response(with_tool=False), tool_response(private=False)]
     outcome, client, files, decision, player, memory = resolve(tmp_path, responses)
     assert len(client.calls) == len(responses) and outcome.retry_used and outcome.action["action"] == "buy_property"
     assert not outcome.fallback_used and "private_thought" not in outcome.action
-    assert outcome.sequence_meta["model_fallback_used"] is fallback
-    assert [a.requested_model for a in outcome.attempts] == [c["model"] for c in client.calls]
-    assert client.calls[-1]["model"] == ("anthropic/claude-opus-4.8" if fallback else player.openrouter_model_id)
+    assert outcome.sequence_meta["model_fallback_used"] is True
+    expected_models = [player.openrouter_model_id, player.openrouter_model_id, "anthropic/claude-opus-4.8"]
+    assert [a.requested_model for a in outcome.attempts] == [c["model"] for c in client.calls] == expected_models
     assert all(c["reasoning"] == {"effort": "medium"} and c["tool_choice"] == "auto" for c in client.calls)
     assert all(c["provider"] == {"only": ["anthropic"], "allow_fallbacks": False} for c in client.calls)
     expected = build_prompt_bundle(decision, player, memory=memory, space_key_by_index=build_space_key_by_index())
@@ -361,9 +388,10 @@ def test_refusal_recovery_keeps_reasoning_and_attributes_each_attempt(tmp_path, 
 
 
 def test_other_model_refusals_do_not_switch_models(tmp_path):
-    outcome, client, *_ = resolve(tmp_path, [refused_response(), refused_response()], "openai/gpt-6.1-sol")
+    # The older Grok model keeps ordinary tool choice even on a correction.
+    outcome, client, *_ = resolve(tmp_path, [refused_response(), refused_response()], "x-ai/grok-4.3")
     assert len(client.calls) == 2 and outcome.fallback_used
-    assert all(c["model"] == "openai/gpt-6.1-sol" for c in client.calls)
+    assert all(c["model"] == "x-ai/grok-4.3" and c["tool_choice"] == "auto" for c in client.calls)
 
 
 def test_action_only_retry_does_not_accept_a_new_private_note(tmp_path):

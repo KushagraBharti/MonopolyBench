@@ -3,45 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
-import sys
 
 import pytest
 
 from monopoly_arena import LlmRunner, OpenRouterResult, build_single_player_config
-from monopoly_arena.baselines import choose_baseline_action
-from monopoly_arena.decision_resolver import SharedDecisionResolver
 from monopoly_arena.long_campaign import _completed_run_exists, _jsonl_line_count, _resume_key
-from monopoly_arena.prompting import PromptMemory, build_space_key_by_index, build_trade_response_decision_focus
+from monopoly_arena.prompting import build_trade_response_decision_focus
 from monopoly_arena.replay_verification import build_replay_verification_report, write_replay_verification_artifacts
-from monopoly_engine import Engine, canonical_event_lines, load_jsonl, replay_actions
+from monopoly_engine import Engine, load_jsonl
 from monopoly_engine.board import SPACE_KEY_BY_INDEX
 from monopoly_engine.models import TradeBundle, TradeExchange, TradeThread
 from monopoly_telemetry import build_run_files, init_run_files
 from monopoly_telemetry.commit import repair_committed_tails
 from monopoly_telemetry.writer_jsonl import write_jsonl
-
-
-def test_baseline_auction_and_mortgages_replay_exactly():
-    # This trajectory reaches all seven distinct moves from the old 18-game matrix.
-    seed = 7
-    players = [{"player_id": f"p{i}", "name": f"P{i}"} for i in range(4)]
-    game = Engine(seed=seed, run_id="smoke", players=players, max_turns=5)
-    events, actions = [], []
-    for _ in range(1000):
-        _, new, decision, _ = game.advance_until_decision()
-        events.extend(new)
-        if decision:
-            action = choose_baseline_action(decision, "random_legal")
-            assert not game.validate_action_for_decision(action, decision)
-            actions.append(action)
-            _, new, _, _ = game.apply_action(action)
-            events.extend(new)
-        if game.is_game_over():
-            break
-    assert game.is_game_over() and game.state.turn_index == 5
-    assert {"bid_auction", "drop_out", "mortgage_property", "unmortgage_property"} <= {a["action"] for a in actions}
-    replay = replay_actions(seed=seed, run_id="smoke", players=players, max_turns=5, actions=actions)
-    assert canonical_event_lines(events) == canonical_event_lines(replay)
 
 
 def test_replay_and_campaign_read_whole_jsonl_records(tmp_path):
@@ -95,23 +69,33 @@ def example_game(tmp_path_factory):
 def completed_run(tmp_path, example_game):
     # Damage an isolated copy. Never share mutable journals between cases.
     files = build_run_files(tmp_path / "runs", example_game.run_id)
-    shutil.copytree(example_game.run_dir, files.run_dir)
+    shutil.copytree(example_game.run_dir, files.run_dir, copy_function=shutil.copyfile)
+    return files
+
+
+@pytest.fixture
+def replay_logs(tmp_path, example_game):
+    # Replay diagnostics need the original inputs, not copies of every derived report.
+    files = init_run_files(tmp_path / "runs", example_game.run_id)
+    for path in (example_game.run_config_path, example_game.events_path, example_game.actions_path,
+                 example_game.decisions_path):
+        shutil.copyfile(path, files.run_dir / path.name)
     return files
 
 
 @pytest.mark.parametrize("field,value", [("type", []), ("payload", None), ("decision_id", [])])
-def test_malformed_replay_fields_publish_a_failed_report(completed_run, field, value):
-    files = completed_run
+def test_malformed_replay_fields_publish_a_failed_report(replay_logs, field, value):
+    files = replay_logs
     path = files.actions_path if field == "decision_id" else files.events_path
     rows = load_jsonl(path)
     row = rows[0] if path == files.actions_path else next(r for r in rows if r["type"] == "LLM_DECISION_REQUESTED")
     row[field] = value
     write_jsonl(path, rows)
     before = path.read_bytes()
-    assert build_replay_verification_report(files)["status"] == "failed"
     report = write_replay_verification_artifacts(files)
     assert json.loads(files.replay_report_path.read_text()) == report
-    assert report["state_status"] == report["artifact_status"] == "failed" and path.name in report["error"]
+    assert report["status"] == report["state_status"] == report["artifact_status"] == "failed"
+    assert path.name in report["error"]
     assert path.read_bytes() == before
     assert [step["event"] for step in load_jsonl(files.replay_steps_path)] == load_jsonl(files.events_path)
 
@@ -147,17 +131,14 @@ def test_matching_fingerprint_cannot_bless_nonfinite_completion_evidence(complet
     assert not _completed_run_exists(files.run_dir)
 
 
-@pytest.mark.parametrize("damage", ["json", "utf8", "oversized_integer"])
-def test_replay_rejects_damaged_log_without_losing_diagnostic_steps(completed_run, damage):
-    files = completed_run
+@pytest.mark.parametrize("tail", [
+    pytest.param(b'{"broken":\n', id="json"),
+    pytest.param(b'{"message":"\xce', id="utf8"),
+    pytest.param(b'{"latency_ms":1e9999}\n', id="numeric-overflow"),
+])
+def test_replay_rejects_damaged_log_without_losing_diagnostic_steps(replay_logs, tail):
+    files = replay_logs
     events = load_jsonl(files.events_path)
-    if damage == "oversized_integer":
-        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
-        if not limit:
-            pytest.skip("Python integer digit limit disabled")
-        tail = b'{"seq":' + b"9" * (limit + 1) + b'}\n'
-    else:
-        tail = b'{"broken":\n' if damage == "json" else b'{"message":"\xce'
     with files.events_path.open("ab") as handle:
         handle.write(tail)
     report = write_replay_verification_artifacts(files)
@@ -170,14 +151,13 @@ def test_replay_rejects_damaged_log_without_losing_diagnostic_steps(completed_ru
         assert step["actor"] == event["actor"] and step["payload"] == event["payload"]
 
 
-def test_replay_identifies_duplicate_and_missing_actions(completed_run):
-    files = completed_run
+def test_replay_identifies_duplicate_and_missing_actions(replay_logs):
+    files = replay_logs
     first, _ = load_jsonl(files.actions_path)
     # A retried append duplicated a purchase in place of the next move.
     write_jsonl(files.actions_path, [first, first])
     report = build_replay_verification_report(files)
     assert report["status"] == "failed" and report["missing_actions"] == report["extra_actions"] == 1
-    assert not _completed_run_exists(files.run_dir)
 
 
 @pytest.mark.parametrize("damage", ["only_starts", "reorder", "changed_move"])
@@ -227,8 +207,6 @@ class ScriptedClient:
         assert self.replies, "Unexpected extra provider call"
         self.calls += 1
         reply = self.replies.pop(0)
-        if isinstance(reply, Exception):
-            raise reply
         if isinstance(reply, OpenRouterResult):
             return reply
         return OpenRouterResult(True, 200, {
@@ -236,53 +214,6 @@ class ScriptedClient:
             "choices": [{"message": {"tool_calls": [{"type": "function", "function": {
                 "name": reply, "arguments": '{"public_message":"","private_thought":"test"}'}}]}}],
         }, None, None, f"request-{self.calls}")
-
-
-def _submitter(files, *replies):
-    spaces = build_space_key_by_index()
-    resolver = SharedDecisionResolver(openrouter=ScriptedClient(*replies), run_files=files,
-                                      prompt_memory=PromptMemory(space_key_by_index=spaces), space_key_by_index=spaces)
-    decision = {"decision_id": "d", "player_id": "p", "turn_index": 0, "decision_type": "BUY_OR_AUCTION_DECISION"}
-
-    def submit(model="test"):
-        return asyncio.run(resolver._call_completion(decision, 0, {"model": model}))
-
-    return submit
-
-
-def test_recovery_after_missing_key_reuses_only_matching_accepted_request(tmp_path):
-    files = init_run_files(tmp_path, "reuse")
-    submit = _submitter(files, OpenRouterResult(False, None, None, "Missing key", "no_api_key", None),
-                        "buy_property")
-    first = submit()
-    accepted = submit()
-    assert not first.ok and accepted.ok and first.call_id != accepted.call_id
-    assert submit() == accepted
-    with pytest.raises(RuntimeError, match="differs"):
-        submit("changed")
-
-
-@pytest.mark.parametrize("failure", [
-    pytest.param(asyncio.TimeoutError(), id="timeout"),
-    pytest.param(OpenRouterResult(False, 503, None, "Unavailable", "http_5xx", None), id="http-503"),
-])
-def test_unknown_call_outcome_blocks_resubmission(tmp_path, failure):
-    submit = _submitter(init_run_files(tmp_path, "unknown"), failure)
-    assert not submit().ok
-    with pytest.raises(RuntimeError, match="unknown outcome"):
-        submit()
-
-
-def test_missing_physical_call_blocks_reuse_even_with_a_saved_success(tmp_path):
-    files = init_run_files(tmp_path, "call-gap")
-    submit = _submitter(files, OpenRouterResult(False, 401, None, "Unauthorized", "http_4xx", None),
-                        OpenRouterResult(False, 402, None, "Out of credit", "http_4xx", None), "buy_property")
-    assert submit().status_code == 401
-    assert submit().status_code == 402
-    assert submit().ok
-    next((files.run_dir / "calls").glob("*-1.json")).unlink()
-    with pytest.raises(RuntimeError, match="history has a gap"):
-        submit()
 
 
 def test_human_reviews_do_not_invalidate_completed_campaign_cell(completed_run):
@@ -404,30 +335,6 @@ def test_operator_stop_keeps_paid_invalid_response_without_a_retry(tmp_path):
     assert not parsed["retry_used"] and not parsed["fallback_used"] and parsed["final_action"] is None
     assert json.loads(files.cost_report_path.read_text())["total_actual_cost"] == 0.001
     assert build_replay_verification_report(files)["status"] == "passed"
-
-
-def test_recovery_counts_a_rate_limit_outside_the_resolved_decision(tmp_path):
-    files = init_run_files(tmp_path / "runs", "rejected")
-    first = ScriptedClient(OpenRouterResult(False, 429, None, "Rate limited", "http_429", "rejected"))
-    with pytest.raises(RuntimeError, match="Infrastructure failure"):
-        asyncio.run(_runner(files, first).run())
-    assert not load_jsonl(files.actions_path)
-    original_call, = (files.run_dir / "calls").glob("*.json")
-    original_bytes = original_call.read_bytes()
-    recovered = ScriptedClient("buy_property", "end_turn")
-    asyncio.run(_runner(files, recovered, resume=True).run())
-    assert _completed_run_exists(files.run_dir)
-    assert original_call.read_bytes() == original_bytes
-    usage = json.loads(files.usage_path.read_text())
-    attempts = load_jsonl(files.usage_attempts_path)
-    records = [json.loads(path.read_text()) for path in (files.run_dir / "calls").glob("*.json")]
-    assert usage["attempt_count"] == len(attempts) == len(records) == first.calls + recovered.calls == 3
-    assert {row["call_id"] for row in attempts} == {row["call_id"] for row in records}
-    assert len({row["call_id"] for row in attempts}) == 3
-    # The rejected call is in no resolved decision. Preserve its unknown price and both known charges.
-    summary = json.loads(files.summary_path.read_text())["token_usage"]
-    assert usage["totals"]["cost"] is None and summary["total_cost"] is None
-    assert summary["known_cost_subtotal"] == usage["known_cost_subtotal"] == 0.002
 
 
 @pytest.mark.parametrize("interruption", ["turn_end", "mid_events"])

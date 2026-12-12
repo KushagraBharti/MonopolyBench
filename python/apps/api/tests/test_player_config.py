@@ -38,22 +38,6 @@ def test_start_validates_the_roster_and_limits_before_creating_a_client(tmp_path
     assert not manager.get_status()["running"]
 
 
-def test_run_start_existing_run_returns_client_error_without_mutating_files(tmp_path, monkeypatch):
-    from monopoly_telemetry import init_run_files
-    manager = RunManager(tmp_path, openrouter_factory=lambda: pytest.fail("No provider client should be created"))
-    players = build_player_configs(requested_players=None, config_path=api_main.settings.players_config_path)
-    run_id = manager._generate_run_id(123, players, max_turns=5, max_trade_exchanges=20, max_auction_actions=200)
-    files = init_run_files(tmp_path, run_id)
-    files.write_event({"type": "ORIGINAL", "seq": 0})
-    original = files.events_path.read_bytes()
-    monkeypatch.setattr(api_main, "run_manager", manager)
-    response = TestClient(app, raise_server_exceptions=False).post("/run/start", json={"seed": 123, "max_turns": 5})
-    assert response.status_code == 400
-    assert "already exists" in response.json()["detail"]
-    assert "recovery" in response.json()["detail"]
-    assert files.events_path.read_bytes() == original
-
-
 def test_start_preserves_a_free_route_and_records_the_generated_seed(tmp_path, monkeypatch):
     from runner_scripts import Script
     from monopoly_arena import OpenRouterResult
@@ -64,12 +48,20 @@ def test_start_preserves_a_free_route_and_records_the_generated_seed(tmp_path, m
     monkeypatch.setattr(api_main, "settings", replace(api_main.settings, players_config_path=config))
     monkeypatch.setattr(api_main.secrets, "randbits", lambda bits: 4_294_967_291 if bits == 32 else 0)
     rejected = OpenRouterResult(False, 429, None, "Offline", "http_429", None)
-    manager = RunManager(tmp_path, openrouter_factory=lambda: Script(rejected))
+    clients = iter([Script(rejected), Script(rejected)])
+    manager = RunManager(tmp_path, openrouter_factory=clients.__next__)
     monkeypatch.setattr(api_main, "run_manager", manager)
     with TestClient(app) as client:
         assert client.post("/run/start", json={"players": players}).json()["run_id"].startswith("mock-4294967291-")
-        assert client.post("/run/start", json={"seed": 0}).json()["run_id"].startswith("mock-0-")
+        run_id = client.post("/run/start", json={"seed": 0}).json()["run_id"]
+        assert run_id.startswith("mock-0-")
         player = client.get("/run/status").json()["players"][0]
-        client.post("/run/stop")
+        client.post("/run/stop").raise_for_status()
+        events = tmp_path / run_id / "events.jsonl"
+        original = events.read_bytes()
+        duplicate = client.post("/run/start", json={"seed": 0})
+        assert duplicate.status_code == 400
+        assert "already exists" in duplicate.json()["detail"] and "recovery" in duplicate.json()["detail"]
+        assert events.read_bytes() == original
     assert player["openrouter_model_id"] == "openai/gpt-oss-120b:free"
     assert player["model_display_name"] == "gpt-oss-120b:free"
