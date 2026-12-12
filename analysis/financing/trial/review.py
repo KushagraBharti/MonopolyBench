@@ -14,7 +14,8 @@ RULES = {"first", "greedy", "forward", "two", "three", "either", "fallback", "ex
          "dual_three", "dual_greedy", "pivot", "grouped_three", "pair_index", "blind_odd", "blind_four"}
 HISTORY_HASH = "7d12713393137ae9051b2dcc9129756d959c2776bf37c7727b2bb95666ce9149"
 BILLS = {200, 225, 250, 300, 330, 400, 450, 500, 550, 600, 625, 700, 750, 800, 900, 925, 950, 1000}
-STOP = {"transport", "missing_receipt", "unverified", "route_mismatch", "duplicate_generation", "over_reserve"}
+STOP = {"transport", "missing_receipt", "unverified", "route_mismatch", "byok_credit_charge",
+        "duplicate_generation", "over_reserve"}
 MISSING = STOP | {"unstarted", "paused", "budget"}
 INVALID = {"refusal", "invalid_action", "invalid_response", "incomplete_response"}
 FOCAL = ("four", "alternate")

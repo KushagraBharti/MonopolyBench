@@ -177,6 +177,15 @@ class Collection(unittest.TestCase):
             data["usage"]["cost_details"]["upstream_inference_cost"] = value
             self.assertEqual(parse(data).held, Decimal("7.20"))
         info = catalog()
+        # Published exposure is $0.172032 before a possible BYOK fee.
+        with self.assertRaisesRegex(ValueError, "Reserve"):
+            check_endpoint(dict(SOL, reserve_usd="0.18"), prepare.encode(info))
+        check_endpoint(dict(SOL, byok=False, reserve_usd="0.18"), prepare.encode(info))
+        extra = answer(1)
+        extra["usage"]["cost"] = "0.0005"
+        result = parse(extra)
+        self.assertEqual((result.status, result.held, result.action),
+                         ("byok_credit_charge", Decimal("7.20"), None))
         base = info["data"]["endpoints"][0]
         info["data"]["endpoints"].append(dict(base, tag=base["tag"] + "/variant", max_completion_tokens=1_000_000))
         with self.assertRaisesRegex(ValueError, "Reserve"):
