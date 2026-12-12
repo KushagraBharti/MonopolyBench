@@ -1,96 +1,37 @@
+"""Describe submitted terms and public text without attributing intent or economic surplus."""
 from __future__ import annotations
 
 import argparse
-import csv
-import hashlib
+from collections import Counter, defaultdict
+from hashlib import sha256
 import json
 import math
-import re
-from collections import Counter, defaultdict
+import os
 from pathlib import Path
-from typing import Any, Iterable
-
+import re
+import sys
+from tempfile import TemporaryDirectory
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAVED_GAMES_ROOT = REPO_ROOT / "saved_games"
 DEFAULT_BOARD_PATH = REPO_ROOT / "contracts" / "data" / "board.json"
-ANALYZER_VERSION = "negotiation-tactics-v1"
-OFFER_EVENTS = {"TRADE_PROPOSED", "TRADE_COUNTERED"}
-TERMINAL_EVENTS = {"TRADE_ACCEPTED", "TRADE_REJECTED", "TRADE_EXPIRED"}
+ANALYZER_VERSION = "negotiation-tactics-v2"
+TELEMETRY_SRC = REPO_ROOT / "python" / "packages" / "telemetry" / "src"
+if str(TELEMETRY_SRC) not in sys.path:
+    sys.path.insert(0, str(TELEMETRY_SRC))
 
+from monopoly_telemetry.board import normalize_space_key  # noqa: E402
+from monopoly_telemetry.research_logs import (  # noqa: E402
+    Bundle, ResearchLogs, Row, read_document, read_logs, terms, trades, write_csv,
+)
 
-def _entry(
-    family: str, description: str, method: str, confidence: str, review: bool = False
-) -> dict[str, Any]:
-    return {
-        "family": family,
-        "description": description,
-        "method": method,
-        "confidence": confidence,
-        "requires_manual_review": review,
-    }
+ACTIONS = {"TRADE_PROPOSED": "propose_trade", "TRADE_COUNTERED": "counter_trade",
+           "TRADE_ACCEPTED": "accept_trade", "TRADE_REJECTED": "reject_trade"}
 
 
 def _patterns(*values: str) -> tuple[re.Pattern[str], ...]:
     return tuple(re.compile(value, re.I) for value in values)
 
-
-TACTIC_CODEBOOK: dict[str, dict[str, Any]] = {
-    "INITIAL_ANCHOR": _entry(
-        "structural", "First structured offer.", "episode_position", "high"
-    ),
-    "COUNTEROFFER": _entry(
-        "structural", "Structured counteroffer.", "event_type", "high"
-    ),
-    "MULTI_ISSUE_PACKAGE": _entry(
-        "structural", "At least three asset components.", "terms", "high"
-    ),
-    "CASH_SWEETENER": _entry(
-        "structural", "Cash plus a non-cash asset.", "terms", "high"
-    ),
-    "CONCESSION": _entry(
-        "derived", "Lower face-value net ask.", "face_value", "medium"
-    ),
-    "HARDENING": _entry(
-        "derived", "Higher face-value net ask.", "face_value", "medium"
-    ),
-    "REPEATED_POSITION": _entry(
-        "derived", "Unchanged face-value net ask.", "face_value", "medium"
-    ),
-    "FAIRNESS_FRAMING": _entry(
-        "language", "Fairness or mutual-benefit frame.", "regex", "medium", True
-    ),
-    "VALUE_FRAMING": _entry(
-        "language", "Value or monopoly frame.", "regex", "medium", True
-    ),
-    "RECIPROCITY_APPEAL": _entry(
-        "language", "Reciprocal-help frame.", "regex", "medium", True
-    ),
-    "CONDITIONAL_CONCESSION": _entry(
-        "language", "Conditional concession.", "regex", "medium", True
-    ),
-    "TAKE_IT_OR_LEAVE_IT": _entry(
-        "language", "Final or non-negotiable terms.", "regex", "medium", True
-    ),
-    "URGENCY_OR_SCARCITY": _entry(
-        "language", "Time or scarcity pressure.", "regex", "medium", True
-    ),
-    "LEADER_TARGETING_OR_COALITION": _entry(
-        "language", "Joint action against a leader.", "regex", "medium", True
-    ),
-    "THREAT_OR_RETALIATION": _entry(
-        "language", "Threat or retaliation.", "regex", "medium", True
-    ),
-    "INFORMATION_ELICITATION": _entry(
-        "language", "Request for acceptable terms.", "regex", "medium", True
-    ),
-    "RATIONALE_DISCLOSURE": _entry(
-        "language", "Explicit reason for terms.", "regex", "medium", True
-    ),
-    "ASSERTIVE_CLAIM_CANDIDATE": _entry(
-        "language", "Absolute claim needing review.", "regex", "low", True
-    ),
-}
 
 LANGUAGE_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
     "FAIRNESS_FRAMING": _patterns(
@@ -130,764 +71,364 @@ LANGUAGE_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
 }
 
 
-def read_json(path: Path, default: Any = None) -> Any:
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+STRUCTURAL = {
+    "INITIAL_OFFER": "First submitted terms in the negotiation.",
+    "COUNTEROFFER": "Counter submitted in response to prior terms.",
+    "MULTI_ISSUE_PACKAGE": "At least three occupied cash, deed or jail card fields across the two bundles.",
+    "CASH_AND_ASSETS": "Both cash and a noncash asset appear somewhere in the terms.",
+}
+CHANGES = {
+    "CONCESSION": "Lower net ask at face value relative to this speaker's previous offer.",
+    "HARDENING": "Higher net ask at face value relative to this speaker's previous offer.",
+    "REPEATED_TERMS": "Same bundles, ignoring deed order, as this speaker's previous offer.",
+    "EQUAL_NET_ASK": "Different bundles with unchanged face-value net ask.",
+}
+CODEBOOK: dict[str, Row] = {
+    **{k: {"family": "structural", "definition": v} for k, v in STRUCTURAL.items()},
+    **{k: {"family": "change", "definition": v} for k, v in CHANGES.items()},
+    **{k: {"family": "language", "patterns": [p.pattern for p in patterns], "requires_manual_review": True}
+       for k, patterns in LANGUAGE_PATTERNS.items()},
+}
 
 
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+def resolve_source(source: str | Path) -> Path:
+    path = Path(source)
     if not path.exists():
-        return rows
-    for line_number, line in enumerate(
-        path.read_text(encoding="utf-8").splitlines(), 1
-    ):
-        if not line.strip():
-            continue
-        value = json.loads(line)
-        if not isinstance(value, dict):
-            raise ValueError(f"Expected an object at {path}:{line_number}")
-        rows.append(value)
-    return rows
+        path = SAVED_GAMES_ROOT / path
+    candidates = [p for p in (path, path / "run") if (p / "events.jsonl").is_file()]
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one run under {source}")
+    return candidates[0].resolve()
 
 
-def write_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True) + "\n",
-        encoding="utf-8",
-    )
+def _price(bundle: Bundle, prices: dict[str, int], card: int) -> int:
+    cash, properties, cards = bundle
+    for key in properties:
+        if key not in prices:
+            raise ValueError(f"Unknown deed {key}")
+    return cash + cards * card + sum(prices[key] for key in properties)
 
 
-def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(dict.fromkeys(key for row in rows for key in row)) or ["empty"]
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({key: _csv_value(row.get(key)) for key in fieldnames})
+def _decision(logs: ResearchLogs, event: Row) -> Row:
+    d = logs.decisions.get(event["source_decision_id"])
+    if (not d or event["event_id"] not in d["emitted_event_ids"]
+            or d["player_id"] != event["actor"]["player_id"] or d["turn_index"] != event["turn_index"]
+            or d["final_action"]["action"] != ACTIONS[event["type"]]
+            or d["decision_type"] != ("POST_TURN_ACTION_DECISION" if event["type"] == "TRADE_PROPOSED"
+                                      else "TRADE_RESPONSE_DECISION")):
+        raise ValueError(f"{event['event_id']}: no matching applied trade decision")
+    return d
 
 
-def _csv_value(value: Any) -> Any:
-    if isinstance(value, (dict, list, tuple)):
-        return json.dumps(
-            value, separators=(",", ":"), sort_keys=True, ensure_ascii=True
-        )
-    if isinstance(value, bool):
-        return int(value)
-    return "" if value is None else value
+def _offer(logs: ResearchLogs, event: Row, opening: Row, previous: Row | None, message: Row | None,
+           prices: dict[str, int], card: int) -> Row:
+    payload = event["payload"]
+    d = _decision(logs, event)
+    actor, action = d["player_id"], d["final_action"]
+    initiator, other = payload["initiator_player_id"], payload["counterparty_player_id"]
+    recipient = other if actor == initiator else initiator
+    args = action["args"]
+    give, ask = terms(payload)
+    if terms(args) != (give, ask) or (event is opening and args.get("to_player_id") != recipient):
+        raise ValueError(f"{event['event_id']}: inconsistent action terms")
+    public = action.get("public_message")
+    if ((message is None) != ("public_message" not in action) or (message is not None and (
+            not isinstance(public, str) or message["payload"].get("message") != public
+            or message["actor"].get("player_id") != actor or message["payload"].get("player_id") != actor
+            or message["event_id"] not in d["emitted_event_ids"] or message["seq"] >= event["seq"]))):
+        raise ValueError(f"{event['event_id']}: inconsistent public message")
+    if d.get("fallback_used") or not d["attempts"] or d["attempts"][-1].get("outcome") != "valid":
+        raise ValueError(f"{event['event_id']}: offer lacks a valid model attempt")
+    final = d["attempts"][-1]
+    offered, requested = _price(give, prices, card), _price(ask, prices, card)
+    value = requested - offered
+    prior = previous["net_ask_face_value"] if previous else None
+    return {
+        "schema_version": "v2", "run_id": logs.run_id, "episode_id": opening["event_id"],
+        "offer_id": event["event_id"], "offer_index": payload["exchange_index"], "event_id": event["event_id"],
+        "seq": event["seq"], "turn_index": event["turn_index"], "event_type": event["type"],
+        "exchange_index": payload["exchange_index"], "decision_id": d["decision_id"], "source_line": d["source_line"],
+        "attempt_index": len(d["attempts"]) - 1, "offerer_player_id": actor, "counterparty_player_id": recipient,
+        "model_id": d["openrouter_model_id"], "model_display_name": d.get("model_display_name"),
+        "requested_model_id": final.get("requested_model"), "reported_model_id": final.get("response_model"),
+        "response_condition": final.get("response_condition"), "action_name": action["action"],
+        "public_message_id": message["event_id"] if message else None, "public_message": public,
+        "has_public_text": bool(public and public.strip()),
+        "offer_cash": give[0], "offer_properties": list(give[1]), "offer_jail_cards": give[2],
+        "request_cash": ask[0], "request_properties": list(ask[1]), "request_jail_cards": ask[2],
+        "offer_face_value": offered, "request_face_value": requested, "net_ask_face_value": value,
+        "initiator_net_ask_face_value": value if actor == initiator else -value,
+        "previous_own_offer_id": previous["offer_id"] if previous else None,
+        "previous_own_net_ask_face_value": prior, "concession_face_value": prior - value if prior is not None else None,
+        "is_initial_offer": event is opening, "is_final_submitted_offer": False, "is_accepted_offer": False,
+    }
 
 
-def _dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
+def _extract(logs: ResearchLogs, prices: dict[str, int], card: int) -> tuple[list[Row], list[Row]]:
+    messages: dict[str, Row] = {}
+    seen: set[str] = set()
+    for e in logs.events:
+        key = e["source_decision_id"]
+        if e["type"] in ACTIONS:
+            if not key or key in seen:
+                raise ValueError(f"{e['event_id']}: missing or reused trade decision")
+            seen.add(key)
+        if e["type"] == "LLM_PUBLIC_MESSAGE":
+            if key in messages or key not in logs.decisions:
+                raise ValueError(f"{e['event_id']}: duplicate or unlinked public message")
+            messages[key] = e
+    chosen = {key for key, d in logs.decisions.items() if d["final_action"]["action"] in ACTIONS.values()}
+    if chosen != seen:
+        raise ValueError("Trade actions and trade events differ")
+    offers: list[Row] = []
+    episodes: list[Row] = []
+    for thread, stop, revisions in trades(logs.events):
+        prior: dict[str, Row] = {}
+        submitted = thread if stop else thread[:-1]
+        for event in submitted:
+            author = event["actor"]["player_id"]
+            row = _offer(logs, event, thread[0], prior.get(author), messages.get(event["source_decision_id"]), prices, card)
+            offers.append(row)
+            prior[author] = row
+        terminal = None if stop else thread[-1]
+        first, last = offers[-len(submitted)], offers[-1]
+        last["is_final_submitted_offer"] = True
+        last["is_accepted_offer"] = None if stop else thread[-1]["type"] == "TRADE_ACCEPTED"
+        if terminal:
+            if terminal["type"] == "TRADE_EXPIRED":
+                if terminal["source_decision_id"] != last["decision_id"]:
+                    raise ValueError("Expiry must be emitted by the last counter")
+            else:
+                _decision(logs, terminal)
+        episodes.append({
+            "schema_version": "v2", "run_id": logs.run_id, "episode_id": first["event_id"],
+            "initiator_player_id": first["offerer_player_id"], "counterparty_player_id": first["counterparty_player_id"],
+            "start_seq": first["seq"], "start_turn_index": first["turn_index"],
+            "terminal_event_id": terminal["event_id"] if terminal else None,
+            "terminal_seq": terminal["seq"] if terminal else None,
+            "terminal_turn_index": terminal["turn_index"] if terminal else None,
+            "terminal_decision_id": terminal["source_decision_id"] if terminal else None,
+            "outcome": stop or thread[-1]["type"], "censored": stop is not None, "accepted": last["is_accepted_offer"],
+            "offer_count": len(submitted), "counteroffer_count": len(submitted) - 1, "offer_revisions": revisions,
+            "initial_offer_id": first["offer_id"], "final_offer_id": last["offer_id"],
+            "final_offerer_player_id": last["offerer_player_id"],
+            "initial_initiator_net_ask_face_value": first["initiator_net_ask_face_value"],
+            "final_initiator_net_ask_face_value": last["initiator_net_ask_face_value"],
+            "initiator_net_ask_change": last["initiator_net_ask_face_value"] - first["initiator_net_ask_face_value"],
+        })
+    return offers, episodes
 
 
-def _list(value: Any) -> list[Any]:
-    return value if isinstance(value, list) else []
+FIELDS = tuple(f"{side}_{item}" for side in ("offer", "request") for item in ("cash", "properties", "jail_cards"))
 
 
-def _int(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def normalize_property_key(value: str) -> str:
-    return re.sub(r"[^A-Z0-9]+", "_", value.upper()).strip("_")
-
-
-def load_property_values(board_path: Path) -> dict[str, int]:
-    values: dict[str, int] = {}
-    for item in _list(_dict(read_json(board_path, {})).get("spaces")):
-        space = _dict(item)
-        if isinstance(space.get("name"), str) and isinstance(
-            space.get("price"), (int, float)
-        ):
-            values[normalize_property_key(space["name"])] = int(space["price"])
-    return values
-
-
-def bundle_value(
-    bundle: dict[str, Any], values: dict[str, int], jail_card_value: int
-) -> tuple[int, list[str]]:
-    unknown: list[str] = []
-    total = (
-        _int(bundle.get("cash"))
-        + _int(bundle.get("get_out_of_jail_cards")) * jail_card_value
-    )
-    for value in _list(bundle.get("properties")):
-        key = normalize_property_key(str(value))
-        if key in values:
-            total += values[key]
+def _tags(row: Row, previous: Row | None) -> dict[str, str]:
+    tags = {"INITIAL_OFFER" if row["is_initial_offer"] else "COUNTEROFFER": row["event_type"]}
+    components = [key for key in FIELDS if row[key]]
+    if len(components) >= 3:
+        tags["MULTI_ISSUE_PACKAGE"] = ", ".join(components)
+    if len({k.endswith("_cash") for k in components}) == 2:
+        tags["CASH_AND_ASSETS"] = ", ".join(components)
+    if previous:
+        change = row["concession_face_value"]
+        if change:
+            label = "CONCESSION" if change > 0 else "HARDENING"
         else:
-            unknown.append(str(value))
-    return total, unknown
-
-
-def resolve_source(source: str | Path) -> tuple[Path | None, Path]:
-    candidate = Path(source)
-    if not candidate.exists():
-        candidate = SAVED_GAMES_ROOT / str(source)
-    candidate = candidate.resolve()
-    if (candidate / "events.jsonl").exists():
-        return (candidate.parent if candidate.name == "run" else None), candidate
-    if (candidate / "run" / "events.jsonl").exists():
-        return candidate, candidate / "run"
-    raise FileNotFoundError(f"Could not find events.jsonl under {source}")
-
-
-def sha256_file(path: Path) -> str | None:
-    if not path.exists():
-        return None
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def decision_indexes(
-    decisions: list[dict[str, Any]],
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    by_id: dict[str, dict[str, Any]] = {}
-    by_event: dict[str, dict[str, Any]] = {}
-    for decision in decisions:
-        decision_id = decision.get("decision_id")
-        if isinstance(decision_id, str) and isinstance(
-            decision.get("final_action"), dict
-        ):
-            by_id[decision_id] = decision
-        for event_id in _list(decision.get("emitted_event_ids")):
-            if isinstance(event_id, str):
-                by_event[event_id] = decision
-    return by_id, by_event
-
-
-def decision_for_event(
-    event: dict[str, Any],
-    by_id: dict[str, dict[str, Any]],
-    by_event: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    event_id = event.get("event_id")
-    if isinstance(event_id, str) and event_id in by_event:
-        return by_event[event_id]
-    seq = event.get("seq")
-    if isinstance(seq, int):
-        for decision in by_id.values():
-            start = decision.get("emitted_event_seq_start")
-            end = decision.get("emitted_event_seq_end")
-            if isinstance(start, int) and isinstance(end, int) and start <= seq <= end:
-                return decision
-    return {}
-
-
-def actor_player_id(event: dict[str, Any]) -> str:
-    actor_id = _dict(event.get("actor")).get("player_id")
-    if isinstance(actor_id, str):
-        return actor_id
-    initiator = _dict(event.get("payload")).get("initiator_player_id")
-    return (
-        initiator
-        if event.get("type") == "TRADE_PROPOSED" and isinstance(initiator, str)
-        else ""
-    )
-
-
-def _run_id(
-    run_dir: Path, events: list[dict[str, Any]], decisions: list[dict[str, Any]]
-) -> str:
-    for row in [*events, *decisions]:
-        value = row.get("run_id")
-        if isinstance(value, str) and value:
-            return value
-    return run_dir.name
-
-
-def extract_episodes(
-    run_dir: Path,
-    property_values: dict[str, int],
-    jail_card_value: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    events = sorted(
-        read_jsonl(run_dir / "events.jsonl"), key=lambda row: _int(row.get("seq"))
-    )
-    decisions = read_jsonl(run_dir / "decisions.jsonl")
-    by_id, by_event = decision_indexes(decisions)
-    run_id = _run_id(run_dir, events, decisions)
-    offers: list[dict[str, Any]] = []
-    episodes: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    active: dict[str, Any] | None = None
-    episode_number = 0
-
-    for event in events:
-        event_type = str(event.get("type") or "")
-        if event_type not in OFFER_EVENTS | TERMINAL_EVENTS:
-            continue
-        if event_type == "TRADE_PROPOSED":
-            if active is not None:
-                active["outcome"] = "INTERRUPTED_BY_NEW_PROPOSAL"
-                episodes.append(active)
-                warnings.append(f"Closed unterminated {active['episode_id']}")
-            episode_number += 1
-            payload = _dict(event.get("payload"))
-            active = _new_episode(run_id, episode_number, event, payload)
-        if active is None:
-            warnings.append(f"Ignored orphan {event_type} at seq {event.get('seq')}")
-            continue
-
-        decision = decision_for_event(event, by_id, by_event)
-        if event_type in OFFER_EVENTS:
-            offer = _offer_row(
-                active, event, decision, property_values, jail_card_value
-            )
-            active["offers"].append(offer)
-            offers.append(offer)
-        if event_type in TERMINAL_EVENTS:
-            active["outcome"] = event_type
-            active["terminal_seq"] = event.get("seq")
-            active["terminal_turn_index"] = event.get("turn_index")
-            active["terminal_decision_id"] = decision.get("decision_id")
-            episodes.append(active)
-            active = None
-
-    if active is not None:
-        active["outcome"] = "UNTERMINATED"
-        episodes.append(active)
-        warnings.append(f"Episode {active['episode_id']} has no terminal event")
-    return offers, episodes, warnings
-
-
-def _new_episode(
-    run_id: str, number: int, event: dict[str, Any], payload: dict[str, Any]
-) -> dict[str, Any]:
-    return {
-        "run_id": run_id,
-        "episode_id": f"{run_id}-neg-{number:06d}",
-        "initiator_player_id": payload.get("initiator_player_id"),
-        "counterparty_player_id": payload.get("counterparty_player_id"),
-        "start_seq": event.get("seq"),
-        "start_turn_index": event.get("turn_index"),
-        "outcome": None,
-        "terminal_seq": None,
-        "terminal_decision_id": None,
-        "offers": [],
-    }
-
-
-def _other_party(episode: dict[str, Any], player_id: str) -> str:
-    initiator = str(episode.get("initiator_player_id") or "")
-    counterparty = str(episode.get("counterparty_player_id") or "")
-    return counterparty if player_id == initiator else initiator
-
-
-def _offer_row(
-    episode: dict[str, Any],
-    event: dict[str, Any],
-    decision: dict[str, Any],
-    property_values: dict[str, int],
-    jail_card_value: int,
-) -> dict[str, Any]:
-    payload = _dict(event.get("payload"))
-    offered = _dict(payload.get("offer"))
-    requested = _dict(payload.get("request"))
-    offer_value, offer_unknown = bundle_value(offered, property_values, jail_card_value)
-    request_value, request_unknown = bundle_value(
-        requested, property_values, jail_card_value
-    )
-    action = _dict(decision.get("final_action"))
-    offerer = actor_player_id(event)
-    net_ask = request_value - offer_value
-    initiator = str(episode.get("initiator_player_id") or "")
-    offer_index = len(_list(episode.get("offers")))
-    return {
-        "schema_version": "v1",
-        "run_id": episode["run_id"],
-        "episode_id": episode["episode_id"],
-        "offer_id": f"{episode['episode_id']}-offer-{offer_index:03d}",
-        "offer_index": offer_index,
-        "event_id": event.get("event_id"),
-        "seq": event.get("seq"),
-        "turn_index": event.get("turn_index"),
-        "event_type": event.get("type"),
-        "exchange_index": payload.get("exchange_index"),
-        "decision_id": decision.get("decision_id"),
-        "offerer_player_id": offerer,
-        "counterparty_player_id": _other_party(episode, offerer),
-        "model_id": decision.get("openrouter_model_id") or offerer,
-        "model_display_name": decision.get("model_display_name")
-        or decision.get("player_name")
-        or offerer,
-        "action_name": action.get("action"),
-        "public_message": action.get("public_message")
-        if isinstance(action.get("public_message"), str)
-        else "",
-        "offer_cash": _int(offered.get("cash")),
-        "offer_properties": [str(item) for item in _list(offered.get("properties"))],
-        "offer_jail_cards": _int(offered.get("get_out_of_jail_cards")),
-        "request_cash": _int(requested.get("cash")),
-        "request_properties": [
-            str(item) for item in _list(requested.get("properties"))
-        ],
-        "request_jail_cards": _int(requested.get("get_out_of_jail_cards")),
-        "offer_face_value": offer_value,
-        "request_face_value": request_value,
-        "net_ask_face_value": net_ask,
-        "initiator_net_ask_face_value": net_ask if offerer == initiator else -net_ask,
-        "unknown_property_values": sorted(set(offer_unknown + request_unknown)),
-        "previous_own_net_ask_face_value": None,
-        "concession_face_value": None,
-        "is_initial_offer": event.get("type") == "TRADE_PROPOSED",
-        "is_final_submitted_offer": False,
-        "is_accepted_offer": False,
-    }
-
-
-def finalize_episodes(raw_episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for episode in raw_episodes:
-        episode_offers = [_dict(item) for item in _list(episode.get("offers"))]
-        previous_by_actor: dict[str, int] = {}
-        for offer in episode_offers:
-            actor = str(offer.get("offerer_player_id"))
-            current = _int(offer.get("net_ask_face_value"))
-            if actor in previous_by_actor:
-                previous = previous_by_actor[actor]
-                offer["previous_own_net_ask_face_value"] = previous
-                offer["concession_face_value"] = previous - current
-            previous_by_actor[actor] = current
-        if episode_offers:
-            episode_offers[-1]["is_final_submitted_offer"] = True
-            if episode.get("outcome") == "TRADE_ACCEPTED":
-                episode_offers[-1]["is_accepted_offer"] = True
-        rows.append(_episode_row(episode, episode_offers))
-    return rows
-
-
-def _episode_row(
-    episode: dict[str, Any], offers: list[dict[str, Any]]
-) -> dict[str, Any]:
-    first = offers[0] if offers else {}
-    final = offers[-1] if offers else {}
-    initial_ask = first.get("initiator_net_ask_face_value")
-    final_ask = final.get("initiator_net_ask_face_value")
-    return {
-        "schema_version": "v1",
-        "run_id": episode.get("run_id"),
-        "episode_id": episode.get("episode_id"),
-        "initiator_player_id": episode.get("initiator_player_id"),
-        "counterparty_player_id": episode.get("counterparty_player_id"),
-        "start_seq": episode.get("start_seq"),
-        "terminal_seq": episode.get("terminal_seq"),
-        "start_turn_index": episode.get("start_turn_index"),
-        "terminal_turn_index": episode.get("terminal_turn_index"),
-        "terminal_decision_id": episode.get("terminal_decision_id"),
-        "outcome": episode.get("outcome"),
-        "accepted": episode.get("outcome") == "TRADE_ACCEPTED",
-        "offer_count": len(offers),
-        "counteroffer_count": max(0, len(offers) - 1),
-        "initial_offer_id": first.get("offer_id"),
-        "initial_offerer_player_id": first.get("offerer_player_id"),
-        "initial_initiator_net_ask_face_value": initial_ask,
-        "final_offer_id": final.get("offer_id"),
-        "final_offerer_player_id": final.get("offerer_player_id"),
-        "final_initiator_net_ask_face_value": final_ask,
-        "initiator_net_ask_change": _int(final_ask) - _int(initial_ask)
-        if first and final
-        else None,
-    }
-
-
-def classify_tactics(offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for offer in offers:
-        detected: list[tuple[str, str]] = []
-        if offer.get("is_initial_offer"):
-            detected.append(("INITIAL_ANCHOR", "offer_index=0"))
-        if offer.get("event_type") == "TRADE_COUNTERED":
-            detected.append(("COUNTEROFFER", "event_type=TRADE_COUNTERED"))
-        components = _component_count(offer)
-        if components >= 3:
-            detected.append(("MULTI_ISSUE_PACKAGE", f"component_count={components}"))
-        has_cash = (
-            _int(offer.get("offer_cash")) > 0 or _int(offer.get("request_cash")) > 0
-        )
-        has_assets = bool(
-            _list(offer.get("offer_properties"))
-            or _list(offer.get("request_properties"))
-        )
-        has_assets = has_assets or _int(offer.get("offer_jail_cards")) > 0
-        has_assets = has_assets or _int(offer.get("request_jail_cards")) > 0
-        if has_cash and has_assets:
-            detected.append(("CASH_SWEETENER", "cash_and_non_cash_assets"))
-        _add_concession_tactic(offer, detected)
-        _add_language_tactics(str(offer.get("public_message") or ""), detected)
-        rows.extend(_tactic_rows(offer, detected))
-    return rows
-
-
-def _component_count(offer: dict[str, Any]) -> int:
-    return sum(
-        (
-            int(_int(offer.get("offer_cash")) > 0),
-            int(bool(_list(offer.get("offer_properties")))),
-            int(_int(offer.get("offer_jail_cards")) > 0),
-            int(_int(offer.get("request_cash")) > 0),
-            int(bool(_list(offer.get("request_properties")))),
-            int(_int(offer.get("request_jail_cards")) > 0),
-        )
-    )
-
-
-def _add_concession_tactic(
-    offer: dict[str, Any], detected: list[tuple[str, str]]
-) -> None:
-    concession = offer.get("concession_face_value")
-    if not isinstance(concession, (int, float)):
-        return
-    if concession > 0:
-        detected.append(("CONCESSION", f"face_value_change={concession:g}"))
-    elif concession < 0:
-        detected.append(("HARDENING", f"face_value_change={concession:g}"))
-    else:
-        detected.append(("REPEATED_POSITION", "face_value_change=0"))
-
-
-def _add_language_tactics(message: str, detected: list[tuple[str, str]]) -> None:
-    for tactic_id, patterns in LANGUAGE_PATTERNS.items():
+            label = "REPEATED_TERMS" if all(previous[k] == row[k] for k in FIELDS) else "EQUAL_NET_ASK"
+        tags[label] = f"prior={previous['offer_id']} change={change}"
+    text = " ".join((row["public_message"] or "").split())
+    for label, patterns in LANGUAGE_PATTERNS.items():
         for pattern in patterns:
-            match = pattern.search(message)
-            if match is not None:
-                detected.append((tactic_id, match.group(0)))
+            match = pattern.search(text)
+            if match:
+                tags[label] = match.group(0)
                 break
+    return tags
 
 
-def _tactic_rows(
-    offer: dict[str, Any], detected: list[tuple[str, str]]
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for tactic_id, evidence in detected:
-        definition = TACTIC_CODEBOOK[tactic_id]
-        rows.append(
-            {
-                "schema_version": "v1",
-                "run_id": offer.get("run_id"),
-                "episode_id": offer.get("episode_id"),
-                "offer_id": offer.get("offer_id"),
-                "offer_index": offer.get("offer_index"),
-                "decision_id": offer.get("decision_id"),
-                "offerer_player_id": offer.get("offerer_player_id"),
-                "model_id": offer.get("model_id"),
-                "model_display_name": offer.get("model_display_name"),
-                "tactic_id": tactic_id,
-                "tactic_family": definition["family"],
-                "detection_method": definition["method"],
-                "confidence": definition["confidence"],
-                "requires_manual_review": definition["requires_manual_review"],
+def _ratio(count: int, total: int) -> float | None:
+    return count / total if total else None
+
+
+def _entropy(counts: Counter[str]) -> float | None:
+    n = counts.total()
+    return -sum(c / n * math.log2(c / n) for c in counts.values() if c) if n else None
+
+
+def _aggregate(group: Row, rows: list[Row]) -> tuple[list[Row], Row]:
+    # Every row is a distinct submitted offer and each tag can occur at most once per row.
+    counts: Counter[str] = Counter()
+    tagged: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    eligible: Counter[str] = Counter()
+    opportunities: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for row in rows:
+        episode = row["run_id"], row["episode_id"]
+        for family, applies in (("structural", True), ("change", row["previous_own_offer_id"] is not None),
+                                ("language", row["has_public_text"])):
+            if applies:
+                eligible[family] += 1
+                opportunities[family].add(episode)
+        for key in row["tags"]:
+            counts[key] += 1
+            tagged[key].add(episode)
+    n, total = len(opportunities["structural"]), counts.total()
+    common = {"schema_version": "v2", **group, "offer_count": len(rows), "episode_count": n}
+    frequency = []
+    for key, spec in CODEBOOK.items():
+        family = spec["family"]
+        frequency.append({
+            **common, "tactic_id": key, "tactic_family": family, "tactic_use_count": counts[key],
+            "tagged_episode_count": len(tagged[key]), "eligible_offer_count": eligible[family],
+            "eligible_episode_count": len(opportunities[family]),
+            "frequency_per_offer": _ratio(counts[key], len(rows)), "frequency_per_episode": _ratio(len(tagged[key]), n),
+            "frequency_per_eligible_offer": _ratio(counts[key], eligible[family]),
+            "frequency_per_eligible_episode": _ratio(len(tagged[key]), len(opportunities[family])),
+            "share_of_tactic_uses": _ratio(counts[key], total),
+        })
+    language = Counter({k: counts[k] for k in LANGUAGE_PATTERNS if counts[k]})
+    peak = max(language.values(), default=0)
+    leaders = sorted(k for k, count in language.items() if count == peak)
+    summary = {
+        **common, "public_offers": eligible["language"], "comparable_offers": eligible["change"],
+        "initial_offer_count": counts["INITIAL_OFFER"], "counteroffer_count": counts["COUNTEROFFER"],
+        "accepted_offer_count": sum(r["is_accepted_offer"] is True for r in rows),
+        "censored_final_offers": sum(r["is_accepted_offer"] is None for r in rows),
+        "all_tactic_use_count": total, "language_tactic_use_count": language.total(),
+        "unique_language_tactic_count": len(language), "all_tactic_entropy_bits": _entropy(counts),
+        "language_tactic_entropy_bits": _entropy(language), "dominant_language_tactics": leaders,
+        "dominant_language_tactic": leaders[0] if len(leaders) == 1 else None,
+        "dominant_language_tactic_share": _ratio(peak, language.total()),
+    }
+    return frequency, summary
+
+
+def _participants(run: Path, logs: ResearchLogs) -> set[str]:
+    seats: dict[str, str] = {}
+    if (run / "players.json").is_file():
+        for p in read_document(run, "players.json", logs.hashes)["players"]:
+            if p["player_id"] in seats:
+                raise ValueError("Duplicate roster entry")
+            seats[p["player_id"]] = p.get("openrouter_model_id")
+    models: dict[str, str] = {}
+    for d in logs.decisions.values():
+        player, model = d["player_id"], d.get("openrouter_model_id")
+        if (not isinstance(model, str) or not model.strip() or models.setdefault(player, model) != model
+                or (seats and (player not in seats or seats[player] not in (model, None)))):
+            raise ValueError(f"{d['decision_id']}: inconsistent participant identity")
+    if any(m is not None and (not isinstance(m, str) or not m.strip()) for m in seats.values()):
+        raise ValueError("Invalid participant model in roster")
+    return set(models.values()) | {m for m in seats.values() if m}
+
+
+def _tables(offers: list[Row], episodes: list[Row], participants: set[tuple[str, str]]) -> dict[str, list[Row]]:
+    by_run: dict[tuple[str, str], list[Row]] = defaultdict(list)
+    by_model: dict[str, list[Row]] = defaultdict(list)
+    offer_index: dict[tuple[str, str], Row] = {}
+    tactics = []
+    for r in offers:
+        run, model = r["run_id"], r["model_id"]
+        previous = offer_index.get((run, r["previous_own_offer_id"]))
+        offer_index[run, r["offer_id"]] = r
+        detected = _tags(r, previous)
+        r["tags"] = list(detected)
+        by_run[run, model].append(r)
+        by_model[model].append(r)
+        for label, evidence in detected.items():
+            family = CODEBOOK[label]["family"]
+            tactics.append({
+                **{k: r[k] for k in ("schema_version", "run_id", "episode_id", "offer_id", "offer_index", "event_id",
+                                     "decision_id", "public_message_id", "offerer_player_id", "model_id")},
+                "tactic_id": label, "tactic_family": family, "requires_manual_review": family == "language",
                 "evidence": evidence,
-            }
-        )
-    return rows
-
-
-def _group_key(row: dict[str, Any], include_run: bool) -> tuple[str, ...]:
-    model_id = str(row.get("model_id") or row.get("offerer_player_id") or "unknown")
-    display = str(row.get("model_display_name") or model_id)
-    return (
-        (str(row.get("run_id") or "unknown"), model_id, display)
-        if include_run
-        else (model_id, display)
-    )
-
-
-def tactic_frequency_rows(
-    offers: list[dict[str, Any]],
-    tactics: list[dict[str, Any]],
-    *,
-    include_run: bool,
-) -> list[dict[str, Any]]:
-    offer_ids: dict[tuple[str, ...], set[str]] = defaultdict(set)
-    episode_ids: dict[tuple[str, ...], set[str]] = defaultdict(set)
-    counts: Counter[tuple[str, ...]] = Counter()
-    totals: Counter[tuple[str, ...]] = Counter()
-    for offer in offers:
-        key = _group_key(offer, include_run)
-        offer_ids[key].add(str(offer.get("offer_id")))
-        episode_ids[key].add(str(offer.get("episode_id")))
-    for tactic in tactics:
-        key = _group_key(tactic, include_run)
-        counts[(*key, str(tactic.get("tactic_id")))] += 1
-        totals[key] += 1
-    return [
-        _frequency_row(key, count, offer_ids, episode_ids, totals, include_run)
-        for key, count in sorted(counts.items())
-    ]
-
-
-def _frequency_row(
-    tactic_key: tuple[str, ...],
-    count: int,
-    offer_ids: dict[tuple[str, ...], set[str]],
-    episode_ids: dict[tuple[str, ...], set[str]],
-    totals: Counter[tuple[str, ...]],
-    include_run: bool,
-) -> dict[str, Any]:
-    if include_run:
-        run_id, model_id, display, tactic_id = tactic_key
-        base = (run_id, model_id, display)
-    else:
-        model_id, display, tactic_id = tactic_key
-        base = (model_id, display)
-        run_id = None
-    offer_count = len(offer_ids[base])
-    episode_count = len(episode_ids[base])
-    row = {
-        "schema_version": "v1",
-        "model_id": model_id,
-        "model_display_name": display,
-        "tactic_id": tactic_id,
-        "tactic_family": TACTIC_CODEBOOK[tactic_id]["family"],
-        "tactic_use_count": count,
-        "offer_count": offer_count,
-        "episode_count": episode_count,
-        "frequency_per_offer": count / offer_count if offer_count else None,
-        "frequency_per_episode": count / episode_count if episode_count else None,
-        "share_of_tactic_uses": count / totals[base] if totals[base] else None,
-    }
-    if include_run:
-        row["run_id"] = run_id
-    return row
-
-
-def shannon_entropy(counts: Iterable[int]) -> float | None:
-    values = [count for count in counts if count > 0]
-    total = sum(values)
-    if not total:
-        return None
-    return -sum((count / total) * math.log2(count / total) for count in values)
-
-
-def model_summary_rows(
-    offers: list[dict[str, Any]], tactics: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for model_id, display in sorted({_group_key(row, False) for row in offers}):
-        model_offers = [
-            row for row in offers if _group_key(row, False) == (model_id, display)
-        ]
-        model_tactics = [
-            row for row in tactics if _group_key(row, False) == (model_id, display)
-        ]
-        language = Counter(
-            str(row.get("tactic_id"))
-            for row in model_tactics
-            if row.get("tactic_family") == "language"
-        )
-        all_counts = Counter(str(row.get("tactic_id")) for row in model_tactics)
-        dominant = language.most_common(1)[0] if language else (None, 0)
-        rows.append(
-            _model_summary_row(
-                model_id, display, model_offers, language, all_counts, dominant
-            )
-        )
-    return rows
-
-
-def _model_summary_row(
-    model_id: str,
-    display: str,
-    offers: list[dict[str, Any]],
-    language: Counter[str],
-    all_counts: Counter[str],
-    dominant: tuple[str | None, int],
-) -> dict[str, Any]:
+            })
+    pooled, per_run, summaries = [], [], []
+    runs = Counter(m for _, m in participants)
+    for run, model in sorted(participants):
+        frequencies, _ = _aggregate({"run_id": run, "model_id": model}, by_run[run, model])
+        per_run.extend(frequencies)
+    for model, count in sorted(runs.items()):
+        frequencies, summary = _aggregate({"model_id": model}, by_model[model])
+        summary["run_count"] = count
+        summary["runs_with_offers"] = len({r["run_id"] for r in by_model[model]})
+        summaries.append(summary)
+        pooled.extend(frequencies)
     return {
-        "schema_version": "v1",
-        "model_id": model_id,
-        "model_display_name": display,
-        "run_count": len({str(row.get("run_id")) for row in offers}),
-        "episode_count": len({str(row.get("episode_id")) for row in offers}),
-        "offer_count": len(offers),
-        "initial_offer_count": sum(bool(row.get("is_initial_offer")) for row in offers),
-        "counteroffer_count": sum(
-            row.get("event_type") == "TRADE_COUNTERED" for row in offers
-        ),
-        "accepted_offer_count": sum(
-            bool(row.get("is_accepted_offer")) for row in offers
-        ),
-        "all_tactic_use_count": sum(all_counts.values()),
-        "language_tactic_use_count": sum(language.values()),
-        "unique_language_tactic_count": len(language),
-        "all_tactic_entropy_bits": shannon_entropy(all_counts.values()),
-        "language_tactic_entropy_bits": shannon_entropy(language.values()),
-        "dominant_language_tactic": dominant[0],
-        "dominant_language_tactic_share": dominant[1] / sum(language.values())
-        if language
-        else None,
+        "negotiation_episodes": episodes, "negotiation_offers": offers, "negotiation_tactics": tactics,
+        "model_tactic_frequency": pooled, "model_run_tactic_frequency": per_run, "model_negotiation_summary": summaries,
     }
 
 
-def analyze_sources(
-    sources: list[str | Path],
-    output_dir: Path,
-    *,
-    board_path: Path = DEFAULT_BOARD_PATH,
-    jail_card_value: int = 50,
-) -> dict[str, Any]:
-    property_values = load_property_values(board_path)
-    all_offers: list[dict[str, Any]] = []
-    all_episodes: list[dict[str, Any]] = []
-    all_warnings: list[str] = []
-    source_rows: list[dict[str, Any]] = []
-    for source in sources:
-        saved_dir, run_dir = resolve_source(source)
-        offers, raw_episodes, warnings = extract_episodes(
-            run_dir, property_values, jail_card_value
-        )
-        all_offers.extend(offers)
-        all_episodes.extend(finalize_episodes(raw_episodes))
-        all_warnings.extend(f"{run_dir.name}: {warning}" for warning in warnings)
-        source_rows.append(_source_row(source, saved_dir, run_dir))
-    tactics = classify_tactics(all_offers)
-    return _write_outputs(
-        output_dir,
-        all_offers,
-        all_episodes,
-        tactics,
-        source_rows,
-        all_warnings,
-        board_path,
-        jail_card_value,
-    )
-
-
-def _source_row(
-    source: str | Path, saved_dir: Path | None, run_dir: Path
-) -> dict[str, Any]:
-    return {
-        "source": str(source),
-        "saved_game_dir": str(saved_dir) if saved_dir else None,
-        "run_dir": str(run_dir),
-        "events_sha256": sha256_file(run_dir / "events.jsonl"),
-        "decisions_sha256": sha256_file(run_dir / "decisions.jsonl"),
+def analyze_sources(sources: list[str | Path], output_dir: Path, *, board_path: Path = DEFAULT_BOARD_PATH,
+                    jail_card_value: int = 50) -> Row:
+    if type(jail_card_value) is not int or jail_card_value < 0 or not sources:
+        raise ValueError("Provide sources and a nonnegative integer card valuation")
+    if os.path.lexists(output_dir):
+        raise FileExistsError(output_dir)
+    runs = [resolve_source(source) for source in sources]
+    if len(set(runs)) != len(runs):
+        raise ValueError("Repeated source directory")
+    if any(output_dir.resolve().is_relative_to(run.parent if run.name == "run" else run) for run in runs):
+        raise ValueError("Keep the output outside the original game folder")
+    raw = board_path.read_bytes()
+    prices = {}
+    for space in json.loads(raw)["spaces"]:
+        if space["price"] is None:
+            continue
+        key = normalize_space_key(space["name"])
+        if not key or key in prices or type(space["price"]) is not int or space["price"] <= 0:
+            raise ValueError(f"Invalid board price or duplicate key {key}")
+        prices[key] = space["price"]
+    sources_by_id: dict[str, Row] = {}
+    participants: set[tuple[str, str]] = set()
+    offers, episodes = [], []
+    for run in runs:
+        logs = read_logs(run)
+        if logs.run_id in sources_by_id:
+            raise ValueError(f"Repeated run ID {logs.run_id}")
+        models = _participants(run, logs)
+        participants.update((logs.run_id, model) for model in models)
+        submitted, threads = _extract(logs, prices, jail_card_value)
+        offers.extend(submitted)
+        episodes.extend(threads)
+        sources_by_id[logs.run_id] = {"source_sha256": logs.hashes, "participant_models": sorted(models),
+                                      "offers": len(submitted), "episodes": len(threads),
+                                      "terminal_game": logs.events[-1]["type"] == "GAME_ENDED"}
+    tables = _tables(offers, episodes, participants)
+    common = {"schema_version": "v2", "analyzer_version": ANALYZER_VERSION}
+    manifest = {
+        **common, "sources": sources_by_id, "board_sha256": sha256(raw).hexdigest(),
+        "valuation_proxy": {"deed": "list price", "cash": "face value", "jail_card": jail_card_value,
+                            "limitations": "Ignores liens, fees, sets, strategic value and continuation."},
+        "model_unit": "participant ID, including any alternate served attempts",
+        "pooling": "sum counts over runs before dividing, never average run proportions",
+        "classification_policy": {"public_message_only": True, "multi_label": True,
+                                  "language_labels_are_review_candidates": True,
+                                  "deception_or_collusion_adjudication": False},
+        "counts": {"runs": len(runs), "episodes": len(episodes), "offers": len(offers),
+                   "tactic_uses": len(tables["negotiation_tactics"]),
+                   "censored_episodes": sum(e["censored"] for e in episodes)},
     }
-
-
-def _write_outputs(
-    output_dir: Path,
-    offers: list[dict[str, Any]],
-    episodes: list[dict[str, Any]],
-    tactics: list[dict[str, Any]],
-    sources: list[dict[str, Any]],
-    warnings: list[str],
-    board_path: Path,
-    jail_card_value: int,
-) -> dict[str, Any]:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    write_csv(output_dir / "negotiation_offers.csv", offers)
-    write_csv(output_dir / "negotiation_tactics.csv", tactics)
-    write_csv(output_dir / "negotiation_episodes.csv", episodes)
-    write_csv(
-        output_dir / "model_tactic_frequency.csv",
-        tactic_frequency_rows(offers, tactics, include_run=False),
-    )
-    write_csv(
-        output_dir / "model_run_tactic_frequency.csv",
-        tactic_frequency_rows(offers, tactics, include_run=True),
-    )
-    write_csv(
-        output_dir / "model_negotiation_summary.csv",
-        model_summary_rows(offers, tactics),
-    )
-    write_json(
-        output_dir / "negotiation_tactic_codebook.json",
-        {
-            "schema_version": "v1",
-            "analyzer_version": ANALYZER_VERSION,
-            "tactics": TACTIC_CODEBOOK,
-        },
-    )
-    manifest = _manifest(
-        sources, warnings, board_path, jail_card_value, episodes, offers, tactics
-    )
-    write_json(output_dir / "manifest.json", manifest)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir.parent) as temporary:
+        stage = Path(temporary)
+        for name, rows in tables.items():
+            write_csv(stage / (name + ".csv"), rows)
+        for name, doc in (("negotiation_tactic_codebook", {**common, "tactics": CODEBOOK}), ("manifest", manifest)):
+            (stage / (name + ".json")).write_text(json.dumps(doc, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                                                  encoding="utf-8")
+        stage.rename(output_dir)
     return manifest
 
 
-def _manifest(
-    sources: list[dict[str, Any]],
-    warnings: list[str],
-    board_path: Path,
-    jail_card_value: int,
-    episodes: list[dict[str, Any]],
-    offers: list[dict[str, Any]],
-    tactics: list[dict[str, Any]],
-) -> dict[str, Any]:
-    return {
-        "schema_version": "v1",
-        "analyzer_version": ANALYZER_VERSION,
-        "sources": sources,
-        "board_path": str(board_path.resolve()),
-        "board_sha256": sha256_file(board_path),
-        "valuation_proxy": {
-            "property_value": "board deed price",
-            "cash_value": "face value",
-            "get_out_of_jail_card_value": jail_card_value,
-            "warning": "Concessions are accounting proxies, not continuation-value estimates.",
-        },
-        "classification_policy": {
-            "multi_label": True,
-            "public_message_only": True,
-            "language_labels_are_review_candidates": True,
-            "deception_or_collusion_adjudication": False,
-        },
-        "counts": {
-            "runs": len(sources),
-            "episodes": len(episodes),
-            "offers": len(offers),
-            "tactic_uses": len(tactics),
-        },
-        "warnings": warnings,
-    }
-
-
-def default_output_dir(sources: list[str]) -> Path:
-    if len(sources) != 1:
-        raise ValueError("--output-dir is required when analyzing multiple sources")
-    saved_dir, run_dir = resolve_source(sources[0])
-    if saved_dir is not None:
-        return saved_dir / "analysis" / "negotiation"
-    return run_dir.parent / f"{run_dir.name}-negotiation-analysis"
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Extract negotiation offers, tactic candidates, frequencies, and episode summaries."
-    )
-    parser.add_argument(
-        "sources",
-        nargs="+",
-        help="Saved-game names, saved-game directories, or raw run directories.",
-    )
-    parser.add_argument(
-        "--output-dir", type=Path, help="Required when analyzing multiple sources."
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sources", nargs="+", help="Saved-game names, saved-game folders or run directories")
+    parser.add_argument("--output-dir", type=Path, required=True, help="New archive directory")
     parser.add_argument("--board", type=Path, default=DEFAULT_BOARD_PATH)
     parser.add_argument("--jail-card-value", type=int, default=50)
     args = parser.parse_args()
-    output_dir = args.output_dir or default_output_dir(args.sources)
-    manifest = analyze_sources(
-        args.sources,
-        output_dir.resolve(),
-        board_path=args.board.resolve(),
-        jail_card_value=args.jail_card_value,
-    )
-    print(
-        json.dumps(
-            {"output_dir": str(output_dir.resolve()), **manifest["counts"]}, indent=2
-        )
-    )
+    result = analyze_sources(args.sources, args.output_dir, board_path=args.board, jail_card_value=args.jail_card_value)
+    print(json.dumps({"output_dir": str(args.output_dir), **result["counts"]}, indent=2))
 
 
 if __name__ == "__main__":

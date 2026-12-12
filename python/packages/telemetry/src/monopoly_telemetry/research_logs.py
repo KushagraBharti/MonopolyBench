@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .board import normalize_space_key
 from .writer_jsonl import decode_json, iter_jsonl_strict
 
 Row = dict[str, Any]
@@ -253,3 +254,56 @@ def episodes(events: list[Row], opening: str) -> Iterator[tuple[list[Row], str |
             active = []
     if active:
         yield active, "OPEN_AT_RUN_END"
+
+
+Bundle = tuple[int, tuple[str, ...], int]
+
+
+def _bundle(row: Row) -> Bundle:
+    props = row.get("properties")
+    cash, cards = row.get("cash"), row.get("get_out_of_jail_cards")
+    if (type(cash) is not int or cash < 0 or type(cards) is not int or cards < 0 or not isinstance(props, list)
+            or not all(isinstance(p, str) and normalize_space_key(p) for p in props)):
+        raise ValueError("Incomplete or malformed trade bundle")
+    deeds = tuple(sorted(normalize_space_key(p) for p in props))
+    if len(set(deeds)) != len(deeds):
+        raise ValueError("Repeated deed within a trade bundle")
+    return cash, deeds, cards
+
+
+def terms(row: Row) -> tuple[Bundle, Bundle]:
+    return _bundle(row["offer"]), _bundle(row["request"])
+
+
+def trades(events: list[Row]) -> Iterator[tuple[list[Row], str | None, int]]:
+    """Validate each serial negotiation and compare terms from the initiator's perspective."""
+    for thread, stop in episodes(events, "TRADE_PROPOSED"):
+        first = thread[0]["payload"]
+        parties = (_identifier(first, "initiator_player_id"), _identifier(first, "counterparty_player_id"))
+        limit = first.get("max_exchanges")
+        if parties[0] == parties[1] or type(limit) is not int or limit < 1:
+            raise ValueError("Invalid trade participants or exchange limit")
+        revisions = 0
+        previous = last = None
+        for i, event in enumerate(thread):
+            kind, payload = event["type"], event["payload"]
+            actor = event["actor"]["player_id"]
+            terminal = kind in TERMINALS["TRADE_PROPOSED"]
+            index = i - int(terminal)
+            if (type(payload.get("exchange_index")) is not int or payload["exchange_index"] != index
+                    or payload.get("max_exchanges") != limit or index > limit
+                    or any(payload.get(k) != first[k] for k in ("initiator_player_id", "counterparty_player_id"))):
+                raise ValueError(f"{event['event_id']}: inconsistent exchange")
+            side = terms(payload)
+            if terminal:
+                expired = kind == "TRADE_EXPIRED"
+                expected = None if expired else parties[i % 2]
+                if actor != expected or side != last or expired != (index == limit):
+                    raise ValueError(f"{event['event_id']}: inconsistent trade outcome")
+            else:
+                if kind not in {"TRADE_PROPOSED", "TRADE_COUNTERED"} or actor != parties[i % 2]:
+                    raise ValueError(f"{event['event_id']}: inconsistent proposer")
+                current = side if actor == parties[0] else side[::-1]
+                revisions += int(previous is not None and previous != current)
+                previous, last = current, side
+        yield thread, stop, revisions
