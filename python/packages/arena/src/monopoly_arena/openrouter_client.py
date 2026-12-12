@@ -12,6 +12,7 @@ import httpx
 
 from monopoly_telemetry.writer_jsonl import decode_json
 
+from .execution_policy import demo_enabled
 from .player_config import normalize_provider, normalize_reasoning
 
 
@@ -72,6 +73,8 @@ class OpenRouterClient:
         self._api_key = api_key or os.getenv("OPENROUTER_API_KEY")
         self._base_url = base_url.rstrip("/")
         test_mode = os.getenv("MB_TEST_MODE") == "1"
+        if demo_enabled() and not test_mode:
+            raise ValueError("Demo mode requires the local mock gateway. Start the demo container.")
         if test_mode:
             from urllib.parse import urlparse
             if urlparse(self._base_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
