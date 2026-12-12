@@ -29,12 +29,14 @@ export const LiveBenchPage = () => {
   const latestEvent = useGameStore((state) => state.events[0]);
   const apiBase = useMemo(() => getApiBaseUrl(), []);
   const highlightTimerRef = useRef<number | null>(null);
-  const [rightTab, setRightTab] = useState<'dev' | 'feed'>('dev');
+  const [rightTab, setRightTab] = useState<'Events' | 'Feed'>('Events');
+  const inspectorOpen = useGameStore(state => state.inspectorOpen);
+  const setInspectorOpen = useGameStore(state => state.setInspectorOpen);
 
   const runState = useMemo(() => {
     if (runStatus.running && runStatus.paused) return 'PAUSED';
     if (runStatus.running) return 'RUNNING';
-    if (snapshot?.phase === 'GAME_OVER') return 'ENDED';
+    if (snapshot?.phase === 'GAME_OVER' && runStatus.runId) return 'ENDED';
     if (runStatus.runId) return 'STOPPED';
     return 'IDLE';
   }, [runStatus.running, runStatus.paused, runStatus.runId, snapshot?.phase]);
@@ -42,10 +44,10 @@ export const LiveBenchPage = () => {
   useEffect(() => {
     const client = new WsClient(getWsUrl(), {
       onHello: (payload) => setRunStatus({ runId: payload.run_id }),
-      onSnapshot: (payload) => setSnapshot(payload),
-      onEvent: (payload) => pushEvent(payload),
+      onSnapshot: setSnapshot,
+      onEvent: pushEvent,
       onError: (payload) => setStatus('disconnected', payload.message),
-      onStatusChange: (status, error) => setStatus(status, error),
+      onStatusChange: setStatus,
     });
     client.connect();
     return () => client.close();
@@ -109,125 +111,73 @@ export const LiveBenchPage = () => {
     if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
   }, []);
 
-  const isConnected = connection.status === 'connected';
-  const runBadgeLabel = runState;
+  const button = 'inline-flex min-h-8 items-center justify-center rounded-[2px] border-[1.5px] border-black bg-white px-2 text-[10px] font-bold uppercase shadow-neo-sm hover:-translate-y-px hover:shadow-neo transition-all duration-100';
+  const badge = runState === 'RUNNING' ? 'info' : runState === 'PAUSED' ? 'warning' : runState === 'ENDED' ? 'success' : 'neutral';
 
-  return (
-    <div className="relative flex min-h-screen w-full flex-col overflow-y-auto bg-neo-bg font-sans text-black lg:h-screen lg:flex-row lg:overflow-hidden">
-      <aside className="z-30 flex w-full flex-col border-b-2 border-black bg-white shadow-[4px_0_16px_rgba(0,0,0,0.06)] lg:h-full lg:w-[22rem] lg:border-b-0 lg:border-r-2 2xl:w-[24rem]">
-        <header className="px-3 py-2.5 border-b-2 border-black bg-neo-bg/60 shrink-0">
-          <div className="flex flex-col gap-2 2xl:flex-row 2xl:items-center 2xl:justify-between">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <h1 className="text-base font-black uppercase tracking-normal leading-none">
-                Monopoly<span className="text-neo-pink ml-0.5">Bench</span>
-              </h1>
-              <a
-                href="/micro/detail"
-                className="inline-flex min-h-8 items-center px-2.5 py-1 text-[9px] font-black uppercase border-[1.5px] border-black rounded-[2px] bg-white shadow-neo-sm hover:-translate-y-px hover:shadow-neo transition-all duration-100"
-              >
-                Micro Suite
-              </a>
-              <a
-                href="/batches"
-                className="inline-flex min-h-8 items-center px-2.5 py-1 text-[9px] font-black uppercase border-[1.5px] border-black rounded-[2px] bg-white shadow-neo-sm hover:-translate-y-px hover:shadow-neo transition-all duration-100"
-              >
-                Batches
-              </a>
-              {runStatus.runId ? (
-                <a
-                  href={`/runs/${encodeURIComponent(runStatus.runId)}/replay`}
-                  className="inline-flex min-h-8 items-center px-2.5 py-1 text-[9px] font-black uppercase border-[1.5px] border-black rounded-[2px] bg-white shadow-neo-sm hover:-translate-y-px hover:shadow-neo transition-all duration-100"
-                >
-                  Replay
-                </a>
-              ) : null}
-            </div>
+  return <>
+    <div inert={inspectorOpen || undefined} className="grid grid-cols-1 min-h-screen bg-neo-bg font-sans text-black lg:h-screen lg:grid-cols-[22rem_minmax(0,1fr)_21rem] lg:grid-rows-[auto_minmax(0,1fr)] lg:overflow-hidden 2xl:grid-cols-[24rem_minmax(0,1fr)_23rem]">
+      <header className="border-b-2 border-black bg-white lg:col-start-1 lg:row-start-1 lg:border-r-2 lg:border-b lg:border-b-black/10">
+        <div className="space-y-2.5 px-3 py-2.5 border-b-2 border-black bg-neo-bg/60">
+          <div className="flex items-center justify-between">
+            <h1 className="text-base font-black uppercase leading-none">Monopoly<span className="text-neo-pink ml-0.5">Bench</span></h1>
             <div className="flex items-center gap-1.5">
-              <span className={cn(
-                "w-2 h-2 rounded-full transition-colors duration-300",
-                isConnected ? "bg-neo-green" : "bg-neo-pink animate-pulse"
-              )} />
-              <NeoBadge
-                variant={
-                  runState === 'RUNNING' ? 'info' :
-                    runState === 'PAUSED' ? 'warning' :
-                      runState === 'ENDED' ? 'success' :
-                        'neutral'
-                }
-                className="text-[8px] py-0 px-1.5"
-              >
-                {runBadgeLabel}
-              </NeoBadge>
+              <span role="status" title={connection.lastError ?? connection.status} className={cn(
+                'size-2 rounded-full', connection.status === 'connected' ? 'bg-green-600' : 'bg-neo-pink animate-pulse'
+              )}><span className="sr-only">Live updates {connection.status}</span></span>
+              <NeoBadge variant={badge}>{runState}</NeoBadge>
             </div>
           </div>
-        </header>
-
-        <div className="flex-1 flex flex-col min-h-0 bg-neo-bg/30">
-          <div className="shrink-0 p-2 border-b border-black/10 bg-white z-10">
-            <GameControls />
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-2 min-h-0 relative brutal-scroll">
-            <div className="mb-2">
-              <PlayerStackPanel />
-            </div>
-            {(snapshot?.auction || snapshot?.trade) && (
-              <div className="flex flex-col gap-2 mt-2">
-                {snapshot.auction && <AuctionPanel auction={snapshot.auction} players={snapshot.players} />}
-                {snapshot.trade && <TradeInspectorPanel trade={snapshot.trade} players={snapshot.players} />}
-              </div>
-            )}
-          </div>
+          <nav aria-label="Benchmark tools" className="flex flex-wrap gap-2">
+            <a href="/micro/detail" className={button}>Micro Suite</a>
+            <a href="/batches" className={button}>Batches</a>
+            <a href="/runs" className={button}>Runs</a>
+            {runStatus.runId && <a href={`/runs/${encodeURIComponent(runStatus.runId)}/replay`} className={button}>Replay</a>}
+          </nav>
         </div>
-      </aside>
+        <div className="p-2"><GameControls /></div>
+      </header>
 
-      <main className="relative flex min-h-[32rem] min-w-0 flex-1 items-center justify-start overflow-x-auto overflow-y-hidden bg-neo-bg p-3 brutal-scroll lg:h-full lg:justify-center lg:overflow-hidden lg:p-4">
+      <main className="relative flex min-w-0 items-center justify-center overflow-hidden p-2 sm:p-4 lg:col-start-2 lg:row-start-1 lg:row-span-2">
         <div className="bench-backdrop" />
-
         <Board
           spaces={snapshot?.board ?? []}
-          players={snapshot?.players ?? []}
+          players={snapshot?.run_id === 'idle' ? [] : snapshot?.players ?? []}
           activePlayerId={snapshot?.active_player_id ?? null}
           phase={snapshot?.phase}
           highlightState={highlights}
-          className="relative z-10 aspect-square w-full min-w-[34rem] max-w-[min(100%,calc(100vh-2rem))] lg:min-w-0"
+          label={`Monopoly board at turn ${snapshot?.turn_index ?? 0}`}
+          className="z-10 aspect-square w-full max-w-[min(100%,calc(100vh-2rem))] p-1 sm:p-3"
         />
         <BoardEffectsLayer key={logResetId} />
       </main>
 
-      <aside className="z-20 flex w-full flex-col border-t-2 border-black bg-white shadow-[-4px_0_16px_rgba(0,0,0,0.06)] lg:h-full lg:w-[21rem] lg:border-l-2 lg:border-t-0 2xl:w-[23rem]">
-        <div className="px-3 py-2.5 border-b-2 border-black flex justify-between items-center bg-neo-bg/60">
-          <div className="flex items-center gap-1">
-            {(['dev', 'feed'] as const).map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setRightTab(tab)}
-                className={cn(
-                  "min-h-8 px-3 py-1 text-[10px] font-bold uppercase border-[1.5px] border-black rounded-[2px] transition-all duration-100 select-none",
-                  rightTab === tab
-                    ? "bg-black text-white shadow-none"
-                    : "bg-white text-black shadow-neo-sm hover:-translate-y-px hover:shadow-neo"
-                )}
-              >
-                {tab === 'dev' ? 'Events' : 'Feed'}
-              </button>
-            ))}
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[9px] font-bold uppercase text-gray-400 tracking-wide">Turn</span>
-            <span className="text-lg font-mono font-black leading-none tabular-nums">{snapshot?.turn_index ?? 0}</span>
-          </div>
-        </div>
-        <div className="flex-1 min-h-0 relative">
-          {rightTab === 'dev' ? <EventFeed /> : <ChatFeed key={`chat-${logResetId}`} />}
-        </div>
+      <aside aria-label="Players" className="space-y-2 p-2 min-h-0 border-t-2 border-black bg-white/60 brutal-scroll lg:col-start-1 lg:row-start-2 lg:border-t-0 lg:border-r-2 lg:overflow-y-auto">
+        <PlayerStackPanel />
+        {snapshot?.auction && <AuctionPanel auction={snapshot.auction} players={snapshot.players} />}
+        {snapshot?.trade && <TradeInspectorPanel trade={snapshot.trade} players={snapshot.players} />}
       </aside>
 
-      <Inspector />
+      <aside aria-label="Activity" className="flex flex-col h-[75vh] min-h-[22rem] border-t-2 border-black bg-white lg:col-start-3 lg:row-start-1 lg:row-span-2 lg:h-full lg:min-h-0 lg:border-l-2 lg:border-t-0">
+        <div className="px-3 py-2.5 border-b-2 border-black flex items-center gap-2 bg-neo-bg/60">
+          {(['Events', 'Feed'] as const).map(tab => (
+            <button key={tab} type="button" aria-pressed={rightTab === tab} onClick={() => setRightTab(tab)}
+              className={cn(button, rightTab === tab && 'bg-black text-white shadow-none hover:shadow-none hover:translate-y-0')}>
+              {tab}
+            </button>
+          ))}
+          <button className={button} type="button" aria-haspopup="dialog" title="Open Inspector" onClick={() => setInspectorOpen(true)}>Inspector</button>
+          <span className="ml-auto text-[10px] font-bold uppercase text-gray-600">Turn</span>
+          <span className="text-lg font-mono font-black tabular-nums">{snapshot?.turn_index ?? 0}</span>
+        </div>
+        <div className="flex-1 min-h-0 relative">
+          {rightTab === 'Events' ? <EventFeed /> : <ChatFeed key={logResetId} />}
+        </div>
+      </aside>
     </div>
-  );
+    {inspectorOpen && <Inspector />}
+  </>;
 }
+
 
 const getHighlightIndices = (event: Event): number[] => {
   switch (event.type) {

@@ -243,7 +243,8 @@ export function buildActivity(events: readonly Event[], names: ActivityNames, ru
           if (to !== null) where = ` and moved to ${names.space(to)}`
           if (next.payload.passed_go === true) where += ', passing GO'
         }
-        item.text = `${names.player(actor ?? '')} rolled ${d1 + d2}${item.double ? ' (doubles)' : ''}${where}`
+        const rolled = actor ? `${names.player(actor)} rolled` : 'Rolled'
+        item.text = `${rolled} ${d1 + d2}${item.double ? ' (doubles)' : ''}${where}`
         push(item)
         owners.set(index, item)
         return
@@ -253,10 +254,11 @@ export function buildActivity(events: readonly Event[], names: ActivityNames, ru
         const rolled = previous?.turn_index === e.turn_index ? owners.get(index - 1) : undefined
         if (rolled?.kind === 'roll') { absorb(rolled, e); return }
         const to = num(p.to)
-        const text = `Moved to ${to === null ? 'another space' : names.space(to)}${p.passed_go === true ? ', passing GO' : ''}`
+        const destination = `to ${to === null ? 'another space' : names.space(to)}${p.passed_go === true ? ', passing GO' : ''}`
         const held = absorber as { item: ActionItem; kind: string } | null
-        if (held?.kind === 'card') { absorb(held.item, e, text); owners.set(index, held.item); return }
-        push({ kind: 'note', id, playerId: actor, text: `${names.player(actor ?? '')} moved to ${to === null ? 'another space' : names.space(to)}`, eventIds: [id] })
+        if (held?.kind === 'card') { absorb(held.item, e, `Moved ${destination}`); owners.set(index, held.item); return }
+        const moved = actor ? `${names.player(actor)} moved` : 'Moved'
+        push({ kind: 'note', id, playerId: actor, text: `${moved} ${destination}`, eventIds: [id] })
         return
       }
       case 'CARD_DRAWN': {

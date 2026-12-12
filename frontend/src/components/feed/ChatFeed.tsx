@@ -22,7 +22,7 @@ function Message({ id, player, players, text, decisionId }: {
   const seat = players.get(player)
   return <div className="flex flex-col items-start gap-1.5">
     <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase">
-      <span className="px-2 py-0.5 border-[1.5px] border-black/60 rounded-[2px] text-white" style={{ backgroundColor: getPlayerColor(player) }}>
+      <span className="px-2 py-0.5 border-[1.5px] border-black/60 rounded-[2px]" style={{ backgroundColor: getPlayerColor(player) }}>
         {seat?.name ?? player}
       </span>
       {seat?.model_display_name && <span className="text-gray-600 font-mono text-[9px] normal-case" title="Configured participant. Inspect the decision to see which model answered.">{seat.model_display_name}</span>}

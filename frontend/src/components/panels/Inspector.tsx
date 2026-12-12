@@ -1,11 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useGameStore } from '@/state/store';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useGameStore, type InspectorTab } from '@/state/store';
 import { NeoBadge } from '@/components/ui/NeoPrimitive';
 import { cn } from '@/components/ui/cn';
 import { LlmIoPanel } from '@/components/panels/LlmIoPanel';
 import { trapTab } from '@/components/ui/focusTrap';
-
-type Tab = 'snapshot' | 'last' | 'stream' | 'raw' | 'llm_io';
 
 const JsonPane = ({ title, data }: { title: string; data: unknown }) => (
   <div className="flex flex-col gap-1 h-full min-h-0">
@@ -27,6 +25,7 @@ const JsonPane = ({ title, data }: { title: string; data: unknown }) => (
 const ToggleSwitch = ({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) => (
   <button
     onClick={onClick}
+    aria-pressed={active}
     className={cn(
       "relative px-3 py-1 min-w-[70px] text-[10px] font-bold uppercase transition-all duration-100 border-[1.5px] rounded-[2px] select-none",
       active
@@ -38,7 +37,7 @@ const ToggleSwitch = ({ label, active, onClick }: { label: string; active: boole
   </button>
 );
 
-export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boolean; jobId?: string } = {}) => {
+export const Inspector = ({ jobId }: { jobId?: string }) => {
   const [showThoughts, setShowThoughts] = useState(false);
 
   const snapshot = useGameStore((state) => state.snapshot);
@@ -46,33 +45,20 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
   const events = useGameStore((state) => state.events);
   const connection = useGameStore((state) => state.connection);
   const runStatus = useGameStore((state) => state.runStatus);
-  const inspectorOpen = useGameStore((state) => state.inspectorOpen);
   const inspectorTab = useGameStore((state) => state.inspectorTab);
   const inspectorFocus = useGameStore((state) => state.inspectorFocus);
   const setInspectorOpen = useGameStore((state) => state.setInspectorOpen);
   const setInspectorTab = useGameStore((state) => state.setInspectorTab);
-  const setInspectorFocus = useGameStore((state) => state.setInspectorFocus);
-  const setLlmIoSelectedDecisionId = useGameStore((state) => state.setLlmIoSelectedDecisionId);
-
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  const openerRef = useRef<HTMLElement | null>(null);
+  const close = useCallback(() => setInspectorOpen(false), [setInspectorOpen]);
 
-  const close = useCallback(() => {
-    setInspectorOpen(false);
-    setInspectorFocus(null);
-  }, [setInspectorOpen, setInspectorFocus]);
-
-  // Modal behavior: remember the opener, focus the close button, trap Tab, close on Escape,
-  // and give focus back to the opener once the page behind is interactive again.
-  useEffect(() => {
-    if (!inspectorOpen) return;
-    const active = document.activeElement;
-    openerRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+  useLayoutEffect(() => {
+    const opener = document.activeElement;
     closeRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        // Claimed first (capture phase) so an underlying drawer does not also close.
+        // Capture Escape first so an underlying drawer does not also close.
         event.preventDefault();
         event.stopPropagation();
         close();
@@ -83,75 +69,24 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('keydown', onKey, true);
-      const opener = openerRef.current;
-      openerRef.current = null;
-      requestAnimationFrame(() => { if (opener?.isConnected) opener.focus(); });
+      requestAnimationFrame(() => {
+        if (!useGameStore.getState().inspectorOpen && opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      });
     };
-  }, [inspectorOpen, close]);
+  }, [close]);
 
-  const lastEvent = events.length > 0 ? events[0] : null;
+  const lastEvent = events[0];
   const streamEvents = useMemo(() => {
     const filtered = showThoughts ? events : events.filter((e) => e.type !== 'LLM_PRIVATE_THOUGHT');
     return filtered.slice(0, 100);
   }, [events, showThoughts]);
 
-  useEffect(() => {
-    if (inspectorFocus) {
-      setInspectorOpen(true);
-      if (inspectorFocus.decisionId) {
-        setInspectorTab('llm_io');
-        setLlmIoSelectedDecisionId(inspectorFocus.decisionId);
-      } else {
-        setInspectorTab('stream');
-      }
-    }
-  }, [inspectorFocus, setInspectorOpen, setInspectorTab, setLlmIoSelectedDecisionId]);
-
-  const focusLabel = useMemo(() => {
-    if (!inspectorFocus) return null;
-    if (inspectorFocus.decisionId) return `Decision ${inspectorFocus.decisionId}`;
-    if (inspectorFocus.eventId) return `Event ${inspectorFocus.eventId}`;
-    return null;
-  }, [inspectorFocus]);
-
   const runId = runStatus.runId ?? 'none';
-
-  const getDecisionId = (event: typeof events[number]) => {
-    const payload = event.payload as Record<string, unknown> | null | undefined;
-    const decisionId = payload?.decision_id;
-    return typeof decisionId === 'string' ? decisionId : null;
-  };
-
-  const getThoughtText = (event: typeof events[number]) => {
-    const payload = event.payload as Record<string, unknown> | null | undefined;
-    const thought = payload?.thought;
-    return typeof thought === 'string' ? thought : '';
-  };
-
-  const matchesFocus = (event: typeof events[number]) => {
-    if (!inspectorFocus) return false;
-    if (inspectorFocus.eventId && event.event_id === inspectorFocus.eventId) return true;
-    if (inspectorFocus.decisionId) {
-      const decisionId = getDecisionId(event);
-      return decisionId === inspectorFocus.decisionId;
-    }
-    return false;
-  };
-
-  if (!inspectorOpen) {
-    if (!showLauncher) return null;
-    return (
-      <div className="fixed bottom-4 right-4 z-50">
-        <button
-          onClick={() => setInspectorOpen(true)}
-          className="w-10 h-10 bg-black/90 border-[1.5px] border-white/20 text-white shadow-[3px_3px_0_0_rgba(0,0,0,0.4)] rounded-[3px] hover:rotate-90 transition-transform duration-300 flex items-center justify-center"
-          title="Open Inspector"
-        >
-          <span className="font-mono text-lg">⚙</span>
-        </button>
-      </div>
-    );
-  }
+  const focusLabel = inspectorFocus?.decisionId ? `Decision ${inspectorFocus.decisionId}` :
+    inspectorFocus?.eventId ? `Event ${inspectorFocus.eventId}` : null;
+  const matchesFocus = (event: typeof events[number]) =>
+    event.event_id === inspectorFocus?.eventId ||
+    (inspectorFocus?.decisionId && 'decision_id' in event.payload && event.payload.decision_id === inspectorFocus.decisionId);
 
   return (
     <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[3px] p-2 md:p-4">
@@ -170,7 +105,7 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
           </div>
           <div className="flex items-center gap-2">
             {focusLabel && (
-              <NeoBadge variant="info" className="text-[9px] py-0 px-2">
+                <NeoBadge variant="info" title={focusLabel} className="hidden md:inline-block max-w-[28vw] truncate text-[9px] py-0 px-2">
                 {focusLabel}
               </NeoBadge>
             )}
@@ -194,7 +129,7 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
         {/* Toolbar */}
         <div className="bg-white border-b border-black/15 px-3 py-2 flex flex-wrap gap-3 items-center shrink-0">
           <div className="flex flex-wrap items-center gap-1.5 mr-auto pb-1 md:pb-0">
-            {(['snapshot', 'last', 'stream', 'raw', 'llm_io'] as Tab[]).map((tab) => (
+            {(['snapshot', 'last', 'stream', 'raw', 'llm_io'] as InspectorTab[]).map((tab) => (
               <ToggleSwitch
                 key={tab}
                 label={tab === 'llm_io' ? 'LLM I/O' : tab}
@@ -243,12 +178,12 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
                   {streamEvents.length === 0 && (
                     <div className="p-8 text-center text-gray-400 font-mono text-[10px]">No events to display.</div>
                   )}
-                  {streamEvents.map((event, idx) => {
+                  {streamEvents.map(event => {
                     const isThought = event.type === 'LLM_PRIVATE_THOUGHT';
                     const isFocused = matchesFocus(event);
                     return (
                       <div
-                        key={`${event.event_id}-${idx}`}
+                        key={event.event_id}
                         className={cn(
                           "flex items-baseline gap-2 px-2.5 py-1.5 border-b border-gray-100/80 font-mono text-[10px] hover:bg-blue-50/50 transition-colors",
                           isThought && "bg-gray-50/60 text-gray-500 italic",
@@ -261,7 +196,7 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
                         </span>
                         <span className="truncate flex-1 text-gray-500">
                           {isThought
-                            ? getThoughtText(event)
+                            ? event.payload.thought
                             : JSON.stringify(event.payload).slice(0, 100)}
                         </span>
                       </div>

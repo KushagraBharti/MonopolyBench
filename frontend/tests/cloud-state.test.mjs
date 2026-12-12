@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { liveQuery, mergeCloudView, useCloudStore } from '../src/state/cloud.ts'
 import { useGameStore } from '../src/state/store.ts'
 
-const event = (seq, run_id = 'run-a') => ({ seq, run_id, type: 'TURN_STARTED', payload: {} })
+const event = (seq, run_id = 'run-a') => ({ seq, run_id, event_id: `e${seq}`, type: 'TURN_STARTED', payload: {} })
 const message = (overrides = {}) => ({ job_id: 'job-a', run_id: 'run-a', commit_seq: 5, recovery_generation: 0, reset: false, snapshot: { run_id: 'run-a', turn_index: 2 }, events: [event(1)], ...overrides })
 
 test('a new run clears stale highlights and inspector evidence, and Stop rejects late updates', () => {
@@ -12,13 +12,18 @@ test('a new run clears stale highlights and inspector evidence, and Stop rejects
   game.setSnapshot(message().snapshot)
   game.pushEvent(event(1))
   game.setDeedHighlight(6)
-  game.setLlmIoSelectedDecisionId('old')
+  game.setInspectorFocus({ decisionId: 'old' })
+  assert.equal(useGameStore.getState().llmIoSelectedDecisionId, 'old')
   game.setSnapshot(snapshot)
   const next = useGameStore.getState()
   assert.equal(next.ui.deedHighlight, null)
   assert.equal(next.llmIoSelectedDecisionId, null)
   assert.equal(next.previousSnapshot, null)
   assert.deepEqual(next.events, [])
+  game.pushEvent(event(1, 'run-b'))
+  game.pushEvent(event(1, 'run-b'))
+  game.pushEvent(event(2, 'run-a'))
+  assert.deepEqual(useGameStore.getState().events, [event(1, 'run-b')])
   game.resetLogs()
   game.setSnapshot(snapshot)
   game.pushEvent(event(2, 'run-b'))

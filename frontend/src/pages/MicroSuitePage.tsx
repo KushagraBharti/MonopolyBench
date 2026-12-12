@@ -9,7 +9,7 @@ import { Board } from '@/components/board/Board'
 import { PlayerCard } from '@/components/panels/PlayerCard'
 import { NeoBadge, NeoButton, NeoCard } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
-import type { MicroLeaderboard, MicroScenario, MicroScenarioCard, StateSnapshot } from '@/net/contracts'
+import type { MicroLeaderboard, MicroScenario, MicroScenarioCard } from '@/net/contracts'
 import { BatchFailures } from '@/components/panels/BatchFailures'
 import {
   fetchMicroRun,
@@ -20,7 +20,6 @@ import {
   runMicroScenario,
   type MicroRunDetail,
 } from '@/net/micro'
-import { computeNetWorthSimple, selectOwnedSpaces } from '@/domain/monopoly/selectors'
 
 type ScenarioCategory = 'ALL' | MicroScenario['category']
 
@@ -94,42 +93,6 @@ const formatArgLabel = (value: string): string =>
 const extractAttemptErrors = (run: MicroRunDetail | null): string[] => {
   if (!run?.decision_bundle?.attempts?.length) return []
   return run.decision_bundle.attempts.flatMap((attempt) => attempt.validation_errors ?? [])
-}
-
-const playerCards = (
-  snapshot: StateSnapshot | null,
-  focalPlayerId: string | null,
-  focalModelId: string,
-  deedHighlight: number | null,
-  setDeedHighlight: (index: number | null) => void,
-  run: MicroRunDetail | null
-) => {
-  if (!snapshot) return null
-  return snapshot.players.map((player) => {
-    const properties = selectOwnedSpaces(snapshot, player.player_id)
-    const latestThought =
-      player.player_id === focalPlayerId
-        ? run?.decision_bundle?.final_action?.private_thought ?? null
-        : null
-    return (
-      <PlayerCard
-        key={player.player_id}
-        playerId={player.player_id}
-        name={player.name}
-        modelId={player.player_id === focalPlayerId ? focalModelId : 'fixture player'}
-        cash={player.cash}
-        propertyCount={properties.length}
-        netWorth={computeNetWorthSimple(player.cash, properties)}
-        inJail={player.in_jail}
-        bankrupt={player.bankrupt}
-        isActive={snapshot.active_player_id === player.player_id}
-        properties={properties}
-        deedHighlight={deedHighlight}
-        onToggleHighlight={(index) => setDeedHighlight(deedHighlight === index ? null : index)}
-        latestThought={latestThought}
-      />
-    )
-  })
 }
 
 export const MicroSuitePage = () => {
@@ -485,12 +448,18 @@ export const MicroSuitePage = () => {
                 decisionHighlight: highlightIndices,
                 eventHighlight: [],
               }}
-              className="w-full min-w-[34rem] max-w-[min(52rem,100%,calc(100vh-7rem))] self-center aspect-square lg:min-w-0"
+              className="w-full max-w-[min(52rem,100%,calc(100vh-7rem))] self-center aspect-square p-1 sm:p-3"
               centerContent={boardCenter}
             />
 
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-              {playerCards(snapshot, focalPlayerId, run?.summary.player.openrouter_model_id ?? modelId, deedHighlight, setDeedHighlight, run)}
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))] gap-3">
+              {snapshot?.players.map(player => {
+                const focal = player.player_id === focalPlayerId
+                return <PlayerCard key={player.player_id} player={player} snapshot={snapshot}
+                  modelId={focal ? run?.summary.player.openrouter_model_id ?? modelId : 'fixture player'}
+                  latestThought={focal ? run?.decision_bundle?.final_action?.private_thought : null}
+                  deedHighlight={deedHighlight} setDeedHighlight={setDeedHighlight} />
+              })}
             </div>
           </div>
         </main>

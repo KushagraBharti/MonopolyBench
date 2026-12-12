@@ -132,7 +132,7 @@ export function GamePage() {
     <main className="mbg-main" inert={backdropInert} data-stopped={job?.status === 'cancelled' || job?.status === 'failed' || undefined}>
       <section className="mbg-players" aria-labelledby="mbg-players-title">
         <h2 id="mbg-players-title" className="mbg-h">Players</h2>
-        <PlayerLineup seats={seats} snapshot={snapshot} turnPlayerId={turnHolder} turnLabel={job?.status === 'running' ? 'Turn' : 'Turn holder'} winnerId={winnerId} />
+        <PlayerLineup seats={seats} turnPlayerId={turnHolder} turnLabel={job?.status === 'running' ? 'Turn' : 'Turn holder'} winnerId={winnerId} />
       </section>
 
       <section className="mbg-board-area" id="mbg-board" aria-label="Board">
@@ -164,6 +164,6 @@ export function GamePage() {
     </main>
 
     {job ? <ResearchDrawer job={job} snapshot={snapshot} seats={seats} open={drawerOpen} tab={drawerTab} onTab={setDrawerTab} onClose={closeDrawer} /> : null}
-    <Inspector showLauncher={false} jobId={job?.job_id} />
+    {inspectorOpen && <Inspector jobId={job?.job_id} />}
   </div>
 }

@@ -64,13 +64,14 @@ test('roll, move and purchase keep each event once in either payment order and s
       event(1, 'DICE_ROLLED', { d1: 6, d2: 5 }), event(2, 'PLAYER_MOVED', { from: 0, to: 11 }),
       event(before ? 3 : 4, 'CASH_CHANGED', { player_id: 'p1', delta: -140, reason: 'buy_property' }),
       event(before ? 4 : 3, 'PROPERTY_PURCHASED', { player_id: 'p1', space_index: 11, price: 140 }),
-      event(5, 'DICE_ROLLED', { d1: 1, d2: 2 }), event(6, 'PLAYER_MOVED', { from: 1, to: 5 }, 1, 'p2'),
+      event(5, 'DICE_ROLLED', { d1: 1, d2: 2 }, 0, null), event(6, 'PLAYER_MOVED', { from: 1, to: 5 }, 1, 'p2'),
     ])
     assert.deepEqual(roll.eventIds, ['e1', 'e2'])
     assert.match(roll.text, /rolled 11.*St\. Charles Place/)
     assert.match(buy.text, /bought.*St\. Charles Place/)
     assert.deepEqual(buy.eventIds.toSorted(), ['e3', 'e4'])
     assert.deepEqual(nextRoll.eventIds, ['e5'])
+    assert.equal(nextRoll.text, 'Rolled 3')
     assert.deepEqual(nextMove.eventIds, ['e6'])
   }
 })
@@ -109,20 +110,18 @@ test('provider reasoning is separate from public content, private tool fields an
 test('only resolved actions count as applied, including an engine default after a failed attempt', () => {
   const action = { action: 'end_turn' }
   const failed = { attempts: [{ attempt_index: 0, error_reason: 'provider_unavailable' }] }
-  for (const [phase, final_action, fallback_used, accepted, defaulted, shown] of [
-    [null, action, false, false, false, null],
-    ['decision_started', undefined, false, false, false, null],
-    ['request_failed', action, false, false, false, null],
-    ['decision_started', action, true, false, false, null],
-    ['decision_resolved', null, false, false, false, null],
-    ['decision_resolved', undefined, true, false, false, null],
-    ['decision_resolved', action, true, false, true, 'end_turn'],
+  const describe = (phase, final_action, fallback_used = false) =>
+    describeDecision({ ...failed, summary: phase && { phase }, final_action, fallback_used }, null)
+  for (const view of [
+    describe(null, action), describe('decision_started'), describe('request_failed', action),
+    describe('decision_started', action, true), describe('decision_resolved', null), describe('decision_resolved', undefined, true),
   ]) {
-    const view = describeDecision({ ...failed, summary: phase && { phase }, final_action, fallback_used }, null)
-    assert.deepEqual([view.accepted, view.defaultActionApplied, view.finalAction], [accepted, defaulted, shown], phase)
-    if (defaulted) assert.match(view.outcome, /engine applied its default action/)
-    else assert.doesNotMatch(view.outcome, /engine applied|^Accepted/)
+    assert.deepEqual([view.accepted, view.defaultActionApplied, view.finalAction], [false, false, null])
+    assert.doesNotMatch(view.outcome, /engine applied|^Accepted/)
   }
+  const resolved = describe('decision_resolved', action, true)
+  assert.deepEqual([resolved.accepted, resolved.defaultActionApplied, resolved.finalAction], [false, true, 'end_turn'])
+  assert.match(resolved.outcome, /engine applied its default action/)
 })
 
 test('a recovered model answer preserves per-attempt identity, including an unreported provider', () => {

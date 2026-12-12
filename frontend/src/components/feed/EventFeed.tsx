@@ -33,7 +33,7 @@ const PlayerName = ({ id }: { id: string }) => {
   return (
     <span
       className="font-bold px-1.5 py-px border border-black/60 text-[10px] items-center inline-flex rounded-[2px]"
-      style={{ backgroundColor: getPlayerColor(id), color: 'white' }}
+      style={{ backgroundColor: getPlayerColor(id) }}
       title={id}
     >
       {name ?? id}
@@ -44,7 +44,7 @@ const PlayerName = ({ id }: { id: string }) => {
 const MoneyAmount = ({ amount, showSign }: { amount: number; showSign?: boolean }) => {
   const isNegative = amount < 0;
   return (
-    <span className={cn('font-mono font-bold text-[11px]', isNegative ? 'text-neo-red' : 'text-neo-green')}>
+    <span className={cn('font-mono font-bold text-[11px]', isNegative ? 'text-red-800' : 'text-green-800')}>
       {formatMoney(amount, showSign)}
     </span>
   );

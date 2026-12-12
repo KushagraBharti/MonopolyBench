@@ -9,12 +9,14 @@ type Control = 'start' | 'stop' | 'pause' | 'resume';
 export const GameControls = () => {
   const [pending, setPending] = useState<Control | null>(null);
   const [error, setError] = useState('');
-  const [maxTurns, setMaxTurns] = useState(50);
+  const [maxTurns, setMaxTurns] = useState('50');
+  const turns = Number(maxTurns);
+  const validTurns = Number.isSafeInteger(turns) && turns > 0;
   const { running: isRunning, paused: isPaused, runId } = useGameStore((state) => state.runStatus);
   const isLoading = pending !== null;
 
   const control = async (action: Control) => {
-    if (isLoading) return;
+    if (isLoading || (action === 'start' && !validTurns)) return;
     setPending(action);
     setError('');
     try {
@@ -22,7 +24,7 @@ export const GameControls = () => {
         method: 'POST',
         ...(action === 'start' && {
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ max_turns: maxTurns }),
+          body: JSON.stringify({ max_turns: turns }),
         }),
       });
       // HTTP errors are resolved fetches. Keep the board and controls intact
@@ -59,17 +61,16 @@ export const GameControls = () => {
           step={1}
           value={maxTurns}
           disabled={isLoading || isRunning}
-          onChange={(event) => {
-            const value = Number.parseInt(event.target.value, 10);
-            setMaxTurns(Number.isFinite(value) ? Math.max(1, value) : 50);
-          }}
-          className="h-7 w-16 rounded-[2px] border-[1.5px] border-black bg-white px-2 text-right text-[11px] font-black text-black shadow-neo-sm outline-none disabled:bg-gray-100 disabled:text-gray-400"
+          aria-invalid={!validTurns}
+          onChange={(event) => setMaxTurns(event.target.value)}
+          className="h-8 w-24 rounded-[2px] border-[1.5px] border-black bg-white px-2 text-right text-xs font-black text-black shadow-neo-sm disabled:bg-gray-100 disabled:text-gray-600"
         />
       </label>
+      {!validTurns && <p role="alert" className="text-xs text-red-800">Enter a whole number of turns greater than zero.</p>}
       <div className="flex items-center gap-1.5">
         <button
           onClick={() => void control('start')}
-          disabled={isLoading || isRunning}
+          disabled={isLoading || isRunning || !validTurns}
           className={cn(
             "brutal-btn flex-1 text-[10px] px-2 py-1.5 rounded-[2px]",
             isRunning

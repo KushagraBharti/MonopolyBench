@@ -113,6 +113,9 @@ export const useGameStore = create<StoreState>((set) => ({
   }),
   pushEvent: event => set(state => {
     if (state.stoppedRunId === event.run_id) return state
+    // The local runner sends the initial snapshot before a new run's events.
+    if (state.snapshot && state.snapshot.run_id !== event.run_id) return state
+    if (state.events.some(previous => previous.event_id === event.event_id)) return state
     const events = event.type === 'GAME_STARTED' ? [event] : [event, ...state.events]
     if (events.length > MAX_EVENTS) events.pop()
     return { events }
@@ -134,9 +137,14 @@ export const useGameStore = create<StoreState>((set) => ({
     }),
   setDeedHighlight: deedHighlight => set(state => ({ ui: { ...state.ui, deedHighlight } })),
   setEventHighlight: eventHighlight => set(state => ({ ui: { ...state.ui, eventHighlight } })),
-  setInspectorOpen: inspectorOpen => set({ inspectorOpen }),
+  setInspectorOpen: inspectorOpen => set({ inspectorOpen, inspectorFocus: null }),
   setInspectorTab: inspectorTab => set({ inspectorTab }),
-  setInspectorFocus: inspectorFocus => set({ inspectorFocus }),
+  setInspectorFocus: inspectorFocus => set({
+    inspectorFocus,
+    inspectorOpen: Boolean(inspectorFocus),
+    inspectorTab: inspectorFocus?.decisionId ? 'llm_io' : 'stream',
+    llmIoSelectedDecisionId: inspectorFocus?.decisionId ?? null,
+  }),
   setLlmIoSelectedDecisionId: llmIoSelectedDecisionId => set({ llmIoSelectedDecisionId }),
   setLlmIoSelectedAttempt: llmIoSelectedAttempt => set({ llmIoSelectedAttempt }),
   setLlmIoCompareMode: llmIoCompareMode => set({ llmIoCompareMode }),
