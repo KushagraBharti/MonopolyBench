@@ -26,7 +26,9 @@ from monopoly_microbench.research import (
     validate_research_catalog,
     write_static_research_report,
 )
-from monopoly_microbench.runner import MicroRunConfig, get_run, run_batch, run_batch_with_progress, run_scenario, score_run
+from monopoly_microbench.runner import (
+    MicroRunConfig, get_run, run_batch, run_batch_with_progress, run_scenario, run_suite, score_run,
+)
 from monopoly_microbench.scorer import score_action
 from monopoly_telemetry import build_run_files
 
@@ -327,6 +329,15 @@ def test_live_game_prompt_matches_normal_game_prompt(tmp_path, monkeypatch) -> N
     _, edited = _run_vermont(tmp_path / "edited")
     assert edited == call
     assert "research_metadata" not in json.dumps(edited)
+
+
+def test_entire_selection_is_screened_before_client_creation(tmp_path):
+    def client_factory():
+        pytest.fail("Provider client constructed before fixture preflight")
+
+    with pytest.raises(ValueError, match="build-red-third-house-kentucky-05"):
+        asyncio.run(run_suite("micro-v1", model_id="test/model", runs_dir=tmp_path, openrouter_factory=client_factory))
+    assert not list(tmp_path.iterdir())
 
 
 def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:

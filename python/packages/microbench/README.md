@@ -13,11 +13,22 @@ uv run --project packages/microbench monopoly-micro validate
 uv run --project packages/microbench monopoly-micro list --suite micro-v1
 uv run --project packages/microbench monopoly-micro run --scenario buy-or-auction-vermont-light-blue-tempo-01 --model openai/gpt-oss-120b --prompt-condition live_game
 uv run --project packages/microbench monopoly-micro run-suite --suite micro-v1 --model openai/gpt-oss-120b --prompt-condition live_game
-uv run --project packages/microbench monopoly-micro compare --suite micro-v1 --models configs/micro-models.json --prompt-condition live_game
+uv run --project packages/microbench monopoly-micro compare --models models.json --scenario buy-or-auction-vermont-light-blue-tempo-01
 uv run --project packages/microbench monopoly-micro score --run-id <run-id> --write
 uv run --project packages/microbench monopoly-micro export --batch-id <batch-id> --format csv --out micro-results.csv
 uv run --project packages/microbench monopoly-micro tui
 ```
+
+Supply an array of model IDs such as `["openai/gpt-oss-120b"]` or
+`{"models":["openai/gpt-oss-120b"]}` in `models.json`. Repeat `--scenario`
+for a subset. Run and compare commands can incur charges. The full suite
+currently fails preflight because 11 references are quarantined. A blocked
+selection stops before any model request.
+
+Direct launches stop on the first failed model request. HTTP 502 and CLI
+errors identify the saved attempt and, when applicable, the batch. Inspect
+`failure.json` and `usage_attempts.jsonl` before resubmitting. A missing
+cost does not establish that a request was free.
 
 ## What is in micro-v1
 
