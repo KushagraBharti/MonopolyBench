@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Literal, TypedDict
-
-from monopoly_telemetry.execution_cost import execution_cost
+import sqlite3
+from typing import Literal, TypedDict
 
 from .execution_policy import OperationalPause
 from .job_store import JobStore
@@ -40,19 +39,21 @@ def _limit(config_json: str) -> float | None:
 
 
 def _scope(scope: Literal["job", "campaign"], limit: float,
-           calls: list[dict[str, Any]]) -> BudgetScope:
+           calls: list[sqlite3.Row]) -> BudgetScope:
     settled = [call for call in calls if call["state"] != "intent"]
     # Malformed ledger amounts are unaccounted, never usable reported charges.
     accounted = [call for call in settled if type(call["total_cost"]) in {int, float}
                  and math.isfinite(call["total_cost"]) and call["total_cost"] >= 0]
     return {"scope": scope, "limit": limit,
-            "known_total": execution_cost(accounted)["known_total"],
+            # Preserve execution_cost's Python summation order, including tiny charges.
+            "known_total": sum(call["total_cost"] for call in accounted),
             "unaccounted_calls": len(settled) - sum(call["cost_status"] == "known" for call in accounted),
             "in_flight_calls": len(calls) - len(settled)}
 
 
-_JOB_CALLS = "SELECT * FROM calls WHERE job_id=? ORDER BY rowid"
-_CAMPAIGN_CALLS = ("SELECT calls.* FROM calls JOIN jobs ON jobs.job_id=calls.job_id "
+_BUDGET_COLUMNS = "calls.job_id, calls.state, calls.total_cost, calls.cost_status"
+_JOB_CALLS = f"SELECT {_BUDGET_COLUMNS} FROM calls WHERE job_id=? ORDER BY rowid"
+_CAMPAIGN_CALLS = (f"SELECT {_BUDGET_COLUMNS} FROM calls JOIN jobs ON jobs.job_id=calls.job_id "
                    "WHERE jobs.campaign_id=? ORDER BY calls.rowid")
 
 
@@ -90,13 +91,13 @@ def budget_status(store: JobStore, job_id: str) -> BudgetStatus:
             raise KeyError(job_id)
         limit = _limit(job["config_json"])
         if limit is not None:
-            calls = [dict(row) for row in db.execute(_JOB_CALLS, (job_id,))]
+            calls = db.execute(_JOB_CALLS, (job_id,)).fetchall()
             scopes.append(_scope("job", limit, calls))
         if job["campaign_id"] is not None:
             campaign = db.execute("SELECT config_json FROM campaigns WHERE campaign_id=?", (job["campaign_id"],)).fetchone()
             limit = _limit(campaign["config_json"]) if campaign else None
             if limit is not None:
-                calls = [dict(row) for row in db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],))]
+                calls = db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],)).fetchall()
                 scopes.append(_scope("campaign", limit, calls))
     return _decide(scopes)
 
@@ -125,12 +126,14 @@ def campaign_budget_statuses(store: JobStore, campaign_id: str) -> dict[str, Bud
                 job_limits[job["job_id"]] = _limit(job["config_json"])
             except ValueError:
                 pass
-        calls: list[dict[str, Any]] = []
+        calls: list[sqlite3.Row] = []
         if campaign_limit is not None or any(limit is not None for limit in job_limits.values()):
-            calls = [dict(row) for row in db.execute(_CAMPAIGN_CALLS, (campaign_id,))]
-    by_job: dict[str, list[dict[str, Any]]] = {job_id: [] for job_id in job_limits}
-    for call in calls:
-        by_job.setdefault(call["job_id"], []).append(call)
+            calls = db.execute(_CAMPAIGN_CALLS, (campaign_id,)).fetchall()
+    by_job: dict[str, list[sqlite3.Row]] = {job_id: [] for job_id, limit in job_limits.items() if limit is not None}
+    if by_job:
+        for call in calls:
+            if call["job_id"] in by_job:
+                by_job[call["job_id"]].append(call)
     shared = _scope("campaign", campaign_limit, calls) if campaign_limit is not None else None
     statuses: dict[str, BudgetStatus] = {}
     for job_id, limit in job_limits.items():

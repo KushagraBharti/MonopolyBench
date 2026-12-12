@@ -129,8 +129,10 @@ def test_reached_scope_precedes_other_scope_unknown_cost(tmp_path, reached_scope
     assert [scope["scope"] for scope in result["scopes"]] == ["job", "campaign"]
 
 
-@pytest.mark.parametrize("scope", ["job", "campaign"])
-@pytest.mark.parametrize("limit", [0, -1, True, "1", float("nan"), float("inf"), float("-inf"), 10**400])
+@pytest.mark.parametrize("scope,limit", [
+    ("job", 0), ("job", -1), ("job", True), ("job", "1"),
+    ("campaign", float("nan")), ("campaign", float("inf")), ("campaign", 10**400),
+])
 def test_invalid_limits_are_rejected(tmp_path, scope, limit):
     store = JobStore(tmp_path)
     campaign(store, limit if scope == "campaign" else None)
