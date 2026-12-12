@@ -70,10 +70,13 @@ def client() -> httpx.Client:
     )
 
 
-def endpoints(session: httpx.Client, model: str) -> bytes:
-    response = session.get(f"models/{model}/endpoints")
-    response.raise_for_status()
-    return response.content
+def endpoints(session: httpx.Client, model: str) -> tuple[int, bytes, str | None]:
+    """Retain status and body even when the read-only price lookup fails."""
+    try:
+        response = session.get(f"models/{model}/endpoints")
+        return response.status_code, response.content, None
+    except httpx.HTTPError as exc:
+        return 0, b"", type(exc).__name__
 
 
 def complete(session: httpx.Client, body: bytes) -> tuple[int, bytes, str | None]:

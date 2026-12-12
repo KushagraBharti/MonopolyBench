@@ -4,6 +4,7 @@ from decimal import Decimal
 import gzip
 from hashlib import sha256
 import json
+import sqlite3
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ import httpx
 from monopoly_arena import financing
 
 from analysis.financing.test_trial import fixture_folder
-from analysis.financing.trial import collect, ledger, prepare, references, report, review
+from analysis.financing.trial import collect, ledger, prepare, references, report, review, usage
 from analysis.financing.trial.funding import check_endpoint, interpret
 from analysis.financing.trial.statistics import aggregate, paired_score
 
@@ -86,8 +87,12 @@ class Collection(unittest.TestCase):
             self.assertEqual(result["held_usd"], "7.20")
             self.assertEqual(send(), result)
             self.assertEqual(len(posts), 3)
-            with ledger.locked(folder / "collection/ledger.sqlite", result["plan_sha256"]) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM prompts").fetchone()[0], 2)
+            path = folder / "collection/ledger.sqlite"
+            with ledger.locked(path, result["plan_sha256"]) as db:
+                self.assertEqual(usage.storage(db)["unique_requests"], 2)
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    with ledger.locked(path, result["plan_sha256"], writer=True):
+                        self.fail("Second writer allowed during verification")
 
     def test_budget_uses_the_payer_and_does_not_forgive_invalid_answers(self):
         def parse(payload):
@@ -96,6 +101,13 @@ class Collection(unittest.TestCase):
         self.assertEqual(parse(answer(1, "illegal")).charge, Decimal(".01"))
         self.assertEqual(parse(dict(answer(2), choices=[])).status, "invalid_response")
         self.assertEqual(parse(dict(answer(3), usage={"is_byok": False, "cost": 0})).status, "route_mismatch")
+        self.assertEqual(parse(dict(answer(3), provider="Other")).held, Decimal("7.20"))
+        self.assertEqual(parse(dict(answer(3), usage={"is_byok": True, "cost": 0})).status, "unverified")
+        self.assertEqual(parse(dict(answer(3), usage={"is_byok": True, "cost": 0,
+                         "cost_details": {"upstream_inference_cost": "7.21"}})).status, "over_reserve")
+        self.assertEqual(interpret(dict(SOL, byok=False), [], 200, prepare.encode(dict(
+            answer(4), usage={"is_byok": False, "cost": 0, "cost_details": {"upstream_inference_cost": 2}})),
+            None, set()).charge, 0)
         for value in (True, -1, "NaN", "Infinity", None):
             data = answer(4)
             data["usage"]["cost_details"]["upstream_inference_cost"] = value
@@ -105,9 +117,19 @@ class Collection(unittest.TestCase):
         info["data"]["endpoints"].append(dict(base, tag=base["tag"] + "/variant", max_completion_tokens=1_000_000))
         with self.assertRaisesRegex(ValueError, "Reserve"):
             check_endpoint(SOL, prepare.encode(info))
-        with operator(lambda n, _: answer(n, "illegal"), ceiling="15.58") as (_, send, posts):
-            self.assertEqual(send()["closure"], "budget")
+        with operator(lambda n, _: answer(n, "illegal"), ceiling="15.58") as (folder, send, posts):
+            with patch.object(financing, "endpoints", return_value=(503, b"retry later", None)):
+                with self.assertRaisesRegex(ValueError, "503"):
+                    send()
+            self.assertEqual(posts, [])
+            result = send()
+            self.assertEqual(result["closure"], "budget")
             self.assertEqual(len(posts), 2)
+            with ledger.locked(folder / "collection/ledger.sqlite", result["plan_sha256"]) as db:
+                data = usage.storage(db)
+                self.assertEqual(data["price_statuses"], {"503": 1, "200": 1})
+                self.assertEqual(data["eligible_price_checks"], 1)
+                self.assertEqual(data["price_response_body_bytes"], len(b"retry later") + len(prepare.encode(catalog())))
         with operator(lambda n, _: answer(1)) as (_, send, posts):
             self.assertEqual(send()["closure"], "duplicate_generation")
             self.assertEqual(len(posts), 2)

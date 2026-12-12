@@ -2,7 +2,6 @@
 from collections import Counter
 from decimal import Decimal
 from statistics import median
-import zlib
 
 from monopoly_arena.financing import OUTPUT_CAP
 
@@ -29,6 +28,7 @@ def step_record(row, body, raw, result):
         "decision_id": row["decision"], "attempt": 0, "request_sha256": row["prompt"],
         "response_sha256": row["receipt_sha"], "status": result.status, "http_status": row["code"],
         "request_bytes": len(body), "response_bytes": len(raw) if row["code"] else None,
+        "request_bytes_with_http_response": len(body) if row["code"] else None,
         "elapsed_ns": row["elapsed_ns"], "action": result.action, "transport_error": row["error"],
         "charge_usd": str(result.charge) if result.charge is not None else None,
         "held_usd": str(result.held),
@@ -66,13 +66,19 @@ def summarize(steps):
         "above_requested_output": sum(r["completion_tokens"] is not None and r["completion_tokens"] > OUTPUT_CAP
                                       for r in steps),
         "measurements": {field: distribution([r[field] for r in steps])
-                         for field in (*FIELDS, "elapsed_ns", "request_bytes", "response_bytes")},
+                         for field in (*FIELDS, "elapsed_ns", "request_bytes", "request_bytes_with_http_response",
+                                       "response_bytes")},
     }
 
 
 def storage(db):
-    catalog = [len(zlib.decompress(r[0])) for r in db.execute("SELECT body FROM checks")]
+    catalog = db.execute("SELECT code, bytes, eligible, elapsed_ns FROM checks ORDER BY id").fetchall()
+    incoming = distribution([r["bytes"] if r["code"] else None for r in catalog])
     n, blobs = db.execute("SELECT count(*), coalesce(sum(length(body)), 0) FROM prompts").fetchone()
     return {"unique_requests": n, "compressed_prompt_bytes": blobs,
             "compressed_receipt_bytes": db.execute("SELECT coalesce(sum(length(body)), 0) FROM receipts").fetchone()[0],
-            "price_checks": len(catalog), "price_request_body_bytes": 0, "price_response_body_bytes": sum(catalog)}
+            "price_checks": len(catalog), "eligible_price_checks": sum(r["eligible"] for r in catalog),
+            "price_statuses": dict(Counter(str(r["code"]) if r["code"] else
+                                           "transport" if r["code"] == 0 else "missing" for r in catalog)),
+            "price_request_body_bytes": 0, "price_response_body_bytes": incoming["total"],
+            "price_response_bytes": incoming, "price_elapsed_ns": distribution([r["elapsed_ns"] for r in catalog])}

@@ -22,8 +22,13 @@ def initialize(path, plan_sha):
         pass
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript("""
+            PRAGMA user_version = 2;
             CREATE TABLE opening (plan TEXT PRIMARY KEY, directory TEXT NOT NULL);
-            CREATE TABLE checks (id INTEGER PRIMARY KEY, route TEXT, checked TEXT, body BLOB, sha TEXT);
+            CREATE TABLE checks (
+                id INTEGER PRIMARY KEY, route TEXT NOT NULL, started TEXT NOT NULL, finished TEXT,
+                code INTEGER, error TEXT, body BLOB, sha TEXT, bytes INTEGER, elapsed_ns INTEGER,
+                eligible INTEGER NOT NULL DEFAULT 0 CHECK (eligible IN (0, 1))
+            );
             CREATE TABLE prompts (sha TEXT PRIMARY KEY, body BLOB NOT NULL);
             CREATE TABLE attempts (
                 seq INTEGER PRIMARY KEY, slot INTEGER NOT NULL, route TEXT NOT NULL,
@@ -51,6 +56,9 @@ def locked(path, plan_sha, *, writer=False):
             db.execute("PRAGMA locking_mode = EXCLUSIVE")
             db.execute("BEGIN EXCLUSIVE")
             db.commit()  # Keep the exclusive OS lock across commits, including during each POST.
+        else:
+            db.execute("BEGIN")  # One consistent snapshot across validation, replay and accounting.
+        require(db.execute("PRAGMA user_version").fetchone()[0] == 2, "Unknown financing ledger format")
         opening, = db.execute("SELECT plan, directory FROM opening")
         require(opening["plan"] == plan_sha, "Ledger does not belong to this plan")
         if writer:
@@ -64,11 +72,19 @@ def is_closed(db):
 
 
 def check_catalog(db, routes):
-    """Verify saved pricing evidence once per snapshot, including on replay."""
+    """A failed GET is evidence of an interruption, never authority for a POST."""
     checked = {}
     for row in db.execute("SELECT * FROM checks"):
+        require(row["route"] in routes, "Unknown price lookup")
+        if row["code"] is None:
+            require(not row["eligible"] and row["body"] is None, "Malformed price lookup")
+            continue
         raw = zlib.decompress(row["body"])
-        require(digest(raw) == row["sha"], "Corrupt pricing snapshot")
+        require(digest(raw) == row["sha"] and len(raw) == row["bytes"] and row["elapsed_ns"] >= 0,
+                "Corrupt pricing snapshot")
+        if not row["eligible"]:
+            continue
+        require(row["code"] == 200 and row["error"] is None, "Unverified price lookup")
         check_endpoint(routes[row["route"]], raw)
         checked[row["id"]] = row["route"]
     return checked
@@ -87,14 +103,27 @@ class Sender:
     def refresh(self):
         if time.monotonic() < self.expires:
             return
+        deadline = time.monotonic() + 3600
         for route in self.routes:
-            raw = financing.endpoints(self.client, route["model"])
+            # A killed process can leave an uncompleted lookup. A restart may
+            # issue a fresh price lookup, never another model attempt.
+            with self.db:
+                check_id = self.db.execute("INSERT INTO checks(route,started) VALUES (?,?)",
+                                           (route["name"], utc())).lastrowid
+            start = time.monotonic_ns()
+            code, raw, error = financing.endpoints(self.client, route["model"])
+            elapsed = time.monotonic_ns() - start
+            with self.db:
+                self.db.execute("UPDATE checks SET code=?, error=?, body=?, sha=?, bytes=?, elapsed_ns=?, "
+                                "finished=? WHERE id=?",
+                                (code, error, zlib.compress(raw), digest(raw), len(raw), elapsed, utc(), check_id))
+            require(code == 200 and error is None, f"Price lookup failed for {route['name']} ({error or code})")
             check_endpoint(route, raw)
             with self.db:
-                cursor = self.db.execute("INSERT INTO checks(route,checked,body,sha) VALUES (?,?,?,?)",
-                                         (route["name"], utc(), zlib.compress(raw), digest(raw)))
-            self.checks[route["name"]] = cursor.lastrowid
-        self.expires = time.monotonic() + 3600
+                self.db.execute("UPDATE checks SET eligible=1 WHERE id=?", (check_id,))
+            self.checks[route["name"]] = check_id
+        require(time.monotonic() < deadline, "Prices expired during preflight")
+        self.expires = deadline
 
     def send(self, key, body):
         self.refresh()
@@ -116,6 +145,8 @@ class Sender:
 def records(db):
     """An inner join could silently hide a missing response or request blob."""
     require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Broken ledger reference")
+    require(db.execute("SELECT sha FROM prompts EXCEPT SELECT prompt FROM attempts").fetchone() is None,
+            "Unassigned request bytes")
     yield from db.execute("""
         SELECT a.*, p.body AS request, r.code, r.body AS response, r.sha AS receipt_sha,
                r.error, r.elapsed_ns, r.finished
