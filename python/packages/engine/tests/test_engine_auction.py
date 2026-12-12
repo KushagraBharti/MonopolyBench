@@ -6,7 +6,7 @@ from .utils import action, make_engine
 def test_auction_rotation_settlement_and_replay() -> None:
     # Seed 5 lands on Baltic Avenue. Use the public step API for the entire turn
     # so replay must reconstruct the same rolls, auction order and cash changes.
-    settings = dict(seed=5, run_id="sale", max_turns=1,
+    settings = dict(seed=5, run_id="sale", max_turns=None,
                     players=[{"player_id": f"p{i}", "name": f"P{i}"} for i in range(1, 4)])
     game = Engine(**settings)
     _, events, offer, _ = game.advance_until_decision()
@@ -49,6 +49,9 @@ def test_auction_rotation_settlement_and_replay() -> None:
                      "winning_bid": 10, "reason": "SOLD"}
     assert post["decision_type"] == "POST_TURN_ACTION_DECISION" and post["player_id"] == "p1"
     apply(post, "end_turn")
+    _, emitted, pending, _ = game.advance_until_decision()
+    assert pending and pending["player_id"] == "p2"
+    events.extend(emitted)
     assert replay_actions(**settings, actions=iter(actions)) == events
 
 

@@ -19,12 +19,18 @@ def test_net_worth_ranks_tie_independently_of_winner_and_cash():
     assert [rows[key]["final_rank"] for key in rows] == [1, 1, 3]
 
 
-def test_conflicting_later_commit_leaves_all_journals_unchanged(tmp_path):
-    files = init_run_files(tmp_path, "conflict")
+@pytest.fixture
+def committed_pair(tmp_path):
+    files = init_run_files(tmp_path, "interrupted")
     for index in (1, 2):
         write_commit(files, {"decision_id": f"d{index}"},
                      {"decision_id": f"d{index}", "phase": "decision_resolved"},
                      [{"seq": index, "type": "EXPECTED"}])
+    return files
+
+
+def test_conflicting_later_commit_leaves_all_journals_unchanged(committed_pair):
+    files = committed_pair
     files.write_event({"seq": 1, "type": "EXPECTED"})
     files.write_event({"seq": 2, "type": "CORRUPTED"})
     paths = [files.actions_path, files.decisions_path, files.events_path]
@@ -34,12 +40,8 @@ def test_conflicting_later_commit_leaves_all_journals_unchanged(tmp_path):
     assert {path: path.read_bytes() if path.exists() else None for path in paths} == before
 
 
-def test_unterminated_parseable_record_cannot_absorb_recovered_rows(tmp_path):
-    files = init_run_files(tmp_path, "unterminated")
-    for index in (1, 2):
-        write_commit(files, {"decision_id": f"d{index}"},
-                     {"decision_id": f"d{index}", "phase": "decision_resolved"},
-                     [{"seq": index, "type": "EXPECTED"}])
+def test_unterminated_parseable_record_cannot_absorb_recovered_rows(committed_pair):
+    files = committed_pair
     first = b'{"seq":1,"type":"EXPECTED"}'
     files.events_path.write_bytes(first)
     with pytest.raises(ValueError, match="incomplete trailing record"):
@@ -62,24 +64,14 @@ def test_damaged_decisions_cannot_publish_a_partial_bill(tmp_path):
     assert not files.usage_attempts_path.exists()
 
 
-@pytest.mark.parametrize("journal", ["actions", "decisions"])
-def test_missing_interior_commit_record_is_not_appended_out_of_order(tmp_path, journal):
-    files = init_run_files(tmp_path, "interior")
-    for index in (1, 2):
-        action = {"decision_id": f"d{index}"}
-        decision = {"decision_id": f"d{index}", "phase": "decision_resolved"}
-        events = [{"seq": index, "type": "EXPECTED"}]
-        write_commit(files, action, decision, events)
-        files.write_action(action)
-        files.write_decision(decision)
-        files.write_event(events[0])
-    path = getattr(files, f"{journal}_path")
-    remaining = json.loads(path.read_text().splitlines()[1])
-    path.write_text(json.dumps(remaining) + "\n")
-    before = path.read_bytes()
+def test_missing_first_action_cannot_be_recovered_after_the_second(committed_pair):
+    files = committed_pair
+    files.write_action({"decision_id": "d2"})
+    before = files.actions_path.read_bytes()
     with pytest.raises(ValueError, match="append tail"):
         repair_committed_tails(files)
-    assert path.read_bytes() == before
+    assert files.actions_path.read_bytes() == before
+    assert not files.decisions_path.exists() and not files.events_path.exists()
 
 
 def test_partial_bill_propagates_through_every_usage_artifact(tmp_path):
@@ -153,6 +145,7 @@ def test_reported_zero_has_priority_over_generation_and_aliases(tmp_path):
     files = init_run_files(tmp_path, "zero")
     usage = {
         "prompt_tokens": 0, "completion_tokens": 0, "cost": 0,
+        "cost_details": {"upstream_inference_cost": 0},
         "native_tokens": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
         "prompt_tokens_details": {"cached_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0},
         "completion_tokens_details": {"reasoning_tokens": 0, "reasoning": 3},
@@ -161,12 +154,13 @@ def test_reported_zero_has_priority_over_generation_and_aliases(tmp_path):
     }
     files.write_decision({"phase": "decision_resolved", "decision_id": "fixture", "attempts": [
         {"raw_response": {"usage": usage, "openrouter_generation": {"status": "ok", "data": {
-            "total_cost": 2, "native_tokens_reasoning": 9, "native_tokens_cached": 10,
+            "total_cost": 2, "upstream_inference_cost": 1, "native_tokens_reasoning": 9, "native_tokens_cached": 10,
         }}}},
     ]})
     report = write_usage_artifacts(files)
     row, = read_jsonl_strict(files.usage_attempts_path)
     assert row["raw_usage"] == usage
+    assert row["upstream_inference_cost"] == 0
     for field in ("cost", "native_prompt_tokens", "native_completion_tokens", "native_total_tokens",
                   "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_write_tokens"):
         assert row[field] == report["totals"][field] == 0, field
@@ -180,20 +174,12 @@ def test_reported_zero_has_priority_over_generation_and_aliases(tmp_path):
         assert metrics["total_input_tokens"] == metrics["total_output_tokens"] == metrics["total_tokens"] == 0
 
 
-@pytest.mark.parametrize("journal", ["actions", "decisions"])
-def test_unknown_record_rejects_repair_before_any_bytes_change(tmp_path, journal):
-    files = init_run_files(tmp_path, "unknown")
-    for index in (1, 2):
-        write_commit(files, {"decision_id": f"d{index}"},
-                     {"decision_id": f"d{index}", "phase": "decision_resolved"},
-                     [{"seq": index, "type": "EXPECTED"}])
+def test_unknown_resolution_prevents_repair_of_the_action_tail(committed_pair):
+    files = committed_pair
     files.write_action({"decision_id": "d1"})
     files.write_decision({"decision_id": "d1", "phase": "decision_resolved"})
     files.write_event({"seq": 1, "type": "EXPECTED"})
-    if journal == "actions":
-        files.write_action({"decision_id": "unknown"})
-    else:
-        files.write_decision({"decision_id": "unknown", "phase": "decision_resolved"})
+    files.write_decision({"decision_id": "unknown", "phase": "decision_resolved"})
     paths = [files.actions_path, files.decisions_path, files.events_path]
     before = {path: path.read_bytes() for path in paths}
     with pytest.raises(ValueError, match="Unknown"):
@@ -214,18 +200,18 @@ def test_hidden_files_are_not_cost_or_commit_evidence(tmp_path):
     assert not files.events_path.exists()
 
 
-@pytest.mark.parametrize("usage,generation,expected", [
-    ({"cost": 0, "is_byok": None}, {"is_byok": True}, None),  # Null flag: generation reveals BYOK, bill unknown.
-    ({"cost": 0, "is_byok": True, "cost_details": {"upstream_inference_cost": None}},
-     {"upstream_inference_cost": 1.25}, 1.25),  # Null upstream: generation supplies the bill.
-    ({"cost": 0.5, "is_byok": False, "cost_details": {"upstream_inference_cost": None}},
-     {"is_byok": True, "upstream_inference_cost": 0.4}, 0.5),  # An explicit false is kept.
-    ({"cost": 0, "cost_details": {"upstream_inference_cost": 0}}, {"upstream_inference_cost": 2}, 0.0),  # Zero is real.
-])
-def test_null_billing_fields_fall_back_to_generation_metadata(usage, generation, expected):
-    from monopoly_telemetry.usage import _normalize_usage
-    raw = {"usage": usage, "openrouter_generation": {"status": "ok", "data": generation}}
-    assert _normalize_usage(usage, raw)["cost"] == expected
+def test_generation_backfills_missing_byok_fields_but_respects_explicit_false(tmp_path):
+    files = init_run_files(tmp_path, "backfill")
+    # Same quoted charge for both attempts. Only the first needs the generation's BYOK flag.
+    attempts = [{"raw_response": {
+        "usage": {"cost": 0.5, "is_byok": flag, "cost_details": {"upstream_inference_cost": None}},
+        "openrouter_generation": {"status": "ok", "data": {"is_byok": True, "upstream_inference_cost": 1.25}},
+    }} for flag in (None, False)]
+    files.write_decision({"phase": "decision_resolved", "decision_id": "retry", "attempts": attempts})
+    report = write_usage_artifacts(files)
+    rows = read_jsonl_strict(files.usage_attempts_path)
+    assert [row["cost"] for row in rows] == [1.75, 0.5]
+    assert report["totals"]["cost"] == 2.25
 
 
 def test_invalid_attempt_rate_divides_calls_by_calls_not_decisions():

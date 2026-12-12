@@ -20,20 +20,22 @@ def test_seed_reproduces_decks_and_serialized_steps() -> None:
     assert engine_a.get_snapshot() == engine_b.get_snapshot()
 
 
-def test_get_out_of_jail_card_removed_and_returned() -> None:
+def test_jail_card_is_held_until_used_after_a_go_to_jail_draw() -> None:
     engine = make_engine(seed=1)
     player = engine.state.players[0]
-    engine._chance_deck = ["GET_OUT_OF_JAIL_FREE", "ADVANCE_TO_GO"]
+    engine._chance_deck = ["GET_OUT_OF_JAIL_FREE", "GO_TO_JAIL", "ADVANCE_TO_GO"]
 
     events: list[dict[str, Any]] = []
     engine._draw_card("CHANCE", player, events, turn_index=0, rolled_double=False)
 
     assert player.get_out_of_jail_cards == 1
-    assert engine._chance_deck == ["ADVANCE_TO_GO"]
+    assert engine._chance_deck == ["GO_TO_JAIL", "ADVANCE_TO_GO"]
+    player.position = 7
+    engine._draw_card("CHANCE", player, events, turn_index=0, rolled_double=False)
+    assert player.in_jail and player.position == engine._jail_index
+    assert any(e["type"] == "SENT_TO_JAIL" and e["payload"]["reason"] == "CHANCE_CARD" for e in events)
+    assert engine._chance_deck == ["ADVANCE_TO_GO", "GO_TO_JAIL"]
 
-    engine.state.active_player_id = player.player_id
-    player.in_jail = True
-    player.position = engine._jail_index
     engine._rng.roll_dice = lambda: (1, 2)
 
     _, _, decision, _ = engine.advance_until_decision(max_steps=1)
@@ -43,26 +45,8 @@ def test_get_out_of_jail_card_removed_and_returned() -> None:
 
     engine.apply_action(action(decision, "use_get_out_of_jail_card"))
 
-    assert player.get_out_of_jail_cards == 0
-    assert engine._chance_deck[-1] == "GET_OUT_OF_JAIL_FREE"
-
-
-def test_card_go_to_jail() -> None:
-    engine = make_engine(seed=2)
-    player = engine.state.players[0]
-    engine._chance_deck = ["GO_TO_JAIL"]
-    player.position = 7
-
-    events: list[dict[str, Any]] = []
-    engine._draw_card("CHANCE", player, events, turn_index=0, rolled_double=False)
-
-    assert player.in_jail is True
-    assert player.position == engine._jail_index
-    assert any(
-        event["type"] == "SENT_TO_JAIL" and event["payload"]["reason"] == "CHANCE_CARD"
-        for event in events
-    )
-    assert engine._chance_deck == ["GO_TO_JAIL"]
+    assert not player.in_jail and player.get_out_of_jail_cards == 0
+    assert engine._chance_deck == ["ADVANCE_TO_GO", "GO_TO_JAIL", "GET_OUT_OF_JAIL_FREE"]
 
 
 def test_go_back_three_spaces_resolves_tax() -> None:

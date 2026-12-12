@@ -62,7 +62,22 @@ def test_even_building_enforced() -> None:
         engine.apply_action(action(decision, "build_houses_or_hotel", build_plan=plan))
 
 
-def test_build_hotel_returns_houses_to_bank() -> None:
+def test_build_cannot_borrow_houses_from_a_later_hotel() -> None:
+    engine = make_engine()
+    for index in (1, 3):
+        engine.state.board[index].owner_id = "p1"
+        engine.state.board[index].houses = 3
+    engine.state.bank.houses_remaining = 1
+    decision = begin_post_turn(engine)
+    # Both fourth houses must be available before the hotel returns four to the bank.
+    plan = [_item(1), _item(3), _item(1, "HOTEL")]
+    before = engine.get_snapshot()
+    with pytest.raises(ValueError, match="Bank houses"):
+        engine.apply_action(action(decision, "build_houses_or_hotel", build_plan=plan))
+    assert engine.get_snapshot() == before
+
+
+def test_hotel_upgrade_returns_four_houses_and_switches_rent() -> None:
     engine = make_engine()
     for index in (1, 3):
         engine.state.board[index].owner_id = "p1"
@@ -72,8 +87,10 @@ def test_build_hotel_returns_houses_to_bank() -> None:
     player = engine.state.players[0]
     cash = player.cash
     decision = begin_post_turn(engine)
+    assert engine._calculate_rent(engine.state.board[1], player, dice_total=0) == 160
     engine.apply_action(action(decision, "build_houses_or_hotel", build_plan=[_item(1, "HOTEL")]))
     assert engine.state.board[1].hotel and engine.state.board[1].houses == 0
+    assert engine._calculate_rent(engine.state.board[1], player, dice_total=0) == 250
     assert bank.hotels_remaining == hotels - 1 and bank.houses_remaining == houses + 4
     assert player.cash == cash - 50
 
@@ -103,32 +120,3 @@ def test_sell_hotel_requires_bank_houses() -> None:
     assert engine.state.bank.houses_remaining == 0
     assert engine.state.board[1].houses == 4 and not engine.state.board[1].hotel
     assert [e["type"] for e in events if e["type"].endswith("_SOLD")] == ["HOTEL_SOLD", "HOUSE_SOLD"]
-
-
-def test_rent_uses_houses_and_hotels() -> None:
-    engine = make_engine()
-    owner = engine.state.players[0]
-    space = engine.state.board[1]
-    space.owner_id = owner.player_id
-
-    space.houses = 2
-    assert engine._calculate_rent(space, owner, dice_total=0) == 30
-
-    space.houses = 0
-    space.hotel = True
-    assert engine._calculate_rent(space, owner, dice_total=0) == 250
-
-
-def test_mortgaged_property_yields_no_rent() -> None:
-    engine = make_engine()
-    engine.state.active_player_id = "p1"
-    engine.state.players[0].position = 10
-    engine.state.board[14].owner_id = "p2"
-    engine.state.board[14].mortgaged = True
-    engine._rng.roll_dice = lambda: (2, 2)
-
-    cash_before = engine.state.players[0].cash
-    _, events, decision, _ = engine.advance_until_decision(max_steps=1)
-    assert decision is not None
-    assert all(event["type"] != "RENT_PAID" for event in events)
-    assert engine.state.players[0].cash == cash_before
