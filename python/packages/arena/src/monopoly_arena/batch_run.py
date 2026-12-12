@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, init_run_files, usage_calls_jsonl
 from monopoly_telemetry.run_files import read_json_object
-from monopoly_telemetry.writer_jsonl import read_jsonl_strict, write_jsonl
+from monopoly_telemetry.writer_jsonl import atomic_write_text, decode_json, read_jsonl_strict, write_jsonl
 
 from .batch_artifacts import (
     BatchRunSpec,
@@ -715,12 +715,11 @@ def _dict(value: Any) -> dict[str, Any]:
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=True), encoding="utf-8")
+    atomic_write_text(path, json.dumps(payload, indent=2, allow_nan=False))
 
 
 def _load_config(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return decode_json(path.read_bytes())
 
 
 def main(argv: list[str] | None = None) -> int:

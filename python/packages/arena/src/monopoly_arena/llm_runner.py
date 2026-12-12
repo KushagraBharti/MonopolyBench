@@ -20,6 +20,7 @@ from monopoly_telemetry import (
 from .openrouter_client import OpenRouterClient
 from .baselines import choose_baseline_action
 from .decision_resolver import (
+    BillingCheck,
     DecisionResolutionAttempt,
     DecisionResolutionOutcome,
     DecisionStopped,
@@ -60,7 +61,7 @@ class LlmRunner:
         seed: int,
         players: list[PlayerConfig],
         run_id: str,
-        openrouter: OpenRouterClient,
+        openrouter: OpenRouterClient | None,
         run_files: RunFiles | None = None,
         max_turns: int | None = 200,
         event_delay_s: float = 0.25,
@@ -70,6 +71,7 @@ class LlmRunner:
         max_auction_actions: int = 200,
         seat_assignment_metadata: dict[str, Any] | None = None,
         baseline_strategies: dict[str, str] | None = None,
+        check_billing: BillingCheck | None = None,
         resume_actions: list[dict[str, Any]] | None = None,
         resume_events: list[dict[str, Any]] | None = None,
         resume_at_boundary: bool = False,
@@ -88,6 +90,8 @@ class LlmRunner:
         unknown_baseline_players = set(self._baseline_strategies) - set(self._player_configs)
         if unknown_baseline_players:
             raise ValueError(f"Baseline strategies reference unknown players: {sorted(unknown_baseline_players)}")
+        if openrouter is None and set(self._baseline_strategies) != set(self._player_configs):
+            raise ValueError("Every non-baseline seat requires an OpenRouter client")
         self._openrouter = openrouter
         self._run_files = run_files
         if run_files is not None and (run_files.run_dir / "operator_stop.json").exists():
@@ -115,6 +119,7 @@ class LlmRunner:
             prompt_memory=self._prompt_memory,
             space_key_by_index=self._space_key_by_index,
             rules_validator=self._rules_validator,
+            check_billing=check_billing,
         )
         self._paused = False
         self._resume_event = asyncio.Event()
