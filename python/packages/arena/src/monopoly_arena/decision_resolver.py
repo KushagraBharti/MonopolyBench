@@ -37,6 +37,15 @@ class DecisionStopped(Exception):
     """The operator stopped before this menu received a valid response."""
 
 
+class ModelRequestError(RuntimeError):
+    """Keep the gateway status separate from the internal error and any provider text."""
+
+    def __init__(self, result: OpenRouterResult):
+        super().__init__(f"Infrastructure failure; no game action applied: {result.error_type}: {result.error}")
+        self.status_code = result.status_code
+        self.error_type = result.error_type
+
+
 @dataclass(slots=True)
 class DecisionResolutionAttempt:
     prompt_messages: list[dict[str, Any]]
@@ -258,7 +267,7 @@ class SharedDecisionResolver:
                 raise DecisionStopped
             if infrastructure_failure:
                 write_artifacts(None)
-                raise RuntimeError(f"Infrastructure failure; no game action applied: {result.error_type}: {result.error}")
+                raise ModelRequestError(result)
             if not errors:
                 outcome = self._build_decision_outcome(action=action or self._fallback_action(decision), attempts=attempts,
                     retry_used=index > 0, fallback_used=False, fallback_reason=None, sequence_meta=sequence_meta)

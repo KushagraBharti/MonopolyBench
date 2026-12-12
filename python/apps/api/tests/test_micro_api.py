@@ -126,6 +126,35 @@ def test_direct_batch_uses_one_screened_fixture_for_both_models(client, tmp_path
     assert all(call["input_tokens"] is None for call in calls)
 
 
+def test_declined_launch_identifies_the_unscored_attempt_and_stops_the_batch(client, tmp_path, monkeypatch):
+    closed = []
+
+    class Declined(StreamingOpenRouter):
+        async def create_chat_completion(self, **kwargs):
+            return OpenRouterResult(False, 402, None, "provider diagnostic", "http_error", None)
+
+        async def aclose(self):
+            closed.append(self)
+
+    monkeypatch.setattr(api_main, "OpenRouterClient", Declined)
+    single = client.post("/micro/run", json={"scenario_id": VERMONT, "openrouter_model_id": MODEL})
+    batch = client.post("/micro/batches", json={"scenario_ids": [ILLINOIS, VERMONT], "openrouter_model_ids": [MODEL]})
+    assert single.status_code == batch.status_code == 502
+    root = tmp_path / "runs"
+    batch_dir, = (root / "micro_batches").iterdir()
+    failed = json.loads((batch_dir / "failures.jsonl").read_bytes())
+    assert batch_dir.name in batch.text and failed["scenario_id"] == ILLINOIS
+    assert not (batch_dir / "leaderboard.json").exists()
+    assert len(closed) == len(list((root / "micro").iterdir())) == 2
+    for run in (root / "micro").iterdir():
+        response = batch if run.name == failed["run_id"] else single
+        assert run.name in response.text and "402" in response.text and "provider diagnostic" not in response.text
+        assert json.loads((run / "failure.json").read_bytes())["complete"] is False
+        attempt = json.loads((run / "usage_attempts.jsonl").read_bytes())
+        assert attempt["call_status"] == "received" and attempt["cost_status"] == "unknown"
+        assert not (run / "actions.jsonl").exists() and not (run / "result.json").exists()
+
+
 def test_failed_model_remains_visible_without_diluting_completed_scores(client, monkeypatch):
     class Mixed(StreamingOpenRouter):
         async def create_chat_completion(self, **kwargs):

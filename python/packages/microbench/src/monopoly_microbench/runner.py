@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator
 
 from monopoly_arena import OpenRouterClient, build_single_player_config
+from monopoly_arena.decision_resolver import ModelRequestError
 from monopoly_arena.micro_runner import record_micro_run, resolve_micro_decision
 from monopoly_arena.micro_scenarios import require_valid_reference
 from monopoly_telemetry import (
@@ -28,6 +29,22 @@ from .artifacts import batch_dir, compact_result_for_jsonl, micro_run_files
 from .catalog import ScenarioCatalog, load_scenario, preflight_selection
 from .paths import default_runs_dir
 from .scorer import score_action
+
+
+class MicroRunError(RuntimeError):
+    """A failed model request with a user-facing explanation and a saved run ID."""
+
+
+def _request_failure(exc: ModelRequestError) -> str:
+    if exc.error_type == "no_api_key":
+        return "Set OPENROUTER_API_KEY on the server before running a scenario."
+    if exc.status_code == 402:
+        return "OpenRouter rejected the charge (HTTP 402). Check credits and spending limits."
+    if exc.status_code in {401, 403}:
+        return f"OpenRouter denied access (HTTP {exc.status_code}). Check the API key and model access."
+    if exc.status_code is not None and exc.status_code >= 400:
+        return f"OpenRouter returned HTTP {exc.status_code}. Check the saved attempt before retrying."
+    return "The model request did not finish. Check the saved attempt and billing before retrying."
 
 
 @dataclass(frozen=True)
@@ -99,9 +116,13 @@ async def run_fixture(
     decision["run_id"] = decision["state"]["run_id"] = run_id
     with record_micro_run(run_files, scenario):
         async with _managed_client(openrouter_factory) as client:
-            outcome, _ = await resolve_micro_decision(decision, player_config, client, run_files)
+            try:
+                outcome, _ = await resolve_micro_decision(decision, player_config, client, run_files)
+            except ModelRequestError as exc:
+                raise MicroRunError(f"{_request_failure(exc)} Run {run_id}.") from exc
         if outcome.fallback_used:
-            raise RuntimeError(f"Micro model run failed without a valid action: {outcome.fallback_reason or 'fallback_used'}")
+            reason = outcome.fallback_reason or "fallback_used"
+            raise MicroRunError(f"The model returned no valid action ({reason}). Run {run_id}.")
         score = score_action(scenario, outcome.action)
     action = outcome.action
     latency_ms = _latency_from_attempts(outcome.attempts)
@@ -275,6 +296,8 @@ class MicroBatch:
             entry.update(status="failed", error=failure["error"])
             self.failures.append(failure)
             append_jsonl(self.out_dir / "failures.jsonl", failure)
+            if not self.continue_on_failure and isinstance(exc, MicroRunError):
+                raise MicroRunError(f"{exc} Batch {self.batch_id}.") from exc
             if not self.continue_on_failure or isinstance(exc, (asyncio.CancelledError, OSError)):
                 raise
             return None

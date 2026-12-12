@@ -16,7 +16,7 @@ from .research import (
     validate_research_catalog,
     write_static_research_report,
 )
-from .runner import MicroRunConfig, export_batch, run_batch, run_scenario, run_suite, score_run
+from .runner import MicroRunConfig, MicroRunError, export_batch, run_batch, run_scenario, run_suite, score_run
 
 
 def main() -> None:
@@ -62,7 +62,15 @@ def main() -> None:
     labels_parser = sub.add_parser("validate-labels")
     labels_parser.add_argument("--labels", required=True)
     sub.add_parser("tui")
-    args = parser.parse_args()
+    try:
+        _execute(parser.parse_args())
+    except MicroRunError as exc:
+        parser.exit(1, f"{exc}\n")
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
+
+
+def _execute(args: argparse.Namespace) -> None:
     console = Console()
     if args.command == "validate":
         result = validate_all()
@@ -93,12 +101,19 @@ def main() -> None:
         )
         console.print(f"Completed {len(results)} scenario runs.")
     elif args.command == "compare":
-        models_payload = json.loads(Path(args.models).read_text(encoding="utf-8"))
-        model_ids = models_payload.get("models", models_payload)
+        try:
+            payload = json.loads(Path(args.models).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Cannot read --models file: {exc}") from exc
+        model_ids = payload.get("models") if isinstance(payload, dict) else payload
+        if not isinstance(model_ids, list) or not model_ids or any(
+            not isinstance(model, str) or not model.strip() for model in model_ids
+        ):
+            raise ValueError('--models requires an array of model IDs or an object with a "models" array')
         result = asyncio.run(
             run_batch(
                 suite_id=args.suite,
-                model_ids=list(model_ids),
+                model_ids=model_ids,
                 prompt_condition=args.prompt_condition,
                 reasoning={"effort": args.reasoning},
                 scenario_ids=args.scenario_ids,

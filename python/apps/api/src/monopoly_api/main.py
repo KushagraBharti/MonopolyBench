@@ -18,6 +18,7 @@ from monopoly_microbench import (
     load_scenario as get_micro_scenario_detail,
 )
 from monopoly_microbench.catalog import ScenarioCatalog
+from monopoly_microbench.runner import MicroRunError
 from monopoly_api.micro import (
     MicroStream,
     run_micro_batch,
@@ -378,6 +379,8 @@ async def micro_run(body: MicroRunRequest) -> dict:
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro scenario not found") from exc
+    except MicroRunError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -405,6 +408,8 @@ async def micro_batch(body: MicroBatchRequest) -> dict:
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Micro suite or scenario not found") from exc
+    except MicroRunError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
