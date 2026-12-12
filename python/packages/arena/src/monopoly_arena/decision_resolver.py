@@ -107,13 +107,16 @@ class SharedDecisionResolver:
         player_config: PlayerConfig,
         log_writer: DecisionLogWriter | None,
         stop_requested: Callable[[], bool] | None = None,
+        wait_for_resume: Callable[[], Awaitable[None]] | None = None,
     ) -> DecisionResolutionOutcome:
         attempts: list[DecisionResolutionAttempt] = []
         artifact_attempts: list[dict[str, Any]] = []
 
-        async def emit(entry: dict[str, Any]) -> None:
-            if log_writer is not None:
-                await log_writer(entry)
+        async def may_request() -> bool:
+            if wait_for_resume:
+                await wait_for_resume()
+            # Stop also wakes a paused runner.
+            return not stop_requested or not stop_requested()
 
         prompt_bundle = build_prompt_bundle(
             decision,
@@ -199,15 +202,13 @@ class SharedDecisionResolver:
             write_artifacts(outcome)
             return outcome
 
-        request_start_ms = _now_ms()
-        await emit(self.build_decision_log_entry(
-            decision=decision, player_config=player_config, phase="decision_started",
-            action=None, attempts=[], retry_used=False, fallback_used=False, fallback_reason=None,
-            request_start_ms=request_start_ms, prompt_messages=prompt_bundle.messages,
-            prompt_payload=prompt_bundle.user_payload, prompt_payload_raw=prompt_bundle.user_content,
-        ))
-        if stop_requested and stop_requested():
-            raise DecisionStopped
+        if log_writer is not None:
+            await log_writer(self.build_decision_log_entry(
+                decision=decision, player_config=player_config, phase="decision_started",
+                action=None, attempts=[], retry_used=False, fallback_used=False, fallback_reason=None,
+                request_start_ms=_now_ms(), prompt_messages=prompt_bundle.messages,
+                prompt_payload=prompt_bundle.user_payload, prompt_payload_raw=prompt_bundle.user_content,
+            ))
         current_player = player_config
         current_bundle = prompt_bundle
         current_tools = tools
@@ -215,6 +216,9 @@ class SharedDecisionResolver:
         recovery_chain = False
         target = REFUSAL_FALLBACKS.get(player_config.openrouter_model_id)
         for index in range(3):
+            if not await may_request():
+                write_artifacts(None)
+                raise DecisionStopped
             tool_choice = tool_choice_for_model(current_player.openrouter_model_id)
             kwargs: dict[str, Any] = {
                 "model": current_player.openrouter_model_id, "messages": current_bundle.messages,
@@ -232,8 +236,7 @@ class SharedDecisionResolver:
             # Enforce the return route after the paid response is durable, before applying any action.
             if self._check_billing and result.ok:
                 self._check_billing(kwargs, result)
-            if not stop_requested or not stop_requested():
-                result = await self._with_generation_metadata(result)
+            result = await self._with_generation_metadata(result, may_request)
             self._write_quality_artifacts(
                 decision_id=decision["decision_id"], attempt_index=index,
                 request_text=result.request_payload_raw or json.dumps(kwargs, ensure_ascii=True, separators=(",", ":")),
@@ -353,7 +356,9 @@ class SharedDecisionResolver:
             self._run_files.write_json_artifact(path, record)
         return result
 
-    async def _with_generation_metadata(self, result: OpenRouterResult) -> OpenRouterResult:
+    async def _with_generation_metadata(
+        self, result: OpenRouterResult, may_request: Callable[[], Awaitable[bool]],
+    ) -> OpenRouterResult:
         response_json = result.response_json
         if not result.ok or not isinstance(response_json, dict):
             return result
@@ -363,7 +368,7 @@ class SharedDecisionResolver:
         if generation_id is None:
             return result
         get_generation = getattr(self._openrouter, "get_generation", None)
-        if get_generation is None:
+        if get_generation is None or not await may_request():
             return result
         try:
             timeout = None if _owns_call_records(self._openrouter) else 15

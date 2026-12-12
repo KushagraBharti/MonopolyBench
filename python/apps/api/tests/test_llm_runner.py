@@ -133,13 +133,14 @@ def test_pause_gates_both_submission_and_application_of_a_returned_action(tmp_pa
     async def play():
         files = init_run_files(tmp_path / "runs", "game")
         requested = asyncio.Event()
+        rejected = asyncio.Event()
         responding = asyncio.Event()
 
         class PausingScript(Script):
             async def create_chat_completion(self, **request):
-                if not self.calls:
+                if len(self.calls) < 2:
                     game.pause()
-                    responding.set()
+                    (responding if self.calls else rejected).set()
                 return await super().create_chat_completion(**request)
 
         async def on_event(event):
@@ -148,20 +149,27 @@ def test_pause_gates_both_submission_and_application_of_a_returned_action(tmp_pa
                 game.pause()
                 requested.set()
 
-        router = PausingScript("buy_property", "end_turn")
+        router = PausingScript("invalid", "buy_property", "end_turn")
         game = runner(files, router)
         task = asyncio.create_task(game.run(on_event=on_event))
         await requested.wait()
         assert game.is_paused() and not router.calls and not load_jsonl(files.decisions_path)
         before = game.get_snapshot()
         game.resume()
+        await rejected.wait()
+        calls = files.run_dir / "calls"
+        first, = calls.glob("*.json")
+        while json.loads(first.read_bytes())["status"] != "received":
+            await asyncio.sleep(0)
+        assert game.is_paused() and len(list(calls.glob("*.json"))) == 1
+        game.resume()
         await responding.wait()
         while not game.has_pending_resolution() and not files.actions_path.exists() and not task.done():
             await asyncio.sleep(0)
         assert game.is_paused() and game.has_pending_resolution()
         assert game.get_snapshot() == before and not files.actions_path.exists()
-        response, = files.prompts_dir.glob("*_response.json")
-        assert json.loads(response.read_text())["id"] == "gen-1"
+        response, = files.prompts_dir.glob("*_retry1_response.json")
+        assert json.loads(response.read_text())["id"] == "gen-2"
         game.resume()
         await task
         assert [a["action"]["action"] for a in load_jsonl(files.actions_path)] == ["buy_property", "end_turn"]
