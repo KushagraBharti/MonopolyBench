@@ -435,10 +435,6 @@ def _read_existing_run_entries(path: Path) -> list[dict[str, Any]]:
     return [row for row in rows if isinstance(row, dict)]
 
 
-def _micro_model_ids(config: dict[str, Any]) -> list[str]:
-    return [str(row["openrouter_model_id"]) for row in _micro_model_configs(config)]
-
-
 def _micro_model_configs(config: dict[str, Any]) -> list[dict[str, Any]]:
     values = config.get("model_ids") or config.get("models") or []
     model_configs: list[dict[str, Any]] = []

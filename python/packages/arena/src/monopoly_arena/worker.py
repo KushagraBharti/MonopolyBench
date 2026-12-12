@@ -141,8 +141,8 @@ async def play(store: JobStore, job_id: str, execution_id: str) -> None:
             _, events, _, _ = runner._engine.apply_action(outcome.action, decision_meta=outcome.decision_meta)
             snapshot = runner.get_snapshot()
             with journal.transition("action", decision["decision_id"], snapshot):
-                files.write_action({"decision_id": decision["decision_id"], "actor_player_id": decision["player_id"], "decision_type": decision["decision_type"], "turn_index": decision["turn_index"], "action": outcome.action, "decision_meta": outcome.decision_meta})
-                files.write_decision(runner._build_decision_log_entry(decision=decision, player_config=runner._player_configs[decision["player_id"]], phase="decision_resolved", action=outcome.action, attempts=outcome.attempts, retry_used=outcome.retry_used, fallback_used=outcome.fallback_used, fallback_reason=outcome.fallback_reason, action_events=events, applied=True, sequence_meta=outcome.sequence_meta, automated=outcome.automated))
+                files.write_action(runner.action_entry(decision, outcome))
+                files.write_decision(runner.resolved_entry(decision, outcome, events))
                 for event in events:
                     files.write_event(event)
                     runner._prompt_memory.update(event)

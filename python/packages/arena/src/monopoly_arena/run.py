@@ -82,15 +82,6 @@ async def _run(args: argparse.Namespace) -> int:
     stop_after_decisions = args.stop_after_decisions
     resolved_count = 0
 
-    async def on_event(event: dict[str, Any]) -> None:
-        run_files.write_event(event)
-
-    async def on_snapshot(snapshot: dict[str, Any]) -> None:
-        run_files.write_snapshot(snapshot)
-
-    async def on_summary(summary: dict[str, Any]) -> None:
-        run_files.write_summary(summary)
-
     async def on_decision(entry: dict[str, Any]) -> None:
         nonlocal resolved_count
         run_files.write_decision(entry)
@@ -99,7 +90,7 @@ async def _run(args: argparse.Namespace) -> int:
             if stop_after_decisions is not None and resolved_count >= stop_after_decisions:
                 runner.request_stop("STOP_AFTER_DECISIONS")
 
-    await runner.run(on_event=on_event, on_snapshot=on_snapshot, on_summary=on_summary, on_decision=on_decision)
+    await runner.run(on_decision=on_decision)
     print(str(run_files.run_dir))
     return 0
 

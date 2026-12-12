@@ -53,7 +53,7 @@ def test_named_baselines_have_distinct_auction_behavior() -> None:
 
     assert conservative["action"] == "bid_auction"
     assert aggressive["action"] == "bid_auction"
-    assert aggressive["args"]["bid_amount"] >= conservative["args"]["bid_amount"]
+    assert aggressive["args"]["bid_amount"] > conservative["args"]["bid_amount"]
 
 
 def test_no_trade_baseline_rejects_trade_response() -> None:

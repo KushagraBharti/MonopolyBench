@@ -5,11 +5,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
-from jsonschema.validators import validator_for  # type: ignore[import-untyped]
-
 from .paths import resolve_repo_root
-from .schema_registry import get_schema, get_schema_registry
+from .schema_registry import validation_errors
 
 
 def micro_scenarios_dir() -> Path:
@@ -24,46 +21,37 @@ def _scenario_paths() -> list[Path]:
     return paths
 
 
-@lru_cache(maxsize=1)
-def _micro_validator() -> Draft202012Validator:
-    schema = get_schema("micro_scenario.schema.json")
-    validator_cls = validator_for(schema)
-    validator_cls.check_schema(schema)
-    return validator_cls(schema, registry=get_schema_registry())
-
-
-def _format_errors(payload: dict[str, Any]) -> list[str]:
-    validator = _micro_validator()
-    errors: list[str] = []
-    for error in validator.iter_errors(payload):
-        if error.path:
-            path = "$"
-            for part in error.path:
-                path += f"[{part}]" if isinstance(part, int) else f".{part}"
-        else:
-            path = "$"
-        errors.append(f"{path}: {error.message}")
-    return errors
+@lru_cache(maxsize=256)
+def _validated_id(text: str) -> str:
+    # Content keys invalidate edits. Do not share mutable scenario trees between games.
+    payload = json.loads(text)
+    validate_micro_scenario(payload)
+    return payload["scenario_id"]
 
 
 def list_micro_scenarios() -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
+    items = []
     for path in _scenario_paths():
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        validate_micro_scenario(payload)
-        items.append(payload)
+        text = path.read_text(encoding="utf-8")
+        _validated_id(text)
+        items.append(json.loads(text))
     return items
 
 
 def load_micro_scenario(scenario_id: str) -> dict[str, Any]:
-    for payload in list_micro_scenarios():
-        if payload.get("scenario_id") == scenario_id:
-            return payload
-    raise FileNotFoundError(f"Unknown micro scenario '{scenario_id}'.")
+    # Validate the entire corpus, including legacy files whose names don't match their IDs.
+    selected = None
+    for path in _scenario_paths():
+        text = path.read_text(encoding="utf-8")
+        if _validated_id(text) == scenario_id and selected is None:
+            selected = text
+    if selected is None:
+        raise FileNotFoundError(f"Unknown micro scenario '{scenario_id}'.")
+    return json.loads(selected)
 
 
 def validate_micro_scenario(payload: dict[str, Any]) -> None:
-    errors = _format_errors(payload)
+    errors = validation_errors("micro_scenario.schema.json", payload)
     if errors:
         raise ValueError("; ".join(errors))
     decision_point = payload.get("decision_point", {})

@@ -5,6 +5,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
+from jsonschema.validators import validator_for  # type: ignore[import-untyped]
 from referencing import Registry, Resource
 
 from .paths import resolve_repo_root
@@ -61,4 +63,22 @@ def get_schema(schema_id: str) -> dict[str, Any]:
     if schema_id not in schema_map:
         raise KeyError(f"Schema '{schema_id}' not found in registry.")
     return schema_map[schema_id]
+
+
+@lru_cache(maxsize=16)
+def schema_validator(schema_id: str) -> Draft202012Validator:
+    schema = get_schema(schema_id)
+    validator_cls = validator_for(schema)
+    validator_cls.check_schema(schema)
+    return validator_cls(schema, registry=get_schema_registry())
+
+
+def validation_errors(schema_id: str, payload: dict[str, Any]) -> list[str]:
+    errors = []
+    for error in schema_validator(schema_id).iter_errors(payload):
+        path = "$"
+        for part in error.path:
+            path += f"[{part}]" if isinstance(part, int) else f".{part}"
+        errors.append(f"{path}: {error.message}")
+    return errors
 
