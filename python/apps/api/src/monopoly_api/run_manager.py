@@ -20,7 +20,7 @@ from monopoly_engine import create_initial_state
 from monopoly_telemetry import RunFiles, build_run_files
 from monopoly_telemetry.commit import Recovery, prepare_recovery
 
-from .decision_index import DecisionIndex
+from .decision_index import DecisionIndex, Stamp, file_stamp
 from .saved_runs import SavedRuns
 from .ws_protocol import LiveFeed
 
@@ -38,6 +38,7 @@ class RunManager:
         self._turn_index: int | None = None
         self._players: list[dict[str, Any]] = []
         self._decision_index: DecisionIndex | None = None
+        self._finished_stamp: Stamp = None
         self._error: str | None = None
         self._stopped = False
 
@@ -73,6 +74,8 @@ class RunManager:
             files = self.saved.files(run_id)
             if files is None:
                 raise FileNotFoundError(f"Run '{run_id}' was not found.")
+            if files.run_id != run_id:
+                raise ValueError("An exported game must be recovered from its original run directory.")
             with ExitStack() as owner:
                 owner.enter_context(claim_output(files.run_dir))
                 return await self._recover(owner, files)
@@ -188,6 +191,11 @@ class RunManager:
             # prompts and paths must not be broadcast to every spectator.
             self._error = "Run interrupted. Check the saved run before recovering."
         finally:
+            # Keep the already-built index for the finished game until its ledger changes.
+            try:
+                self._finished_stamp = file_stamp(files.decisions_path)
+            except OSError:
+                self._finished_stamp = None
             self._runner = None
             self._feed.status_changed()
 
@@ -235,35 +243,34 @@ class RunManager:
         await self._feed.subscribe(websocket, self.get_snapshot(), status=status)
 
     def get_recent_decisions(self, limit: int) -> list[dict[str, Any]]:
-        if self._decision_index is None:
-            return []
-        return self._decision_index.recent(limit=limit)
+        index = self._resolve_decision_index(self._run_id)
+        return index.recent(limit=limit) if index else []
 
     def get_decision_bundle(self, decision_id: str) -> dict[str, Any] | None:
-        if self._decision_index is None:
-            return None
-        return self._decision_index.get_bundle(decision_id)
+        index = self._resolve_decision_index(self._run_id)
+        return index.get_bundle(decision_id) if index else None
 
     def get_decisions_for_run(
         self, run_id: str, limit: int | None = None, *, offset: int = 0,
     ) -> list[dict[str, Any]] | None:
-        run_files = self.saved.files(run_id)
-        if run_files is None:
-            return None
-        index = self._resolve_decision_index(run_id, run_files)
-        return index.ordered(limit=limit, offset=offset)
+        index = self._resolve_decision_index(run_id)
+        return index.ordered(limit=limit, offset=offset) if index else None
 
     def get_decision_bundle_for_run(self, run_id: str, decision_id: str) -> dict[str, Any] | None:
-        run_files = self.saved.files(run_id)
-        if run_files is None:
-            return None
-        index = self._resolve_decision_index(run_id, run_files)
-        return index.get_bundle(decision_id)
+        index = self._resolve_decision_index(run_id)
+        return index.get_bundle(decision_id) if index else None
 
-    def _resolve_decision_index(self, run_id: str, run_files: RunFiles) -> DecisionIndex:
-        if self._decision_index is not None and self._run_id == run_id:
-            return self._decision_index
-        return DecisionIndex.saved(run_files)
+    def _resolve_decision_index(self, run_id: str | None) -> DecisionIndex | None:
+        files = self.saved.files(run_id) if run_id else None
+        if files is None:
+            return None
+        index = self._decision_index
+        if index is not None and self._run_id == run_id:
+            if self._runner is not None or (
+                self._finished_stamp is not None and self._finished_stamp == file_stamp(files.decisions_path)
+            ):
+                return index
+        return DecisionIndex.saved(files)
 
 
 def _metadata(path: Path) -> dict[str, Any]:

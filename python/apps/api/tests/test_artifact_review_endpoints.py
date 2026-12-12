@@ -125,6 +125,28 @@ def test_replay_links_legacy_and_flat_events_to_their_recorded_checkpoints(clien
     assert all("checkpoint" not in s for s in client.get(view).json()["steps"][:2])
     files.replay_steps_path.write_bytes(files.replay_steps_path.read_bytes() + b'{"step":')
     assert len(client.get(view).json()["steps"]) == 5
+    report = {"replay_report_version": "replay_report_v2", "run_id": "run", "status": "passed", "original_event_count": 6}
+    files.write_json_artifact(files.replay_report_path, report)
+    assert client.get(view).status_code == 409
+    files.write_json_artifact(files.replay_report_path, {**report, "status": "failed"})
+    assert len(client.get(view).json()["steps"]) == 5
+    files.write_json_artifact(files.replay_report_path, {**report, "original_event_count": 5, "run_id": "other"})
+    assert client.get(view).status_code == 409
+    # Cloud ZIPs use run/ as the folder and keep the original ID in the records.
+    (tmp_path / "saved_game_manifest.json").write_text("{}")
+    files.write_json_artifact(files.run_config_path, {"run_id": "other"})
+    files.write_json_artifact(files.replay_report_path, {"run_id": "other", "status": "failed"})
+    files.review_queue_path.unlink()
+    restored = client.get(view).json()
+    assert restored["run_id"] == "run" and restored["steps"][2]["request_step"] == 0
+    start.write_text('{"run_id":"foreign"}')
+    assert client.get(f"/runs/run/snapshots/{start.name}").status_code == 409
+    (tmp_path / "saved_game_manifest.json").unlink()
+    files.replay_report_path.unlink()
+    original = files.replay_steps_path.read_bytes()
+    files.replay_steps_path.write_bytes(original.replace(b'"event":{', b'"event":{"run_id":"other",', 1))
+    assert client.get(view).status_code == 409
+    files.replay_steps_path.write_bytes(original)
     files.replay_steps_path.write_bytes(files.replay_steps_path.read_bytes() + b'\n')
     assert client.get(view).status_code == 409
     files.replay_steps_path.unlink()
