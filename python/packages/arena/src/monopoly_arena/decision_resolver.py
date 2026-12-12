@@ -521,7 +521,8 @@ class SharedDecisionResolver:
             prompt_messages=prompt_messages,
             prompt_payload=prompt_payload,
             prompt_payload_raw=prompt_payload_raw,
-            raw_response=response_json,
+            # A failed completion may still carry billable usage. Only parse tools on success.
+            raw_response=result.response_json,
             assistant_content=assistant_content,
             parsed_tool_call=first_tool_call,
             parsed_tool_calls=tool_calls,

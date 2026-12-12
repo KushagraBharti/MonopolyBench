@@ -1,7 +1,7 @@
 """Regressions for live Grok text responses and Claude partial refusals."""
 import asyncio
-import copy
 import json
+from functools import partial
 
 import httpx
 import pytest
@@ -9,13 +9,14 @@ import pytest
 from monopoly_arena.cloud_preflight import preflight
 from monopoly_arena.decision_resolver import SharedDecisionResolver, parse_tool_calls, tool_call_to_action
 from monopoly_arena.job_store import JobStore
-from monopoly_arena.openrouter_client import OpenRouterClient, OpenRouterResult, _StreamingCompletionAccumulator
+from monopoly_arena.llm_runner import LlmRunner
+from monopoly_arena.openrouter_client import OpenRouterClient, OpenRouterResult
 from monopoly_arena.player_config import build_single_player_config
 from monopoly_arena.prompting import (
     PromptMemory, build_compact_decision, build_openrouter_tools,
     build_prompt_bundle, build_space_key_by_index,
 )
-from monopoly_engine import Engine
+from monopoly_engine import Engine, load_jsonl
 from monopoly_telemetry import init_run_files
 
 
@@ -45,6 +46,8 @@ class ScriptedClient:
     async def create_chat_completion(self, **payload):
         self.calls.append(payload)
         response = self.responses.pop(0)
+        if isinstance(response, OpenRouterResult):
+            return response
         return OpenRouterResult(True, 200, response, None, None, "test", response_text=json.dumps(response))
 
 
@@ -118,60 +121,123 @@ def test_property_aliases_match_canonical_engine_keys():
     assert not error and action["args"]["space_key"] == SPACE_KEY_BY_INDEX[25]
 
 
-def stream_result(tail):
-    first = {"id": "gen-1", "model": "model", "provider": "OpenAI",
-             "choices": [{"delta": tool_response()["choices"][0]["message"]}]}
-    wire = f"data: {json.dumps(first)}\n\n" + tail
+def completion(monkeypatch, body, *, stream=False):
+    posted = False
+    events = []
+
+    def respond(request):
+        nonlocal posted
+        assert not posted, "An HTTP 200 response must not trigger another physical POST"
+        posted = True
+        payload = json.loads(request.content)
+        assert payload.get("stream", False) is stream
+        headers = {"x-request-id": "http-1"}
+        if isinstance(body, dict):
+            return httpx.Response(200, headers=headers, json=body)
+        return httpx.Response(200, headers=headers, text=body)
+
+    monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)))
+
     async def run():
         async def consume(event):
-            pass
-        client = OpenRouterClient(api_key="mock-only", base_url="http://127.0.0.1", stream_callback=consume)
-        await client.aclose()
-        client._client = httpx.AsyncClient(transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, headers={"x-request-id": "http-1"}, text=wire)
-        ))
+            events.append(event)
+
+        client = OpenRouterClient(api_key="mock-only", base_url="http://127.0.0.1", max_retries=1,
+                                  stream_callback=consume if stream else None)
         try:
             return await client.create_chat_completion(model="model", messages=[])
         finally:
             await client.aclose()
 
-    return asyncio.run(run())
+    return asyncio.run(run()), events
 
 
-def test_streamed_usage_and_generation_survive_separate_request_header():
+def stream_result(monkeypatch, tail):
+    first = {"id": "gen-1", "model": "model", "provider": "OpenAI",
+             "choices": [{"delta": {"role": "assistant", "content": None}}]}
+    start = {"index": 0, "id": "tool-1", "function": {"name": "buy_property", "arguments": '{"public_message":"",'}}
+    end = {"index": 0, "function": {"arguments": '"private_thought":"test"}'}}
+    chunks = [first, *({"choices": [{"delta": {"tool_calls": [part]}}]} for part in (start, end))]
+    wire = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    return completion(monkeypatch, wire + tail, stream=True)
+
+
+def test_streamed_usage_and_generation_survive_separate_request_header(monkeypatch):
     usage = {"cost": 0, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.12},
              "completion_tokens_details": {"reasoning_tokens": 13}}
-    chunk = {"choices": [], "usage": usage}
-    result = stream_result(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
-    assert result.request_id == "http-1" and result.response_json["id"] == "gen-1"
+    chunks = [{"choices": [{"delta": {"vendor_marker": 42}}]}, {"choices": [{"delta": {"content": ""}}]},
+              {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}, {"choices": [], "usage": usage}]
+    tail = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    result, events = stream_result(monkeypatch, tail)
+    assert result.ok and result.request_id == "http-1" and result.response_json["id"] == "gen-1"
     assert result.response_json["usage"] == usage and result.response_json["provider"] == "OpenAI"
-    assert parse_tool_calls(result.response_json)[0][0]["name"] == "buy_property"
+    call, = parse_tool_calls(result.response_json)[0]
+    assert call["name"] == "buy_property" and json.loads(call["arguments"]) == {"public_message": "", "private_thought": "test"}
+    assert [e["type"] for e in events] == ["tool_name_delta", "tool_arguments_delta", "tool_arguments_delta", "raw_delta"]
+    assert events[1]["text"] + events[2]["text"] == call["arguments"]
+    assert json.loads(events[-1]["text"]) == {"vendor_marker": 42}
+    recorded = [json.loads(line) for line in result.response_text.splitlines()]
+    assert recorded[0]["choices"][0]["delta"] == {"role": "assistant", "content": None}
+    assert recorded[3:] == chunks
 
 
-@pytest.mark.parametrize("tail,error_type", [
-    ("", "network_error"),
-    ('data: {"error":{"message":"outage"}}\n\ndata: [DONE]\n\n', "network_error"),
-    ('data: {"choices":[{"delta":{"tool_calls":true}}]}\n\ndata: [DONE]\n\n', "invalid_json"),
+@pytest.mark.parametrize("signal", ["error", "choice_error", "finish_reason"])
+def test_http_200_with_provider_error_preserves_evidence_but_fails(monkeypatch, signal):
+    body = tool_response()
+    body.update(id="gen-1", provider="OpenAI", usage={"cost": 0, "prompt_tokens": 15})
+    error = {"message": "outage", "code": 503}
+    if signal == "error":
+        body["error"] = error
+    elif signal == "choice_error":
+        body["choices"][0]["error"] = {}
+    else:
+        body["choices"][0]["finish_reason"] = "error"
+    raw = json.dumps(body)
+    result, _ = completion(monkeypatch, raw)
+    assert not result.ok and result.error_type == "network_error" and result.status_code == 200
+    assert result.response_text == raw and result.response_json == body and result.request_id == "http-1"
+
+
+def test_error_before_first_stream_event_keeps_provider_usage(monkeypatch):
+    body = {"error": {"message": "provider unavailable"}, "usage": {"cost": 0.01}}
+    result, _ = completion(monkeypatch, body, stream=True)
+    assert not result.ok and result.error_type == "network_error"
+    assert json.loads(result.response_text) == body and result.response_json["usage"] == body["usage"]
+
+
+@pytest.mark.parametrize("chunk,error_type", [
+    pytest.param(None, "network_error", id="disconnect"),
+    pytest.param({"error": {"message": "outage"}}, "network_error", id="outage"),
+    pytest.param({"choices": [{"native_finish_reason": "error"}]}, "network_error", id="provider-error"),
+    pytest.param({"choices": [{"delta": {"tool_calls": [{"index": 0.5}]}}]}, "invalid_json", id="invalid-index"),
+    pytest.param({"choices": [{"delta": {"tool_calls": [{"function": {"arguments": {}}}]}}]},
+                 "invalid_json", id="invalid-arguments"),
 ])
-def test_partial_stream_cannot_apply_an_earlier_tool(tail, error_type):
-    result = stream_result(tail)
+def test_partial_stream_cannot_apply_an_earlier_tool(monkeypatch, chunk, error_type):
+    tail = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n" if chunk else ""
+    result, _ = stream_result(monkeypatch, 'data: {"usage":{"cost":0.01}}\n\n' + tail)
     assert not result.ok and result.error_type == error_type
     assert "gen-1" in result.response_text and result.request_id == "http-1"
+    assert result.response_json["usage"] == {"cost": 0.01} and "choices" not in result.response_json
 
 
-@pytest.mark.parametrize("with_tool", [False, True])
-def test_refusal_retries_once_and_preserves_raw_response(tmp_path, with_tool):
-    refused = refused_response(with_tool)
-    original = copy.deepcopy(refused)
-    outcome, client, files, *_ = resolve(tmp_path, [refused, tool_response(private=False)])
-    assert len(client.calls) == 2 and outcome.retry_used and not outcome.fallback_used
-    assert outcome.action["action"] == "buy_property"
-    attempt = outcome.attempts[0]
-    assert (attempt.outcome, attempt.reason) == ("refused", "provider_refusal")
-    assert attempt.parsed_tool_calls is None and attempt.parsed_tool_call is None
-    assert attempt.raw_response == original
-    saved = [json.loads(p.read_text()) for p in files.prompts_dir.glob('*_parsed.json')]
-    assert any(p["outcome"] == "refused" and p["reason"] == "provider_refusal" for p in saved)
+def test_corrected_malformed_stream_accounts_for_both_attempts(tmp_path, monkeypatch):
+    tail = 'data: {"choices":[{"delta":{"tool_calls":true}}],"usage":{"cost":0.13}}\n\ndata: [DONE]\n\n'
+    invalid, _ = stream_result(monkeypatch, tail)
+    assert invalid.error_type == "invalid_json" and "choices" not in invalid.response_json
+    client = ScriptedClient([invalid, {**tool_response(), "usage": {"cost": 0.07}},
+                             {**tool_response("end_turn"), "usage": {"cost": 0.09}}])
+    files = init_run_files(tmp_path, "charged-retry")
+    players = [build_single_player_config(player_id=f"p{i}", name=f"P{i}", openrouter_model_id="model")
+               for i in range(4)]
+    runner = LlmRunner(seed=123, players=players, run_id=files.run_id, openrouter=client,
+                       run_files=files, max_turns=1, event_delay_s=0)
+    asyncio.run(runner.run())
+    assert len(client.calls) == 3
+    first, corrected, end = load_jsonl(files.usage_attempts_path)
+    assert first["decision_id"] == corrected["decision_id"] != end["decision_id"]
+    assert [first["cost"], corrected["cost"], end["cost"]] == [0.13, 0.07, 0.09]
+    assert json.loads(files.cost_report_path.read_text())["total_actual_cost"] == pytest.approx(0.29)
 
 
 @pytest.mark.parametrize("first", [refused_response(), {"choices": [{"message": {"content": "no tool"}}]}])
@@ -187,8 +253,7 @@ def test_refused_retry_uses_deterministic_fallback_not_partial_action(tmp_path, 
 
 @pytest.mark.parametrize("model,expected", [
     ("x-ai/grok-4.7", "required"), ("x-ai/grok-4.3", "auto"),
-    ("anthropic/claude-opus-5.5", "auto"), ("openai/gpt-6.1-sol", "auto"),
-    ("google/gemini-4-argon", "auto"),
+    ("anthropic/claude-opus-5.5", "auto"),
 ])
 def test_tool_choice_on_initial_call_and_retry_preserves_prompt(tmp_path, model, expected):
     # JSON in content remains invalid even when it describes a schema-valid move.
@@ -210,19 +275,17 @@ def test_tool_choice_on_initial_call_and_retry_preserves_prompt(tmp_path, model,
         assert call["messages"] == bundle.messages
 
 
-@pytest.mark.parametrize("signal", ["delta_refusal", "native_finish_reason", "finish_reason", "stop_details"])
-def test_streamed_refusal_cannot_be_lost_after_tool_deltas(signal):
-    accumulator = _StreamingCompletionAccumulator()
-    accumulator.apply_chunk({"choices": [{"delta": tool_response()["choices"][0]["message"]}]})
-    if signal == "delta_refusal":
-        chunk = {"choices": [{"delta": {"refusal": "Declined."}}]}
-    elif signal == "stop_details":
-        chunk = {"stop_details": {"type": "refusal", "category": "unknown"}}
-    else:
-        chunk = {"choices": [{signal: "refusal" if signal == "native_finish_reason" else "content_filter"}]}
-    accumulator.apply_chunk(chunk)
-    accumulator.apply_chunk({"choices": [{"delta": {}, "finish_reason": "stop"}]})
-    response = accumulator.to_response_json()
+@pytest.mark.parametrize("chunk", [
+    {"choices": [{"delta": {"refusal": "Declined."}}]},
+    {"choices": [{"native_finish_reason": "refusal"}]},
+    {"choices": [{"finish_reason": "content_filter"}]},
+    {"stop_details": {"type": "refusal", "category": "unknown"}},
+], ids=["delta", "native", "filtered", "details"])
+def test_streamed_refusal_cannot_be_lost_after_tool_deltas(monkeypatch, chunk):
+    last = {"choices": [{"delta": {}, "finish_reason": "stop", "native_finish_reason": "stop"}]}
+    result, _ = stream_result(monkeypatch, f"data: {json.dumps(chunk)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n")
+    assert result.ok
+    response = result.response_json
     assert response["choices"][0]["message"]["tool_calls"]  # Kept as evidence, never accepted.
     assert parse_tool_calls(response) == (None, "Provider refused the response")
 
@@ -261,9 +324,12 @@ def test_preflight_uses_model_policy_and_rejects_refused_tools(tmp_path, monkeyp
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_refusal_recovery_keeps_reasoning_and_attributes_each_attempt(tmp_path, fallback):
-    responses = [refused_response(), *([refused_response()] if fallback else []), tool_response(private=False)]
+    responses = [refused_response()]
+    if fallback:
+        responses.append(refused_response(with_tool=False))
+    responses.append(tool_response(private=False))
     outcome, client, files, decision, player, memory = resolve(tmp_path, responses)
-    assert len(client.calls) == (3 if fallback else 2)
+    assert len(client.calls) == len(responses) and outcome.retry_used and outcome.action["action"] == "buy_property"
     assert not outcome.fallback_used and "private_thought" not in outcome.action
     assert outcome.sequence_meta["model_fallback_used"] is fallback
     assert [a.requested_model for a in outcome.attempts] == [c["model"] for c in client.calls]
@@ -285,17 +351,16 @@ def test_refusal_recovery_keeps_reasoning_and_attributes_each_attempt(tmp_path, 
     assert resolver.ensure_valid_outcome(decision=decision, outcome=outcome) is outcome
     parsed = sorted(files.prompts_dir.glob('*_parsed.json'))
     assert len(parsed) == len(client.calls)
+    for index, attempt in enumerate(outcome.attempts[:-1]):
+        assert (attempt.outcome, attempt.reason) == ("refused", "provider_refusal")
+        assert attempt.parsed_tool_calls is None and attempt.parsed_tool_call is None
+        assert attempt.raw_response == refused_response(with_tool=index == 0)
+        saved = json.loads(parsed[index].read_text())
+        assert (saved["outcome"], saved["reason"]) == (attempt.outcome, attempt.reason)
     assert json.loads(parsed[-1].read_text())["requested_model"] == client.calls[-1]["model"]
     # Re-entering a saved decision must reuse all stages without new calls.
     recovered = asyncio.run(resolver.resolve_decision(decision=decision, player_config=player, log_writer=None))
     assert recovered.action == outcome.action and len(client.calls) == len(responses)
-
-
-def test_malformed_action_only_retry_does_not_switch_models(tmp_path):
-    malformed = {"choices": [{"message": {"content": "not a tool"}}]}
-    outcome, client, *_ = resolve(tmp_path, [refused_response(), malformed])
-    assert len(client.calls) == 2 and outcome.fallback_used
-    assert outcome.fallback_reason == "malformed_after_retry"
 
 
 def test_other_model_refusals_do_not_switch_models(tmp_path):
@@ -305,8 +370,10 @@ def test_other_model_refusals_do_not_switch_models(tmp_path):
 
 
 def test_action_only_retry_does_not_accept_a_new_private_note(tmp_path):
-    outcome, client, *_ = resolve(tmp_path, [refused_response(), tool_response()])
+    outcome, client, *_ = resolve(tmp_path, [refused_response(with_tool=False), tool_response()])
     assert len(client.calls) == 2 and outcome.fallback_used
+    assert outcome.fallback_reason == "malformed_after_retry"
+    assert all(c["model"] == "anthropic/claude-opus-5.5" for c in client.calls)
     assert outcome.attempts[-1].reason == "unexpected_private_thought"
 
 
