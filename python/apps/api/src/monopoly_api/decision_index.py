@@ -97,7 +97,6 @@ class DecisionIndex:
         with self._lock:
             row = self._rows.get(decision_id, {})
         attempts = []
-        parsed: dict[str, Any] = {}
         for attempt in self._load_attempts(decision_id, published):
             parsed = attempt.pop("parsed", None) or {}
             if not isinstance(parsed, dict):
@@ -112,7 +111,9 @@ class DecisionIndex:
             "decision_id": decision_id,
             "summary": self._summary(row) if row else None,
             "attempts": attempts,
-            **{key: row[key] if row.get(key) is not None else parsed.get(key) for key in _RESULT},
+            # Parsed proposals can be present before an action has been applied.
+            # Only the resolved decision may supply the committed outcome.
+            **{key: row.get(key) for key in _RESULT},
             "timing": {key: row.get(key) for key in _TIMING},
         }
 

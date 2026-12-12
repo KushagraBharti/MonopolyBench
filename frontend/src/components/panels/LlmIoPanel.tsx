@@ -189,7 +189,8 @@ function DecisionPanel({ runId, jobId, decisionId, revision }: {
         <ArtifactSection title="Parsed Tool Call" data={parsedCall(attempt)} />
         <ArtifactSection title="Validation Errors" data={errors(attempt)} />
         <ArtifactSection title="Tool Action" data={attempt?.record.tool_action} />
-        <ArtifactSection title={final ? 'Final Action' : 'Provisional Action'} data={bundle.final_action} />
+        {(final || bundle.final_action != null) &&
+          <ArtifactSection title={final ? 'Final Action' : 'Provisional Action'} data={bundle.final_action} />}
       </div>
     </div>}
   </div>

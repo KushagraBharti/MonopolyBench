@@ -26,6 +26,10 @@ def test_live_and_saved_decisions_preserve_order_attempts_and_resolution(tmp_pat
         )
     (files.prompts_dir / "decision_a_unknown.json").write_text("{}")
     (files.prompts_dir / "decision_ab_system.txt").write_text("other")
+    # Parsing the model reply does not prove the engine applied the action.
+    (files.prompts_dir / "decision_b_parsed.json").write_text(json.dumps({
+        "final_action": {"action": "end_turn"}, "tool_action": {"action": "end_turn"},
+    }))
     client = TestClient(app)
     base = "/runs/run/decisions"
     saved = client.get(base + "/a").json()
@@ -49,6 +53,9 @@ def test_live_and_saved_decisions_preserve_order_attempts_and_resolution(tmp_pat
     assert recent == legacy["decisions"][::-1]
     assert recent[1]["retry_used"] is True and recent[1]["fallback_used"] is False
     assert client.get("/run/decision/a").json() == saved
+    pending = client.get(base + "/b").json()
+    assert pending["attempts"][0]["tool_action"] == {"action": "end_turn"}
+    assert pending["final_action"] is None
 
 
 def test_saved_history_follows_replacement_partial_tails_and_compact_prompt_files(tmp_path, monkeypatch):
