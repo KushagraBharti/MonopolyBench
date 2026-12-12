@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-from typing import Any
+from typing import Any, BinaryIO
+
+from .locking import writer_lock
 
 from .run_files import RunFiles
 from .writer_jsonl import append_jsonl, read_jsonl_strict
@@ -14,11 +16,28 @@ REVIEW_SUMMARY_VERSION = "review_summary_v1"
 DEFAULT_REVIEWER_ID = "local_reviewer"
 
 
+def review_lock(files: RunFiles) -> BinaryIO:
+    """Share a stable inode across queue replacements, outside the evidence directory."""
+    directory = files.run_dir.resolve()
+    key = hashlib.sha256(directory.name.casefold().encode()).hexdigest()
+    return writer_lock(directory.parent / f".{key}.review.lock", blocking=True)
+
+
 def append_review_label(run_files: RunFiles, payload: dict[str, Any]) -> dict[str, Any]:
     return save_review_label(run_files, payload)[0]
 
 
 def save_review_label(run_files: RunFiles, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    with review_lock(run_files):
+        queue_id = payload.get("queue_item_id")
+        if queue_id is not None and not any(
+            row.get("queue_item_id") == queue_id for row in read_jsonl_strict(run_files.review_queue_path)
+        ):
+            raise ValueError("The selected review item no longer exists.")
+        return _record_label(run_files, payload)
+
+
+def _record_label(run_files: RunFiles, payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     labels = read_review_labels(run_files)
     label = normalize_review_label(run_files, payload)
     # A lost response or summary-write failure can follow an already durable

@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -60,6 +61,55 @@ def test_review_keeps_queue_and_evidence_links_across_concurrent_saves(client, t
     assert summary == json.loads(files.review_summary_path.read_bytes())
     assert client.post(base + "/review/labels", json={"queue_item_id": "missing"}).status_code == 409
     assert client.post(base + "/review/queue", json={"queue_item_id": "review-000001"}).status_code == 409
+
+
+def test_finalization_cannot_erase_a_concurrent_manual_review(tmp_path, client, monkeypatch):
+    from monopoly_api import saved_runs
+    from monopoly_telemetry import analysis
+
+    files = init_run_files(tmp_path, "run")
+    files.write_event({"run_id": "run", "seq": 0, "turn_index": 1, "event_id": "e0",
+                       "type": "GAME_ENDED", "actor": {"player_id": None}, "payload": {"reason": "MAX_TURNS"}})
+    legacy = {"queue_item_id": "legacy", "turn_index": 1}
+    append_jsonl(files.review_queue_path, legacy)
+    url = "/runs/run/review/queue"
+    item = {"queue_item_id": "mine", "turn_index": 1}
+    publishing, resume, submitting = Event(), Event(), Event()
+    write, lock = analysis.write_jsonl, saved_runs.review_lock
+
+    def before_replace(path, rows):
+        if path == files.review_queue_path:
+            publishing.set()
+            assert resume.wait(5)
+        write(path, rows)
+
+    def before_submit(run):
+        submitting.set()
+        return lock(run)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(2) as pool:
+        patch.setattr(analysis, "write_jsonl", before_replace)
+        patch.setattr(saved_runs, "review_lock", before_submit)
+        final = pool.submit(analysis.write_trace_failure_artifacts, files)
+        try:
+            assert publishing.wait(5)
+            post = pool.submit(client.post, url, json=item)
+            assert submitting.wait(5)
+            with pytest.raises(TimeoutError):
+                post.result(timeout=0.1)
+        finally:
+            resume.set()
+        final.result()
+        receipt = post.result().json()["queue_item"]
+
+    analysis.write_trace_failure_artifacts(files)
+    queue = client.get(url).json()["queue"]
+    assert queue.count(legacy) == queue.count(receipt) == 1
+    assert client.post(url, json=item).json()["queue_item"] == receipt
+    assert client.post(url, json=dict(item, turn_index=2)).status_code == 409
+    assert client.post(url, json={"queue_item_id": "review-trace-v3-000007"}).status_code == 409
+    assert client.get(url).json()["queue"] == queue
+    assert not list(files.run_dir.rglob("*.lock"))
 
 
 def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, client, monkeypatch):

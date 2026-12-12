@@ -8,6 +8,7 @@ from typing import Any
 
 from .board import normalize_space_key
 from .research_logs import ResearchLogs, Row, episodes, read_logs
+from .review import review_lock
 from .run_files import RunFiles
 from .writer_jsonl import read_jsonl_strict, write_jsonl
 
@@ -37,10 +38,7 @@ def write_trace_failure_artifacts(run_files: RunFiles) -> Row:
         if path.is_file():
             paths[name] = path.name
     tables = trace_tables(logs, paths)
-    # Reviewers can add queue items through the API. Preserve them on re-finalization.
-    manual = [r for r in read_jsonl_strict(run_files.review_queue_path)
-              if r.get("origin") not in {"trace_analyzer_v2", TRACE_ANALYZER_VERSION}]
-    tables["review_queue"].extend(manual)
+    queue = tables.pop("review_queue")
     documents = _indexes(logs, tables["trace_findings"] + tables["failure_findings"])
     for kind in ("trace", "failure"):
         documents[kind + "_summary"] = _summary(logs, kind, tables[kind + "_findings"])
@@ -48,9 +46,20 @@ def write_trace_failure_artifacts(run_files: RunFiles) -> Row:
         write_jsonl(getattr(run_files, name + "_path"), rows)
     for name, doc in documents.items():
         run_files.write_json_artifact(getattr(run_files, name + "_path"), doc)
+    # Read only after acquiring the same lock as API appends. The queue itself
+    # is atomically replaced, so locking its old inode would lose late reviews.
+    with review_lock(run_files):
+        generated = {row["queue_item_id"] for row in queue}
+        for row in read_jsonl_strict(run_files.review_queue_path):
+            if row.get("origin") in {"trace_analyzer_v2", TRACE_ANALYZER_VERSION}:
+                continue
+            if row.get("queue_item_id") in generated:
+                raise ValueError("Generated review ID conflicts with a saved review.")
+            queue.append(row)
+        write_jsonl(run_files.review_queue_path, queue)
     return {
         "trace_summary": documents["trace_summary"], "failure_summary": documents["failure_summary"],
-        "review_queue_count": len(tables["review_queue"]), "timeline_event_count": len(documents["timeline"]["items"]),
+        "review_queue_count": len(queue), "timeline_event_count": len(documents["timeline"]["items"]),
     }
 
 
