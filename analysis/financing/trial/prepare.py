@@ -13,15 +13,15 @@ import tempfile
 import monopoly_engine
 
 from ..portfolios import BOARD, make_deeds
-from .design import CELLS, MAX_STEPS, PHASES, STRATA, display, draw, prior_holdings, schedule
+from .design import CELLS, MAX_STEPS, ORDERS, PHASES, REPEATS, STRATA, display, draw, prior_holdings, schedule
 from .exclusions import identities
 from .game import Position
 from .oracle import certify
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-PROTOCOL = "financing-target-contrast/v2"
-OLDER = "financing-target-contrast/v1"
+PROTOCOL = "financing-target-contrast/v3"
+OLDER = {"financing-target-contrast/v1", "financing-target-contrast/v2"}
 HASH = re.compile("[0-9a-f]{64}")
 
 
@@ -124,6 +124,10 @@ def checked_keys(cases, excluded):
     return seen
 
 
+def allocation_bytes(phase):
+    return (PHASES[phase] * len(ORDERS) * len(REPEATS) + 7) // 8
+
+
 def design(record, cases):
     if len(cases) != PHASES[record["phase"]]:
         raise ValueError("Wrong number of portfolios")
@@ -134,7 +138,8 @@ def design(record, cases):
         # still gets checked on every request in its actual display order.
         item = display(case, {"arm": "four", "order": "original"})
         Position(item, f"preflight-{index}").view()
-    return {"schema": PROTOCOL, "record": record, "cases": cases, "schedule": schedule(cases, record["seed"])}
+    return {"schema": PROTOCOL, "record": record, "cases": cases,
+            "schedule": schedule(cases, record["seed"], record["allocation"])}
 
 
 def private_root(root):
@@ -152,9 +157,9 @@ def parent_record(path, expected):
     old = json.loads(raw)
     failed = "failure" in old
     phase = old["record"]["phase"]
-    if (old["schema"] not in (OLDER, PROTOCOL) or phase not in PHASES or encode(old) + b"\n" != raw
+    if (old["schema"] not in OLDER | {PROTOCOL} or phase not in PHASES or encode(old) + b"\n" != raw
             or not isinstance(old["cases"], list) or (not failed and not old["cases"])
-            or (failed and (old["schema"] != PROTOCOL or not old["failure"]))):
+            or (failed and not old["failure"])):
         raise ValueError("Incompatible exclusion source")
     return old
 
@@ -190,6 +195,7 @@ def frozen_record(folder, expected=None):
     record = json.loads(raw)
     if (encode(record) + b"\n" != raw or record["phase"] != folder.name or record["schema"] != PROTOCOL
             or not HASH.fullmatch(record["seed"]) or record["phase"] not in PHASES
+            or not re.fullmatch("[0-9a-f]{%d}" % (2 * allocation_bytes(folder.name)), record["allocation"])
             or record["sources"] != sources() or record["python"] != platform.python_version()):
         raise ValueError("Frozen input, source or Python version differs")
     parents = record["parents"]
@@ -274,6 +280,7 @@ def prepare(root, phase, exclude=(), carry=(), accepted=None, *, on_commit=None)
             if publish(folder / "parents" / f"{identity}.json", old) != identity:
                 raise ValueError("Retained parent changed")
     record = {"schema": PROTOCOL, "seed": secrets.token_hex(32), "phase": phase, "accepted_pilot": accepted,
+              "allocation": secrets.token_hex(allocation_bytes(phase)),
               "excluded": sorted(excluded), "parents": sorted(parents), "revision": revision(),
               "python": platform.python_version(), "sources": sources()}
     identity = publish(folder / "draw.json", record)

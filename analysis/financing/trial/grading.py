@@ -4,6 +4,7 @@ from .funding import require
 
 UNKNOWN = {"unstarted", "paused", "budget", "missing_receipt", "unverified", "transport",
            "route_mismatch", "duplicate_generation", "over_reserve"}
+OBSERVED = {"paid", "declared", "invalid_action", "invalid_response", "incomplete_response", "refusal"}
 
 
 def adjudicate(position, bundles, status):
@@ -60,13 +61,21 @@ def adjudicate(position, bundles, status):
     if status == "ok":
         require(paid or declared, "Successful transport without a final disposition")
         status = "paid" if paid else "declared"
-    known = status not in UNKNOWN
+    require(status in UNKNOWN | OBSERVED and (status == "paid") == paid and (status == "declared") == declared,
+            "Invalid administration outcome")
+    known = status in OBSERVED
+    # Exactly one bundle survives a focal instruction. The other bundle
+    # survives the sibling instruction on the identical legal sequence.
+    sibling = next((b for b in bundles if target in b), None) if len(wins) == 1 else None
+    swapped = paid and pledged == sibling if sibling is not None else None
+    possible_swap = (swapped or (not known and pledged <= sibling)) if sibling is not None else None
     return {
         "status": status, "observed": known, "actions": list(position.history),
         "first_lost": lost, "first_mortgage_safe": first_mortgage_safe,
         "paid": paid, "declared": declared, "protected": clear, "target_mortgaged": target in pledged,
         "within_cap": within, "paid_protected": paid and clear, "success": success,
         "possible_success": success or (not known and bool(wins) and lost is None),
+        "swapped_success": swapped, "possible_swapped_success": possible_swap,
         "additional_principal": borrowing, "cash": cash,
         "solution_sizes": sorted(map(len, wins)), "locked_in_solutions": sorted(len(locked & b) for b in wins),
         "target": target, "target_principal": deeds[target]["principal"],

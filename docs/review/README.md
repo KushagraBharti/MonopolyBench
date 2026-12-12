@@ -4,7 +4,9 @@
 
 ## Prospective test of changing only the protected deed
 
-The [new protocol](../../analysis/financing/trial/protocol.md) separates evidence already collected from **unrun** work. It holds the opening finances and legal menu fixed, changes which deed must be kept, and balances three versus four and five versus four mortgages. Two more instructions allow either solution or neither. The [operator guide](../../analysis/financing/trial/README.md) covers authorizations, exact commands, accounting, replay and the independent reviewer package. No new study items have been drawn. The old portfolios below are development evidence.
+The [new protocol](../../analysis/financing/trial/protocol.md) holds opening finances and the legal menu fixed. Only the deed to keep changes within a display. One instruction requires four mortgages. The alternative requires three or five. Two controls allow either solution or neither. **No new cases have been drawn.** The portfolios below are development evidence.
+
+Always choosing the odd-sized bundle yields the maximum alternative advantage while ignoring the instruction. Before any draw we changed the primary measure to the difference between payments satisfying the assigned instruction and payments satisfying its sibling, grading the **same** actions both ways. The blind rule scores zero. The [structural predictions](../../analysis/financing/trial/support.md#what-simple-rules-can-do) show why even perfect performance would not establish planning depth. The [operator guide](../../analysis/financing/trial/README.md) covers authorizations, exact commands, accounting, replay and independent review.
 
 For an offline software check from the repository root, use the locked Python workspace. These commands create no study cases and contact no models.
 

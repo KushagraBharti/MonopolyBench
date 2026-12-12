@@ -7,6 +7,7 @@ import json
 import sqlite3
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import httpx
 from monopoly_arena import financing
@@ -14,7 +15,7 @@ from monopoly_arena import financing
 from analysis.financing.test_trial import fixture_folder
 from analysis.financing.trial import collect, ledger, prepare, references, report, review, usage
 from analysis.financing.trial.funding import check_endpoint, interpret
-from analysis.financing.trial.statistics import aggregate, paired_score
+from analysis.financing.trial.statistics import aggregate, paired_score, randomization_tail
 
 SOL = json.loads((prepare.HERE / "routes.example.json").read_bytes())["routes"][0]
 CONFIG = {"primary": SOL["name"], "routes": [SOL]}
@@ -149,6 +150,8 @@ class Collection(unittest.TestCase):
 
         with (operator(reply) as (folder, send, posts),
               patch.dict(review.PORTFOLIOS, pilot=1),
+              patch.object(report.sampling, "prior_holdings", return_value=set()),
+              patch.object(review, "HISTORY_HASH", sha256(b"").hexdigest()),
               patch.object(review, "RULES", {"fixture"}),
               patch.object(references, "REFERENCES", ("fixture",)),
               patch.object(report, "REFERENCES", ("fixture",)),
@@ -170,9 +173,22 @@ class Collection(unittest.TestCase):
             with patch.dict(prepare.PHASES, confirm=1), self.assertRaisesRegex(ValueError, "Contaminated"):
                 prepare.prepare(folder.parent, "confirm", accepted=result)
             summary = json.loads((folder / "analysis/summary.json").read_bytes())
+            with ZipFile(folder / "analysis/review.zip") as archive:
+                meta = json.loads(archive.read("trial.json"))
+                meta["allocation"] = "01"  # Changes just the first pair.
+                altered_zip = folder / "wrong-allocation.zip"
+                with ZipFile(altered_zip, "x") as out:
+                    for name in archive.namelist():
+                        out.writestr(name, prepare.encode(meta) if name == "trial.json" else archive.read(name))
+            with self.assertRaisesRegex(ValueError, "allocation"):
+                review.verify(altered_zip)
             r = summary["routes"]["sol"]
             self.assertEqual(r["usage"]["attempts"], len(posts))
             self.assertEqual(r["alternate_minus_four"]["difference_pp"], 100)
+            alignment = r["assigned_minus_swapped"]
+            self.assertEqual((alignment["assigned"], alignment["swapped"], alignment["scheduled"]), (4, 0, 8))
+            self.assertEqual(alignment["difference_pp"], 50)
+            self.assertEqual(alignment["missing_bounds_pp"], [50, 50])
             self.assertEqual(r["arms"]["blocked"]["lost_by_step"], {})
             self.assertEqual(r["arms"]["four"]["lost_by_reason"], {"no_remaining_bundle": 4})
             with gzip.open(folder / "analysis/episodes.jsonl.gz") as f:
@@ -184,6 +200,19 @@ class Collection(unittest.TestCase):
                              failed["replay_sha256"])
             self.assertEqual(len((trace / "actions.jsonl").read_bytes().splitlines()), 3)
             success = next(r for r in rows if r["arm"] == "alternate")
+            # A fixed legal odd bundle passes every alternate, fails every four,
+            # and tracks neither assignment. Check this without running a policy.
+            blind = [dict(r, actions=success["actions"], status="paid", paid=True, declared=False,
+                          target_mortgaged=True, protected=False, swapped_success=True, possible_swapped_success=True,
+                          first_lost={"step": 2, "action": "mortgage:PACIFIC_AVENUE", "reason": "target"})
+                     if r["arm"] == "four" else r for r in rows]
+            counterexample = aggregate(blind, design["cases"])
+            self.assertEqual(counterexample["alternate_minus_four"]["difference_pp"], 100)
+            self.assertEqual(counterexample["assigned_minus_swapped"]["difference_pp"], 0)
+            self.assertEqual(counterexample["alternate_minus_four"]["both"], 0)
+            blind[rows.index(failed)]["swapped_success"] = False
+            with self.assertRaisesRegex(ValueError, "sibling"):
+                aggregate(blind, design["cases"])
             report.extract(folder, identity, "sol", success["slot"], folder / "paid")
             decisions = (folder / "paid/decisions.jsonl").read_bytes().splitlines()
             self.assertEqual(json.loads(decisions[-1])["decision_type"], "POST_TURN_ACTION_DECISION")
@@ -195,6 +224,17 @@ class Collection(unittest.TestCase):
                            possible_success=row["first_lost"] is None)
             pair = aggregate(rows, design["cases"])["alternate_minus_four"]
             self.assertEqual((pair["missing_bounds_pp"], pair["observed_pairs"]["n"]), ([0, 100], 0))
+            self.assertEqual(aggregate(rows, design["cases"])["assigned_minus_swapped"]["missing_bounds_pp"],
+                             [37.5, 50])
+            missing = [dict(r, attempts=0, actions=[], status="unstarted", paid=False, paid_protected=False,
+                            observed=False, declared=False, success=False, first_lost=None,
+                            possible_success=r["arm"] != "blocked", possible_swapped_success=True)
+                       for r in rows]
+            empty = aggregate(missing, design["cases"], intervals=True)["assigned_minus_swapped"]
+            self.assertEqual((empty["missing"], empty["missing_bounds_pp"]), (8, [-100, 100]))
+            self.assertNotIn("sharp_null_greater_p", empty)
+            self.assertNotIn("stratified_resampling_95_pp", empty)
+            self.assertIsNone(empty["assigned_share_of_capped_payments"])
             failed["possible_success"] = True
             with self.assertRaisesRegex(ValueError, "missing grade"):
                 aggregate(rows, design["cases"])
@@ -210,3 +250,8 @@ class Collection(unittest.TestCase):
         # Newcombe, Table III (method 10) supplies a numerical check independent of our code.
         self.assertEqual([round(v, 2) for v in paired_score(20, 12, 2, 16)], [5.62, 32.92])
         self.assertEqual([round(v, 2) for v in paired_score(27, 0, 0, 27)], [-3.51, 3.51])
+        # Signs of the two nonzero pair sums give -3, -1, 1 and 3.
+        self.assertEqual(randomization_tail([1, 0, 2]), review.tail([1, 0, 2]))
+        self.assertEqual(randomization_tail([1, 0, 2]), .25)
+        with self.assertRaisesRegex(ValueError, "after collection"):
+            review.check_stopping([(1, 0, "transport"), (1, 1, "paid")], "transport")
