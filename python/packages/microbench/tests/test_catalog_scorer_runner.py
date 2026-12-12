@@ -516,69 +516,68 @@ def test_progress_batch_continues_and_reports_failures(tmp_path) -> None:
     assert all(call["batch_status"] == "failed" for call in aggregate["per_call"])
 
 
-def test_tui_filtering_and_selection_helpers() -> None:
+def test_tui_filtered_run_and_keyboard_edits_do_not_submit_batches() -> None:
     from monopoly_microbench import tui
 
-    state = tui.MicroTuiState(category="JAIL", search="cash")
+    state = tui.MicroTuiState(category="JAIL")
+
+    def press(key: str, char: str = "") -> str | None:
+        return tui._apply_dashboard_key(state, tui.KeyPress(key, char))
+
+    for seq, expected in [("[1;5A", "unknown"), ("[1;5C", "unknown"), ("[6~", "page_down"), ("[B", "down")]:
+        keys = iter(seq)
+        parsed = tui._read_escape(lambda: next(keys, ""))
+        assert parsed.name == expected and not list(keys)
+    press("char", "/")
+    for char in "cash":
+        assert press("char", char) is None  # c and a outside search start paid batches
+    press("enter")
     items = tui._filtered_scenarios(state)
-    assert items
-    assert all(item["category"] == "JAIL" for item in items)
-    assert any("cash" in item["title"].lower() or "cash" in item["description"].lower() for item in items)
-    state.selected_index = 10_000
-    tui._clamp_selection(state)
-    assert state.selected_index == len(items) - 1
-
-
-def test_tui_keyboard_navigation_and_edit_helpers() -> None:
-    from monopoly_microbench import tui
-
-    state = tui.MicroTuiState()
-    tui._apply_dashboard_key(state, tui.KeyPress("down"))
-    assert state.selected_index == 1
-    tui._apply_dashboard_key(state, tui.KeyPress("right"))
-    assert state.category == "BUY_OR_AUCTION"
-    tui._apply_dashboard_key(state, tui.KeyPress("tab"))
-    assert state.focus == "actions"
-    assert tui._apply_dashboard_key(state, tui.KeyPress("char", "r")) == "run_selected"
-
-    tui._apply_dashboard_key(state, tui.KeyPress("char", "/"))
-    assert state.input_mode == "search"
-    for char in "orange":
-        tui._apply_dashboard_key(state, tui.KeyPress("char", char))
-    tui._apply_dashboard_key(state, tui.KeyPress("enter"))
-    assert state.input_mode is None
-    assert state.search.endswith("orange")
-    tui._apply_dashboard_key(state, tui.KeyPress("char", "g"))
+    assert items and all(item["category"] == "JAIL" for item in items)
+    assert all("cash" in " ".join([item["scenario_id"], item["title"], item["description"], *item["tags"]]).lower() for item in items)
+    press("end")
+    press("down")
+    assert tui._selected_scenario(state) == items[-1]
+    press("tab")
+    assert press("enter") == "run_selected"
+    press("char", "g")
     assert state.reasoning_effort == "medium"
-    tui._apply_dashboard_key(state, tui.KeyPress("char", "n"))
-    assert state.input_mode == "name"
-    for _ in range(len(state.input_buffer)):
-        tui._apply_dashboard_key(state, tui.KeyPress("backspace"))
-    for char in "Tester":
-        tui._apply_dashboard_key(state, tui.KeyPress("char", char))
-    tui._apply_dashboard_key(state, tui.KeyPress("enter"))
-    assert state.display_name == "Tester"
+    press("char", "n")
+    press("backspace")
+    press("char", "é")
+    press("enter")
+    assert state.display_name == "Micro Agené"
+    press("char", "m")
+    press("backspace")
+    press("escape")
+    assert state.model_id == tui.DEFAULT_MODEL_ID
 
 
-def test_tui_mouse_click_helpers() -> None:
+def test_tui_clicks_match_visible_rows_and_controls_at_multiple_widths():
+    from io import StringIO
+    from rich.console import Console
     from monopoly_microbench import tui
 
-    mouse = tui._parse_sgr_mouse("0;80;25M")
-    assert mouse == tui.KeyPress("mouse", x=80, y=25)
+    for width, height in [(80, 24), (100, 40), (160, 48)]:
+        state = tui.MicroTuiState(terminal_width=width, terminal_height=height)
+        stream = StringIO()
+        Console(file=stream, width=width, height=height).print(tui._render_dashboard(state))
+        lines = stream.getvalue().splitlines()
+        assert len(lines) == height
 
-    state = tui.MicroTuiState(terminal_width=100, terminal_height=40)
-    regions = tui._layout_regions(state)
-    action_x = regions["actions"][0] + 2
-    action_y = regions["actions"][1] + 2
-    assert tui._apply_dashboard_key(state, tui.KeyPress("mouse", x=action_x, y=action_y)) == "run_selected"
-    assert state.focus == "actions"
-    assert state.action_index == 0
+        def click(text):
+            row = next(i for i, line in enumerate(lines) if text in line)
+            col = lines[row].index(text)
+            return tui._apply_dashboard_key(state, tui._parse_sgr_mouse(f"0;{col+1};{row+1}M"))
 
-    catalog_x = regions["catalog"][0] + 2
-    catalog_y = regions["catalog"][1] + 4
-    assert tui._apply_dashboard_key(state, tui.KeyPress("mouse", x=catalog_x, y=catalog_y)) is None
-    assert state.focus == "catalog"
-    assert state.selected_index == 0
+        second = tui._filtered_scenarios(state)[1]
+        assert click(second["title"][:10]) is None
+        assert state.selected_index == 1
+        for text, action in (("Run selected", "run_selected"), ("Run filtered", "run_filtered"),
+                             ("Run suite", "run_suite"), ("d  Detail", "detail"), ("Quit", "quit")):
+            assert click(text) == action
+        assert tui._apply_dashboard_key(state, tui.KeyPress("mouse", x=width, y=height)) is None
+        assert tui._parse_sgr_mouse("0;1;1m") is None
 
 
 def _strip_volatile_state_fields(payload: dict) -> dict:

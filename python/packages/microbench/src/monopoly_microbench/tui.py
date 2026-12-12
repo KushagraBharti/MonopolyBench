@@ -4,7 +4,7 @@ import asyncio
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Callable
 
 from rich.console import Console, Group
 from rich.layout import Layout
@@ -14,7 +14,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from rich.table import Table
 from rich.text import Text
 
-from .catalog import get_suite, list_scenario_summaries, list_scenarios, load_scenario
+from .catalog import get_suite, list_scenarios, load_scenario
 from .runner import MicroRunConfig, build_leaderboard, run_batch_with_progress, run_scenario
 
 
@@ -72,13 +72,11 @@ class MicroTuiState:
     reasoning_effort: str = "low"
     latest_result: dict[str, Any] | None = None
     latest_batch: dict[str, Any] | None = None
-    latest_failures: list[dict[str, Any]] = field(default_factory=list)
     latest_scope: str = "none"
     last_error: str | None = None
     status_message: str | None = None
     terminal_width: int = 100
     terminal_height: int = 30
-    summaries: list[dict[str, Any]] = field(default_factory=list)
     scenarios_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     suite_scenario_ids: list[str] = field(default_factory=list)
     test_mode: bool = False
@@ -90,13 +88,17 @@ def main() -> None:
     state.test_mode = os.getenv("MONOPOLY_MICRO_TUI_TEST_MODE", "").strip().lower() in {"1", "true", "yes"}
     _load_catalog_state(state)
     _clamp_selection(state)
+    _sync_terminal_size(console, state)
     mouse_mode = _enable_mouse(console)
     try:
-        with Live(_render_dashboard(state), console=console, screen=True, refresh_per_second=12) as live:
+        with Live(console=console, screen=True, auto_refresh=False) as live:
             while True:
                 _sync_terminal_size(console, state)
-                live.update(_render_dashboard(state))
-                action = _apply_dashboard_key(state, _read_key())
+                live.update(_render_dashboard(state), refresh=True)
+                key = _read_key()
+                if key.name == "mouse" and (state.terminal_width, state.terminal_height) != tuple(console.size):
+                    continue  # Discard clicks against an obsolete layout after a resize.
+                action = _apply_dashboard_key(state, key)
                 if action == "quit":
                     return
                 if action is not None:
@@ -106,24 +108,21 @@ def main() -> None:
                     finally:
                         live.start(refresh=True)
                 _clamp_selection(state)
+    except (EOFError, KeyboardInterrupt):
+        return
     finally:
         _disable_mouse(console, mouse_mode)
 
 
 def _execute_action(console: Console, state: MicroTuiState, action: str) -> None:
-    if action == "detail":
+    if action in {"detail", "run_selected"}:
         scenario = _selected_scenario(state)
         if scenario is None:
             _wait_for_key(console, "No selected scenario.")
-            return
-        _show_detail(console, scenario["scenario_id"])
-        return
-    if action == "run_selected":
-        scenario = _selected_scenario(state)
-        if scenario is None:
-            _wait_for_key(console, "No selected scenario.")
-            return
-        _run_single(console, state, scenario["scenario_id"])
+        elif action == "detail":
+            _show_detail(console, scenario)
+        else:
+            _run_single(console, state, scenario["scenario_id"])
         return
     if action == "run_filtered":
         scenario_ids = [item["scenario_id"] for item in _filtered_scenarios(state)]
@@ -172,66 +171,46 @@ def _apply_dashboard_key(state: MicroTuiState, key: KeyPress) -> str | None:
     if key.name == "enter":
         if state.focus == "catalog":
             return "detail"
-        label, action, _shortcut = ACTION_BUTTONS[state.action_index]
-        if action == "edit_model":
-            _begin_input(state, "model")
-            return None
-        if action == "edit_name":
-            _begin_input(state, "name")
-            return None
-        if action == "edit_search":
-            _begin_input(state, "search")
-            return None
-        if action == "cycle_reasoning":
-            _cycle_reasoning(state, 1)
-            return None
-        if action == "cycle_category":
-            _cycle_category(state, 1)
-            state.status_message = f"Category set to {state.category}."
-            return None
+        return _activate(state, state.action_index)
+    return None
+
+
+def _activate(state: MicroTuiState, index: int) -> str | None:
+    label, action, _ = ACTION_BUTTONS[index]
+    if action.startswith("edit_"):
+        _begin_input(state, action.removeprefix("edit_"))
+    elif action == "cycle_reasoning":
+        _cycle_reasoning(state, 1)
+    elif action == "cycle_category":
+        _cycle_category(state, 1)
+        state.status_message = f"Category set to {state.category}."
+    else:
         state.status_message = f"{label} selected."
         return action
     return None
 
 
 def _apply_mouse_click(state: MicroTuiState, x: int, y: int) -> str | None:
-    regions = _layout_regions(state)
-    if _point_inside(x, y, regions["catalog"]):
-        state.focus = "catalog"
-        row = y - regions["catalog"][1] - 4
+    # SGR coordinates start at 1. The panel border and padding occupy two columns.
+    column = x - 3
+    row = y - HEADER_HEIGHT - 2
+    if 0 <= column < _catalog_width(state) - 4 and 0 <= row < _catalog_rows(state):
         items = _filtered_scenarios(state)
-        start = _visible_catalog_start(state, len(items))
-        if 0 <= row < min(18, len(items) - start):
-            state.selected_index = start + row
-            state.status_message = "Scenario selected. Press Enter or click Detail/Run."
+        index = _visible_catalog_start(state, len(items)) + row
+        if index < len(items):
+            state.focus = "catalog"
+            state.selected_index = index
+            state.status_message = "Enter opens details."
         return None
 
-    if _point_inside(x, y, regions["actions"]):
-        state.focus = "actions"
-        row = y - regions["actions"][1] - 2
-        if row < 0:
-            return None
-        row = min(row, len(ACTION_BUTTONS) - 1)
-        state.action_index = row
-        label, action, _shortcut = ACTION_BUTTONS[row]
-        if action == "edit_model":
-            _begin_input(state, "model")
-            return None
-        if action == "edit_name":
-            _begin_input(state, "name")
-            return None
-        if action == "edit_search":
-            _begin_input(state, "search")
-            return None
-        if action == "cycle_reasoning":
-            _cycle_reasoning(state, 1)
-            return None
-        if action == "cycle_category":
-            _cycle_category(state, 1)
-            state.status_message = f"Category set to {state.category}."
-            return None
-        state.status_message = f"{label} clicked."
-        return action
+    columns, cell_width, rows = _action_grid(state)
+    row = y - (state.terminal_height - rows)
+    if 0 <= row < rows and 0 <= column < columns * cell_width:
+        index = row * columns + column // cell_width
+        if index < len(ACTION_BUTTONS):
+            state.focus = "actions"
+            state.action_index = index
+            return _activate(state, index)
     return None
 
 
@@ -265,27 +244,10 @@ def _apply_input_key(state: MicroTuiState, key: KeyPress) -> str | None:
 
 
 def _apply_shortcut_key(state: MicroTuiState, char: str) -> str | None:
-    shortcuts = {shortcut: action for _label, action, shortcut in ACTION_BUTTONS}
-    action = shortcuts.get(char)
-    if action is None:
-        return None
-    if action == "edit_model":
-        _begin_input(state, "model")
-        return None
-    if action == "edit_name":
-        _begin_input(state, "name")
-        return None
-    if action == "edit_search":
-        _begin_input(state, "search")
-        return None
-    if action == "cycle_reasoning":
-        _cycle_reasoning(state, 1)
-        return None
-    if action == "cycle_category":
-        _cycle_category(state, 1)
-        state.status_message = f"Category set to {state.category}."
-        return None
-    return action
+    for index, (_, _, shortcut) in enumerate(ACTION_BUTTONS):
+        if shortcut == char:
+            return _activate(state, index)
+    return None
 
 
 def _begin_input(state: MicroTuiState, mode: str) -> None:
@@ -307,7 +269,8 @@ def _cycle_focus(state: MicroTuiState, delta: int) -> None:
 
 def _move_current_focus(state: MicroTuiState, key_name: str) -> None:
     if state.focus == "actions":
-        step_by_key = {"up": -1, "down": 1, "page_up": -3, "page_down": 3}
+        columns = _action_grid(state)[0]
+        step_by_key = {"up": -columns, "down": columns, "page_up": -columns, "page_down": columns}
         if key_name == "home":
             state.action_index = 0
         elif key_name == "end":
@@ -349,45 +312,38 @@ def _sync_terminal_size(console: Console, state: MicroTuiState) -> None:
 
 def _load_catalog_state(state: MicroTuiState) -> None:
     suite = get_suite(state.suite_id)
-    suite_ids = set(suite["scenario_ids"])
     state.suite_scenario_ids = list(suite["scenario_ids"])
-    state.summaries = list_scenario_summaries(suite_id=state.suite_id)
+    suite_ids = set(state.suite_scenario_ids)
     state.scenarios_by_id = {
-        scenario["scenario_id"]: scenario
-        for scenario in list_scenarios()
-        if scenario["scenario_id"] in suite_ids
+        scenario["scenario_id"]: scenario for scenario in list_scenarios() if scenario["scenario_id"] in suite_ids
     }
 
 
 def _ensure_catalog_state(state: MicroTuiState) -> None:
-    if not state.summaries or not state.scenarios_by_id or not state.suite_scenario_ids:
+    if not state.scenarios_by_id:
         _load_catalog_state(state)
 
 
-def _layout_regions(state: MicroTuiState) -> dict[str, tuple[int, int, int, int]]:
-    width = state.terminal_width
-    height = state.terminal_height
-    body_top = 7
-    body_bottom = max(body_top, height - 5)
-    body_height = body_bottom - body_top + 1
-    catalog_right = max(20, (width * 3) // 5)
-    scenario_bottom = body_top + max(1, (body_height * 3) // 5) - 1
-    actions_right = catalog_right + max(1, (width - catalog_right) // 2)
-    return {
-        "catalog": (1, body_top, catalog_right, body_bottom),
-        "scenario": (catalog_right + 1, body_top, width, scenario_bottom),
-        "actions": (catalog_right + 1, scenario_bottom + 1, actions_right, body_bottom),
-        "status": (actions_right + 1, scenario_bottom + 1, width, body_bottom),
-    }
+HEADER_HEIGHT = 5
 
 
-def _point_inside(x: int, y: int, region: tuple[int, int, int, int]) -> bool:
-    left, top, right, bottom = region
-    return left <= x <= right and top <= y <= bottom
+def _action_grid(state: MicroTuiState) -> tuple[int, int, int]:
+    width = state.terminal_width - 4
+    columns = max(1, min(6, width // 18))
+    return columns, width // columns, (len(ACTION_BUTTONS) + columns - 1) // columns
+
+
+def _catalog_width(state: MicroTuiState) -> int:
+    return state.terminal_width * 3 // 5
+
+
+def _catalog_rows(state: MicroTuiState) -> int:
+    return max(1, state.terminal_height - HEADER_HEIGHT - _action_grid(state)[2] - 4)
 
 
 def _visible_catalog_start(state: MicroTuiState, item_count: int) -> int:
-    return max(0, min(state.selected_index - 8, max(0, item_count - 18)))
+    rows = _catalog_rows(state)
+    return max(0, min(state.selected_index - rows // 2, item_count - rows))
 
 
 def _read_key() -> KeyPress:
@@ -402,7 +358,14 @@ def _read_windows_key() -> KeyPress:
 
     char = getattr(msvcrt, "getwch")()
     if char == "\x1b":
-        return _read_windows_escape_sequence(msvcrt) or KeyPress("escape")
+        import time
+
+        def read_next() -> str:
+            if not msvcrt.kbhit():
+                time.sleep(0.03)
+            return msvcrt.getwch() if msvcrt.kbhit() else ""
+
+        return _read_escape(read_next)
     if char in {"\x00", "\xe0"}:
         code = getattr(msvcrt, "getwch")()
         return {
@@ -427,89 +390,66 @@ def _read_windows_key() -> KeyPress:
     return KeyPress("unknown")
 
 
-def _read_windows_escape_sequence(msvcrt: Any) -> KeyPress | None:
-    import time
-
-    time.sleep(0.01)
-    if not msvcrt.kbhit():
-        return None
-    second = msvcrt.getwch()
-    if second != "[":
-        return None
-    if not msvcrt.kbhit():
-        return None
-    third = msvcrt.getwch()
-    if third == "<":
-        payload = ""
-        while True:
-            char = msvcrt.getwch()
-            payload += char
-            if char in {"M", "m"}:
-                return _parse_sgr_mouse(payload)
-        return None
-    if third == "Z":
-        return KeyPress("shift_tab")
-    return {
-        "A": KeyPress("up"),
-        "B": KeyPress("down"),
-        "C": KeyPress("right"),
-        "D": KeyPress("left"),
-        "H": KeyPress("home"),
-        "F": KeyPress("end"),
-    }.get(third)
+def _read_escape(read_next: Callable[[], str]) -> KeyPress:
+    # Escape alone and incomplete mouse reports must never wait for another key.
+    if read_next() not in {"[", "O"}:
+        return KeyPress("escape")
+    # Consume the final byte even on modified arrows. A leftover A or C would
+    # be interpreted as the shortcut to submit an entire batch.
+    code = ""
+    for _ in range(32):
+        char = read_next()
+        if not char:
+            break
+        code += char
+        if "@" <= char <= "~":
+            if code.startswith("<"):
+                return _parse_sgr_mouse(code[1:]) or KeyPress("unknown")
+            return KeyPress({
+                "A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
+                "Z": "shift_tab", "1~": "home", "4~": "end", "5~": "page_up", "6~": "page_down",
+            }.get(code, "unknown"))
+    return KeyPress("unknown")
 
 
 def _read_posix_key() -> KeyPress:
-    select = cast(Any, __import__("select"))
-    termios = cast(Any, __import__("termios"))
-    tty = cast(Any, __import__("tty"))
+    import codecs
+    import select
+    import termios
+    import tty
 
     fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
+
+    def read_next() -> str:
+        if not select.select([fd], [], [], 0.03)[0]:
+            return ""
+        return os.read(fd, 1).decode("ascii", errors="replace")
+
+    previous = termios.tcgetattr(fd)
     try:
-        tty.setraw(fd)
-        char = sys.stdin.read(1)
+        # TextIOWrapper can read past ESC, hiding the rest of the arrow or mouse
+        # sequence from select(). Read raw bytes on the same descriptor instead.
+        tty.setraw(fd, termios.TCSANOW)
+        decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(errors="replace")
+        char = ""
+        while not char:
+            data = os.read(fd, 1)
+            if not data:
+                raise EOFError
+            char = decoder.decode(data)
         if char == "\x1b":
-            if not select.select([sys.stdin], [], [], 0.03)[0]:
-                return KeyPress("escape")
-            second = sys.stdin.read(1)
-            if second != "[":
-                return KeyPress("escape")
-            if not select.select([sys.stdin], [], [], 0.03)[0]:
-                return KeyPress("escape")
-            third = sys.stdin.read(1)
-            if third == "<":
-                payload = ""
-                while select.select([sys.stdin], [], [], 0.03)[0]:
-                    next_char = sys.stdin.read(1)
-                    payload += next_char
-                    if next_char in {"M", "m"}:
-                        return _parse_sgr_mouse(payload) or KeyPress("unknown")
-                return KeyPress("unknown")
-            if third == "Z":
-                return KeyPress("shift_tab")
-            if third in {"1", "4", "5", "6"}:
-                _tilde = sys.stdin.read(1)
-                return {"1": KeyPress("home"), "4": KeyPress("end"), "5": KeyPress("page_up"), "6": KeyPress("page_down")}[third]
-            return {
-                "A": KeyPress("up"),
-                "B": KeyPress("down"),
-                "C": KeyPress("right"),
-                "D": KeyPress("left"),
-                "H": KeyPress("home"),
-                "F": KeyPress("end"),
-            }.get(third, KeyPress("unknown"))
+            return _read_escape(read_next)
+        if char == "\x03":
+            raise KeyboardInterrupt
         if char in {"\r", "\n"}:
             return KeyPress("enter")
         if char == "\t":
             return KeyPress("tab")
         if char in {"\x7f", "\b"}:
             return KeyPress("backspace")
-        if char.isprintable():
-            return KeyPress("char", char)
-        return KeyPress("unknown")
+        return KeyPress("char", char) if char.isprintable() else KeyPress("unknown")
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
 
 
 def _parse_sgr_mouse(payload: str) -> KeyPress | None:
@@ -584,165 +524,102 @@ def _restore_windows_console_mode(previous_mode: int | None) -> None:
 def _render_dashboard(state: MicroTuiState) -> Layout:
     layout = Layout()
     layout.split_column(
-        Layout(_header_panel(state), name="header", size=7),
+        Layout(_header_panel(state), name="header", size=HEADER_HEIGHT),
         Layout(name="body"),
-        Layout(_controls_panel(state), name="controls", size=5),
+        Layout(_actions_panel(state), name="actions", size=_action_grid(state)[2] + 2),
     )
     layout["body"].split_row(
-        Layout(_catalog_panel(state), name="catalog", ratio=3),
-        Layout(name="right", ratio=2),
-    )
-    layout["right"].split_column(
-        Layout(_scenario_panel(state), name="scenario", ratio=3),
-        Layout(name="run_controls", ratio=2),
-    )
-    layout["run_controls"].split_row(
-        Layout(_actions_panel(state), name="actions", ratio=1),
-        Layout(_run_status_panel(state), name="status", ratio=1),
+        Layout(_catalog_panel(state), name="catalog", size=_catalog_width(state)),
+        Layout(_scenario_panel(state), name="scenario"),
     )
     return layout
 
 
 def _header_panel(state: MicroTuiState) -> Panel:
-    _ensure_catalog_state(state)
-    counts = _category_counts(state.summaries)
-    filtered_count = len(_filtered_scenarios(state))
-    target_count = filtered_count if state.category != "ALL" or state.search else len(state.suite_scenario_ids)
-    mode = f"editing {state.input_mode}: {state.input_buffer}" if state.input_mode else f"focus={state.focus}"
-    summary = (
-        f"[bold]MonopolyBench[/bold] [magenta]Micro Dashboard TUI[/magenta]   "
-        f"[bold]Suite[/bold] {state.suite_id}   [bold]Prompt[/bold] {PROMPT_CONDITION}"
-        f"{'   [yellow]TEST MODE[/yellow]' if state.test_mode else ''}\n"
-        f"[bold]Target[/bold] {target_count}/{len(state.suite_scenario_ids)}   "
-        f"[bold]Filter[/bold] {state.category} / {state.search or '-'}   [bold]Mode[/bold] {mode}\n"
-        f"[bold]Model[/bold] {state.model_id}   [bold]Name[/bold] {state.display_name}   "
-        f"[bold]Reasoning[/bold] {state.reasoning_effort}\n"
-        f"[bold]Counts[/bold] " + " ".join(f"{key}:{value}" for key, value in counts.items())
-    )
-    if state.last_error:
-        summary += f"\n[red]{state.last_error}[/red]"
-    elif state.status_message:
-        summary += f"\n[dim]{state.status_message}[/dim]"
-    return Panel(summary, title="MonopolyBench Micro Decision Suite", border_style="cyan")
-
-
-def _controls_panel(state: MicroTuiState) -> Panel:
-    if state.input_mode is not None:
-        text = "Type to edit. Enter saves. Esc cancels. Backspace deletes."
+    count = len(_filtered_scenarios(state))
+    mode = "TEST MODE" if state.test_mode else PROMPT_CONDITION
+    text = Text(no_wrap=True, overflow="ellipsis")
+    text.append(f"{state.suite_id}  {count}/{len(state.suite_scenario_ids)}  {state.category}  ", style="bold")
+    text.append(f"Search {state.search or '—'}  {mode}\n", style="yellow" if state.test_mode else "dim")
+    text.append(f"{state.model_id}  {state.reasoning_effort}  {state.display_name}\n")
+    if state.input_mode:
+        text.append(f"Edit {state.input_mode}  {state.input_buffer}▏  Enter saves  Esc cancels", style="magenta")
+    elif state.last_error:
+        text.append(state.last_error, style="red")
+    elif state.latest_batch:
+        rows = state.latest_batch["leaderboard"]["rows"]
+        score = rows[0]["average_score"] if rows else "—"
+        text.append(f"{state.latest_scope}  Avg {score}  Failed {len(state.latest_batch['failures'])}  h for details")
+    elif state.latest_result:
+        result = state.latest_result
+        text.append(f"{result['outcome']['action']['action']}  {result['score']['label']}  {result['score']['total']}  h for details")
     else:
-        text = (
-            "Click actions/scenarios or use keys. Arrows move/select. Left/right cycles categories in catalog. "
-            "Tab/Shift+Tab changes focus. Enter opens/activates. r run selected, c run filtered, a run suite, d detail, "
-            "l leaderboard, h latest, m model, / search, f category, q quit."
-        )
-    return Panel(text, title="Keyboard", border_style="dim")
+        text.append(state.status_message or "↑↓ Select   ←→ Category   Enter Details   Tab Controls   Esc Clear search", style="dim")
+    return Panel(text, title="MonopolyBench · Micro Decision Suite", border_style="cyan")
 
 
 def _catalog_panel(state: MicroTuiState) -> Panel:
     items = _filtered_scenarios(state)
-    table = Table(expand=True, show_lines=False)
-    table.add_column("#", justify="right", width=4)
-    table.add_column("Category", width=19)
-    table.add_column("Diff", width=6)
-    table.add_column("Title")
-    table.add_column("Ref", width=20)
     start = _visible_catalog_start(state, len(items))
-    visible = items[start : start + 18]
-    for absolute_index, item in enumerate(visible, start=start):
-        selected = absolute_index == state.selected_index
-        style = "black on cyan" if selected else ""
-        ref = str(item.get("reference_action", ""))
-        table.add_row(
-            str(absolute_index + 1),
-            item["category"],
-            item["difficulty"],
-            item["title"],
-            ref,
-            style=style,
-        )
+    visible = items[start : start + _catalog_rows(state)]
+    content = Text(no_wrap=True, overflow="ellipsis")
+    for index, item in enumerate(visible, start=start):
+        selected = index == state.selected_index
+        prefix = f"{'›' if selected else ' '} {index + 1:>3}  "
+        if _catalog_width(state) >= 70:
+            prefix += f"{item['category']:<19} "
+        if index != start:
+            content.append("\n")
+        content.append(prefix + item["title"], style="black on cyan" if selected else "")
     if not visible:
-        table.add_row("-", "-", "-", "No scenarios match the current filters.", "-")
-    title = f"Catalog ({len(items)} shown by filter)"
-    border = "bright_green" if state.focus == "catalog" and state.input_mode is None else "green"
-    return Panel(table, title=title, border_style=border)
+        content.append("No matching scenarios.")
+    border = "bright_green" if state.focus == "catalog" and not state.input_mode else "green"
+    return Panel(content, title=f"Catalog ({len(items)})", border_style=border)
 
 
 def _scenario_panel(state: MicroTuiState) -> Panel:
-    _ensure_catalog_state(state)
-    item = _selected_scenario(state)
-    if item is None:
+    scenario = _selected_scenario(state)
+    if scenario is None:
         return Panel("No scenario selected.", title="Scenario", border_style="yellow")
-    scenario = state.scenarios_by_id.get(item["scenario_id"]) or load_scenario(item["scenario_id"])
     legal_actions = ", ".join(action["action"] for action in scenario["decision_point"]["legal_actions"])
     rubric_points = sum(float(entry["max_points"]) for entry in scenario["evaluation"]["rubric"])
     text = Text()
     text.append(f"{scenario['title']}\n", style="bold")
-    text.append(f"{scenario['description']}\n\n")
+    text.append(f"{scenario['category']} · {scenario['difficulty']}\n", style="dim")
+    text.append(f"Reference: {scenario['reference_policy']['action']['action']}\n\n")
+    description = scenario["description"].removeprefix(scenario["title"]).lstrip(". ")
+    text.append(f"{description}\n\n")
     text.append(f"ID: {scenario['scenario_id']}\n", style="dim")
-    text.append(f"Category: {scenario['category']}   Difficulty: {scenario['difficulty']}\n")
     text.append(f"Decision: {scenario['decision_point']['decision_type']}\n")
     text.append(f"Focal player: {scenario['focal_player_id']}\n")
-    text.append(f"Reference: {scenario['reference_policy']['action']['action']}\n")
     text.append(f"Rubric: {len(scenario['evaluation']['rubric'])} criteria / {rubric_points:g} points\n")
     text.append(f"Legal actions: {legal_actions}\n\n")
     text.append("Strategic tension:\n", style="bold")
-    text.append(str(scenario["notes"].get("strategic_theme", "-")))
+    text.append(str(scenario.get("notes", {}).get("strategic_theme", "-")))
     return Panel(text, title="Selected Scenario", border_style="yellow")
 
 
 def _actions_panel(state: MicroTuiState) -> Panel:
-    table = Table(expand=True, show_header=False, box=None)
-    table.add_column("Key", width=5)
-    table.add_column("Action")
-    for index, (label, _action, shortcut) in enumerate(ACTION_BUTTONS):
-        selected = state.focus == "actions" and state.input_mode is None and index == state.action_index
-        style = "black on magenta" if selected else ""
-        table.add_row(shortcut, label, style=style)
-    border = "bright_magenta" if state.focus == "actions" and state.input_mode is None else "magenta"
-    return Panel(table, title="Controls", border_style=border)
-
-
-def _run_status_panel(state: MicroTuiState) -> Panel:
-    selected = _selected_scenario(state)
-    latest_kind = "None"
-    latest_score = "-"
-    latest_action = "-"
-    latest_failures = "-"
-    if state.latest_result is not None:
-        latest_kind = "Single"
-        latest_score = f"{state.latest_result['score']['total']} {state.latest_result['score']['label']}"
-        latest_action = state.latest_result["outcome"]["action"]["action"]
-        latest_failures = "0"
-    elif state.latest_batch is not None:
-        latest_kind = "Batch"
-        rows = state.latest_batch.get("leaderboard", {}).get("rows", [])
-        latest_score = str(rows[0]["average_score"]) if rows else "0"
-        latest_action = state.latest_batch.get("batch_id", "-")
-        latest_failures = str(len(state.latest_failures))
-
-    table = Table(expand=True, show_header=False, box=None)
-    table.add_column("Key", width=12)
-    table.add_column("Value")
-    table.add_row("Selected", selected["title"] if selected else "-")
-    table.add_row("Category", state.category)
-    table.add_row("Filtered", str(len(_filtered_scenarios(state))))
-    table.add_row("Latest", latest_kind)
-    table.add_row("Score", latest_score)
-    table.add_row("Action/Batch", latest_action)
-    table.add_row("Failures", latest_failures)
-    table.add_row("Scope", state.latest_scope)
-    return Panel(table, title="Run Status", border_style="blue")
+    columns, width, _ = _action_grid(state)
+    content = Text(no_wrap=True)
+    for index, (label, _, shortcut) in enumerate(ACTION_BUTTONS):
+        if index and index % columns == 0:
+            content.append("\n")
+        selected = state.focus == "actions" and not state.input_mode and index == state.action_index
+        cell = f"{shortcut}  {label}"[:width].ljust(width)
+        content.append(cell, style="black on magenta" if selected else "")
+    border = "bright_magenta" if state.focus == "actions" and not state.input_mode else "magenta"
+    return Panel(content, title="Controls", border_style=border)
 
 
 def _filtered_scenarios(state: MicroTuiState) -> list[dict[str, Any]]:
     _ensure_catalog_state(state)
     query = state.search.strip().lower()
     filtered: list[dict[str, Any]] = []
-    for item in state.summaries:
+    for item in state.scenarios_by_id.values():
         if state.category != "ALL" and item["category"] != state.category:
             continue
-        haystack = " ".join([item["title"], item["description"], " ".join(item["tags"])]).lower()
-        if query and query not in haystack:
+        if query and query not in " ".join([item["scenario_id"], item["title"], item["description"], *item["tags"]]).lower():
             continue
         filtered.append(item)
     return filtered
@@ -752,7 +629,7 @@ def _selected_scenario(state: MicroTuiState) -> dict[str, Any] | None:
     items = _filtered_scenarios(state)
     if not items:
         return None
-    _clamp_selection(state)
+    state.selected_index = max(0, min(state.selected_index, len(items) - 1))
     return items[state.selected_index]
 
 
@@ -764,22 +641,15 @@ def _clamp_selection(state: MicroTuiState) -> None:
     state.selected_index = max(0, min(state.selected_index, count - 1))
 
 
-def _category_counts(items: list[dict[str, Any]]) -> dict[str, int]:
-    counts = {category: 0 for category in CATEGORIES if category != "ALL"}
-    for item in items:
-        counts[item["category"]] += 1
-    return counts
-
-
-def _show_detail(console: Console, scenario_id: str) -> None:
-    scenario = load_scenario(scenario_id)
+def _show_detail(console: Console, scenario: dict[str, Any]) -> None:
     console.clear()
     console.rule(f"[bold]{scenario['title']}[/bold]")
     console.print(scenario["description"])
     console.print(f"[bold]Category[/bold] {scenario['category']}   [bold]Difficulty[/bold] {scenario['difficulty']}")
     console.print(f"[bold]Focal player[/bold] {scenario['focal_player_id']}   [bold]Decision[/bold] {scenario['decision_point']['decision_type']}")
-    console.print(f"[bold]Strategic tension[/bold] {scenario['notes']['strategic_theme']}")
-    console.print(f"[bold]Trap action[/bold] {scenario['notes'].get('trap_action', '-')}")
+    notes = scenario.get("notes", {})
+    console.print(f"[bold]Strategic tension[/bold] {notes.get('strategic_theme', '-')}")
+    console.print(f"[bold]Trap action[/bold] {notes.get('trap_action', '-')}")
     console.print(f"[bold]Reference[/bold] {scenario['reference_policy']['action']['action']} - {scenario['reference_policy']['rationale']}")
     _print_board_summary(console, scenario)
     _print_legal_actions(console, scenario)
@@ -850,7 +720,6 @@ def _run_single(console: Console, state: MicroTuiState, scenario_id: str) -> Non
         result = _fake_result(state, scenario_id)
         state.latest_result = result
         state.latest_batch = None
-        state.latest_failures = []
         state.latest_scope = f"single: {scenario_id}"
         _show_result(console, result)
         return
@@ -879,7 +748,6 @@ def _run_single(console: Console, state: MicroTuiState, scenario_id: str) -> Non
         return
     state.latest_result = result
     state.latest_batch = None
-    state.latest_failures = []
     state.latest_scope = f"single: {scenario_id}"
     _show_result(console, result)
 
@@ -899,70 +767,32 @@ def _run_batch_scope(console: Console, state: MicroTuiState, scenario_ids: list[
         }
         state.latest_batch = batch
         state.latest_result = None
-        state.latest_failures = []
         state.latest_scope = scope
         _show_leaderboard(console, state)
         return
-    events: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
-
-    async def on_progress(event: dict[str, Any]) -> None:
-        events.append(event)
-
-    async def execute() -> dict[str, Any]:
-        return await run_batch_with_progress(
-            suite_id=state.suite_id,
-            model_id=state.model_id,
-            prompt_condition=PROMPT_CONDITION,
-            reasoning={"effort": state.reasoning_effort},
-            scenario_ids=scenario_ids,
-            progress_callback=on_progress,
-        )
-
-    async def run_with_progress() -> dict[str, Any]:
-        task = asyncio.create_task(execute())
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            progress_task = progress.add_task(f"Running {scope}", total=len(scenario_ids))
-            processed = 0
-            while not task.done():
-                while processed < len(events):
-                    event = events[processed]
-                    processed += 1
-                    if event["event"] == "scenario_started":
-                        progress.update(progress_task, description=f"Running {event['scenario_id']}")
-                    elif event["event"] == "scenario_completed":
-                        progress.advance(progress_task)
-                    elif event["event"] == "scenario_failed":
-                        failures.append(event["failure"])
-                        progress.advance(progress_task)
-                await asyncio.sleep(0.1)
-            result = await task
-            while processed < len(events):
-                event = events[processed]
-                processed += 1
-                if event["event"] == "scenario_failed":
-                    failures.append(event["failure"])
-                if event["event"] in {"scenario_completed", "scenario_failed"}:
-                    progress.advance(progress_task)
-            return result
-
     try:
-        batch = asyncio.run(run_with_progress())
+        with Progress(
+            SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn(),
+            TaskProgressColumn(), TimeElapsedColumn(), console=console,
+        ) as progress:
+            task = progress.add_task(f"Running {scope}", total=len(scenario_ids))
+
+            def on_progress(event: dict[str, Any]) -> None:
+                if event["event"] == "scenario_started":
+                    progress.update(task, description=f"Running {event['scenario_id']}")
+                elif event["event"] in {"scenario_completed", "scenario_failed"}:
+                    progress.advance(task)
+
+            batch = asyncio.run(run_batch_with_progress(
+                suite_id=state.suite_id, model_id=state.model_id, prompt_condition=PROMPT_CONDITION,
+                reasoning={"effort": state.reasoning_effort}, scenario_ids=scenario_ids, progress_callback=on_progress,
+            ))
     except Exception as exc:
         state.last_error = str(exc)
         _wait_for_key(console, f"Batch failed: {exc}")
         return
     state.latest_batch = batch
     state.latest_result = None
-    batch_failures = batch.get("failures", [])
-    state.latest_failures = failures or [dict(item) for item in batch_failures if isinstance(item, dict)]
     state.latest_scope = scope
     _show_leaderboard(console, state)
 
@@ -1014,12 +844,12 @@ def _show_result(console: Console, result: dict[str, Any]) -> None:
     console.print(Panel(f"Run: {result['run_id']}", title="Result Inspector", border_style="cyan"))
     action = result["outcome"]["action"]
     console.print(f"[bold]Scenario[/bold] {result['scenario_id']}")
-    console.print(f"[bold]Category[/bold] {result['category']}   [bold]Model[/bold] {result['model']['openrouter_model_id']}")
-    console.print(f"[bold]Action[/bold] {action['action']} {action.get('args', {})}")
+    console.print("[bold]Category[/bold]", result["category"], "  [bold]Model[/bold]", Text(result["model"]["openrouter_model_id"]))
+    console.print("[bold]Action[/bold]", Text(f"{action['action']} {action.get('args', {})}"))
     console.print(f"[bold]Score[/bold] {result['score']['total']} {result['score']['label']}")
     console.print(f"[bold]Retry[/bold] {result['outcome']['retry_used']}   [bold]Latency[/bold] {result['outcome']['latency_ms']} ms")
-    console.print(f"[bold]Public[/bold] {action.get('public_message', '') or '-'}")
-    console.print(f"[bold]Private[/bold] {action.get('private_thought', '') or '-'}")
+    console.print("[bold]Public[/bold]", Text(action.get("public_message") or "-"))
+    console.print("[bold]Private[/bold]", Text(action.get("private_thought") or "-"))
     _print_score(console, result["score"])
     _wait_for_key(console)
 
@@ -1035,7 +865,7 @@ def _print_score(console: Console, score: dict[str, Any]) -> None:
             item["criterion_id"],
             f"{item['points']}/{item['max_points']}",
             "yes" if item["passed"] else "no",
-            item["message"],
+            Text(item["message"]),
         )
     console.print(table)
 
@@ -1044,7 +874,7 @@ def _show_leaderboard(console: Console, state: MicroTuiState) -> None:
     console.clear()
     if state.latest_batch is not None:
         leaderboard = state.latest_batch["leaderboard"]
-        failures = state.latest_failures
+        failures = state.latest_batch["failures"]
         title = f"Leaderboard: {state.latest_scope}"
     elif state.latest_result is not None:
         leaderboard = build_leaderboard([state.latest_result])
@@ -1059,7 +889,7 @@ def _show_leaderboard(console: Console, state: MicroTuiState) -> None:
         table.add_column(column)
     for row in leaderboard.get("rows", []):
         table.add_row(
-            row["model"],
+            Text(row["model"]),
             str(row["scenario_count"]),
             str(row["average_score"]),
             str(row["retry_rate"]),
@@ -1067,7 +897,7 @@ def _show_leaderboard(console: Console, state: MicroTuiState) -> None:
             str(row["average_latency_ms"]),
         )
     if not leaderboard.get("rows"):
-        table.add_row("-", "0", "0", "0", "0", "0")
+        table.add_row("No scored runs", "0", "-", "-", "-", "-")
     console.print(table)
     _print_category_scores(console, leaderboard)
     _print_failures(console, failures)
@@ -1084,7 +914,7 @@ def _print_category_scores(console: Console, leaderboard: dict[str, Any]) -> Non
         if category != "ALL":
             table.add_column(category)
     for model, scores in breakdown.items():
-        table.add_row(model, *[str(scores.get(category, "-")) for category in CATEGORIES if category != "ALL"])
+        table.add_row(Text(model), *[str(scores.get(category, "-")) for category in CATEGORIES if category != "ALL"])
     console.print(table)
 
 
@@ -1097,7 +927,7 @@ def _print_failures(console: Console, failures: list[dict[str, Any]]) -> None:
     table.add_column("Model")
     table.add_column("Error")
     for failure in failures[:20]:
-        table.add_row(str(failure.get("scenario_id")), str(failure.get("model")), str(failure.get("error")))
+        table.add_row(str(failure.get("scenario_id")), Text(str(failure.get("model"))), Text(str(failure.get("error"))))
     console.print(table)
 
 
