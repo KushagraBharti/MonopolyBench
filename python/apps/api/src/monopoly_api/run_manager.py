@@ -137,6 +137,10 @@ class RunManager:
             self._snapshot = row
             self._turn_index = row["turn_index"]
             self._feed.publish("SNAPSHOT", row)
+            if self._feed.count:
+                # Let the reader display a completed transition before the next
+                # model call or synchronous end-of-game report generation.
+                await asyncio.sleep(0)
 
         async def decision(row: dict[str, Any]) -> None:
             files.write_decision(row)

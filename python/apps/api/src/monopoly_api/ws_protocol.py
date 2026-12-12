@@ -78,7 +78,9 @@ class LiveFeed:
 
         async def send() -> None:
             while True:
-                await asyncio.wait_for(socket.send_text(await queue.get()), timeout=10)
+                frame = await queue.get()
+                with anyio.fail_after(10):
+                    await socket.send_text(frame)
 
         async def unsubscribe() -> None:
             del self._viewers[queue]
