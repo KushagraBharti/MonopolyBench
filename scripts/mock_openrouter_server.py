@@ -1,8 +1,8 @@
 """Zero-cost OpenRouter-compatible fixture server. Bind only to loopback by default.
 
 MB_MOCK_SCENARIOS points to JSON mapping '<decision_id>:<stage>:<attempt>' to
-scenario names. Counters use the request's decision ID and exact payload digest,
-so interleaved games do not affect one another. Never reads real credentials.
+scenario names. Workers specify all three coordinates. Only clients omitting
+stage or attempt need counters. Never reads real credentials.
 """
 from __future__ import annotations
 
@@ -18,8 +18,39 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 app = FastAPI()
-attempts: dict[str, int] = defaultdict(int)
-stages: dict[str, list[str]] = defaultdict(list)
+stages: dict[tuple[str | None, str], dict[str, int]] = defaultdict(dict)
+attempts: dict[tuple[str | None, str, int, str], int] = defaultdict(int)
+
+
+def find_id(obj: Any, key: str) -> str | None:
+    if isinstance(obj, dict):
+        if key in obj:
+            return str(obj[key])
+        for item in obj.values():
+            if found := find_id(item, key):
+                return found
+    return None
+
+
+def scenario_for(request: Request, user: dict[str, Any], digest: str) -> str:
+    path = os.getenv("MB_MOCK_SCENARIOS")
+    if not path:
+        return "valid"
+    # The interruption probe replaces this file before resuming the worker.
+    scenarios = json.loads(Path(path).read_text())
+    decision = request.headers.get("x-mb-mock-decision") or find_id(user, "decision_id") or digest
+    stage = request.headers.get("x-mb-mock-stage")
+    attempt = request.headers.get("x-mb-mock-attempt")
+    if stage is None or attempt is None:
+        run = find_id(user, "run_id")
+        if stage is None:
+            by_digest = stages[run, decision]
+            stage = str(by_digest.setdefault(digest, len(by_digest)))
+        if attempt is None:
+            key = (run, decision, int(stage), digest)
+            attempt = str(attempts[key])
+            attempts[key] += 1
+    return scenarios.get(f"{decision}:{int(stage)}:{int(attempt)}", scenarios.get("default", "valid"))
 
 
 def value_for(schema: dict[str, Any]) -> Any:
@@ -44,29 +75,9 @@ def value_for(schema: dict[str, Any]) -> Any:
 @app.post("/api/v1/chat/completions")
 async def completion(request: Request):
     payload = await request.json()
-    raw = json.dumps(payload, sort_keys=True)
-    digest = hashlib.sha256(raw.encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     user = json.loads(payload["messages"][-1]["content"])
-
-    def find_decision(obj: Any) -> str | None:
-        if isinstance(obj, dict):
-            if "decision_id" in obj:
-                return str(obj["decision_id"])
-            for item in obj.values():
-                found = find_decision(item)
-                if found:
-                    return found
-        return None
-
-    decision = request.headers.get("x-mb-mock-decision") or find_decision(user) or digest
-    if digest not in stages[decision]:
-        stages[decision].append(digest)
-    stage = int(request.headers.get("x-mb-mock-stage", stages[decision].index(digest)))
-    attempt = int(request.headers.get("x-mb-mock-attempt", attempts[digest]))
-    attempts[digest] += 1
-    scenario_file = os.getenv("MB_MOCK_SCENARIOS")
-    scenarios = json.loads(Path(scenario_file).read_text()) if scenario_file else {}
-    scenario = scenarios.get(f"{decision}:{stage}:{attempt}", scenarios.get("default", "valid"))
+    scenario = scenario_for(request, user, digest)
     if scenario in {"401", "403", "429", "500", "503", "402", "402_temporary"}:
         status = int(scenario.split("_")[0])
         return JSONResponse({"error": {"message": "Mock rejection", "metadata": {"limit_source": "in_flight" if scenario.endswith("temporary") else "credits", "reason": scenario}}}, status_code=status)
