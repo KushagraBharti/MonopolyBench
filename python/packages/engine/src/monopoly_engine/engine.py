@@ -104,6 +104,10 @@ class Engine:
     def event_count(self) -> int:
         return self._seq
 
+    @property
+    def action_count(self) -> int:
+        return len(self._applied_decision_ids)
+
     def is_game_over(self) -> bool:
         return self.state.phase == "GAME_OVER"
 
