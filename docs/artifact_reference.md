@@ -76,7 +76,8 @@ For local review writes, retry with the original `queue_item_id` or `label_id` a
 
 Arena writes `runs/batches/<batch_id>/`. Inspect `batch_config.json` first.
 
-- A `full_game` batch has seeds and seat assignments. A `micro_suite` batch has an empty seed list, selected scenarios, models and a prompt condition.
+- A `full_game` batch records seeds, seat assignments and the turn, trade and auction limits. On retry, `--runs-dir` overrides the saved `run_artifact_root`. The launcher checks the assignment prefix and existing game fingerprints before spending. Older v1 configs can recover omitted trade and auction limits from `seat_manifest.json`. A failed game halts retries until it is recovered or continuation is explicitly enabled.
+- A `micro_suite` batch has an empty seed list, selected scenarios, models and a prompt condition.
 - A `mixed` batch lists components in its config and `run_index.jsonl`. Follow each path for its reports. The micro component checks earlier full-game spending against shared limits.
 - With `stop_immediately`, an exhausted cap or incomplete coverage for an active limit stops further scheduling. Full-game preflight can also stop when historical usage exceeds the remaining allowance. `report_only` records usage without enforcing these stops. A token cap is a nonnegative integer or null. Zero is an active limit.
 

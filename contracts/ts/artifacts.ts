@@ -327,6 +327,7 @@ export type BatchConfig = {
       seat_permutation: "latin_square" | "full" | "seeded_random" | "configured_order";
       batch_seed: number;
       max_turns: number | null;
+      run_artifact_root?: string;
       cost_budget: number;
       cost_budget_unit: string;
       budget_policy: BudgetPolicy;
@@ -335,7 +336,7 @@ export type BatchConfig = {
       resume: boolean;
       continue_on_failure: boolean;
     } & (
-      | { batch_type: "full_game"; seeds: number[] }
+      | { batch_type: "full_game"; seeds: number[]; max_trade_exchanges?: number; max_auction_actions?: number }
       | { batch_type: "micro_suite"; seeds: []; micro_suite_id: string; scenario_ids: string[];
           model_ids: string[]; models: { openrouter_model_id: string; [key: string]: unknown }[];
           prompt_condition: MicroPromptCondition }

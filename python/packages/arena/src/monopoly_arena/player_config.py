@@ -96,6 +96,11 @@ class PlayerConfig:
             payload["provider"] = self.provider
         return payload
 
+    def to_record(self) -> dict[str, Any]:
+        """Persist the same seat settings in the game and in its batch."""
+        return {**self.to_status(), "reasoning": self.reasoning, "provider": self.provider,
+                "system_prompt_logged": False}
+
 
 def _normalize_player_entry(
     entry: dict[str, Any],
