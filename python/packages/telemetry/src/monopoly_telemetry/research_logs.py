@@ -4,12 +4,13 @@ from __future__ import annotations
 from collections.abc import Iterator
 import csv
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Any
 
-from .board import normalize_space_key
+from .board import load_board_spec, normalize_space_key
 from .writer_jsonl import decode_json, iter_jsonl_strict
 
 Row = dict[str, Any]
@@ -31,6 +32,15 @@ class ResearchLogs:
     starts: int
     source_status: Row
     pending: str | None = None
+
+    @cached_property
+    def board(self) -> Row:
+        """Use one contract for all tables of this export, without caching between runs."""
+        return load_board_spec()
+
+    @cached_property
+    def prices(self) -> dict[str, int]:
+        return {normalize_space_key(s["name"]): s["price"] for s in self.board["spaces"] if s["price"] is not None}
 
 
 def read_document(run: Path, name: str, hashes: dict[str, str]) -> Row:

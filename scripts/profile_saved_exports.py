@@ -21,6 +21,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "b96ba5e04ab629bdfbce0be75df3baac74a90869"
 BEFORE_PLOTS = "728cba134fc0d0fd8e10d73feb2e3ea989f99137"
+AFTER_PLOTS = "69653c2672e03fab64a17f6fce1546c9e78557a4"
+MATCHED = ("cloud-prior", "cloud-plots", "cloud-current")
 LOGS = ("events.jsonl", "actions.jsonl", "decisions.jsonl")
 SRC = Path("python/packages/telemetry/src")
 
@@ -97,19 +99,22 @@ def _worker(mode: str, home: Path, folder: Path) -> dict:
         units, digest = 1, None
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     output = folder.parent / "tables" if mode == "tables" else folder
-    if mode in {"cloud-prior", "cloud-current"}:
-        # Outside the timer. The rendering-only revision must preserve the complete non-PNG product.
-        evidence = {p.relative_to(output).as_posix(): sha256(p.read_bytes()).hexdigest()
-                    for p in sorted(output.rglob("*")) if p.is_file() and run not in p.parents and p.suffix != ".png"}
-        if not evidence:
+    # Digest outside the timer. All v3 revisions must preserve the complete non-PNG product.
+    product = {p.relative_to(output).as_posix(): p for p in output.rglob("*") if p.is_file() and run not in p.parents}
+    all_files = None
+    if mode in MATCHED:
+        mapping = {k: sha256(v.read_bytes()).hexdigest() for k, v in product.items()}
+        if "analysis/manifest.json" not in mapping:
             raise ValueError("No analysis product")
+        evidence = {k: v for k, v in mapping.items() if not k.endswith(".png")}
         digest = sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-    return {"mode": mode, "seconds": elapsed, "units_per_second": units / elapsed,
+        all_files = sha256(json.dumps(mapping, sort_keys=True).encode()).hexdigest()
+    return {"mode": mode, "seconds": elapsed, "units_per_second": units / elapsed, "product_sha256": all_files,
             "input_bytes": sum(inputs[k] * n for k, n in input_reads.items()),
             "input_opens": sum(input_reads.values()),
             "peak_mib": rss / (2**20 if sys.platform == "darwin" else 1024), "common_sha256": digest,
             "journal_opens": sum(reads.values()), "journal_bytes": sum(n * (run / k).stat().st_size for k, n in reads.items()),
-            "product_bytes": sum(p.stat().st_size for p in output.rglob("*") if p.is_file() and run not in p.parents)}
+            "product_bytes": sum(p.stat().st_size for p in product.values())}
 
 
 def main() -> None:
@@ -125,15 +130,17 @@ def main() -> None:
     with TemporaryDirectory(dir=out) as tmp:
         scratch = Path(tmp)
         _pad(scratch / "bytes/run")
-        homes = {"cloud-original": scratch / "before", "cloud-prior": scratch / "prior"}
+        refs = {"cloud-original": BASE, "cloud-prior": BEFORE_PLOTS, "cloud-plots": AFTER_PLOTS}
+        homes = {m: scratch / m for m in refs}
         if not args.io_only:
-            for mode, ref in (("cloud-original", BASE), ("cloud-prior", BEFORE_PLOTS)):
+            for mode, ref in refs.items():
                 tree = subprocess.check_output(["git", "archive", ref, "scripts/standardize_saved_games.py",
                                                 str(SRC), "contracts/data/board.json"], cwd=ROOT)
                 with tarfile.open(fileobj=BytesIO(tree)) as archive:
                     archive.extractall(homes[mode], filter="data")
             factory = runpy.run_path(str(ROOT / "python/packages/telemetry/tests/test_expanded_metrics.py"))["_make_saved_game"]
-            modes += ["cloud-original", "cloud-prior", "cloud-current", "tables"]
+            modes += ["cloud-original", *MATCHED, "tables"]
+        fixtures = set()
         samples = defaultdict(list)
         for i in range(args.repeat + 1):
             for mode in (modes if i % 2 == 0 else modes[::-1]):
@@ -142,6 +149,10 @@ def main() -> None:
                 if not mode.startswith("io"):
                     folder = scratch / f"{i}-{mode}" / "fixture"
                     factory(folder)
+                    files = {p.relative_to(folder).as_posix(): sha256(p.read_bytes()).hexdigest()
+                             for p in (folder / "run").rglob("*") if p.is_file()}
+                    files["board"] = sha256((home / "contracts/data/board.json").read_bytes()).hexdigest()
+                    fixtures.add(sha256(json.dumps(files, sort_keys=True).encode()).hexdigest())
                 command = ("import runpy, sys, json, pathlib; worker = runpy.run_path(sys.argv[1])['_worker']; "
                            "print(json.dumps(worker(sys.argv[2], pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))))")
                 raw = subprocess.check_output([sys.executable, "-B", "-c", command, str(Path(__file__).resolve()),
@@ -151,15 +162,20 @@ def main() -> None:
                     samples[mode].append(result)
         if len({r["common_sha256"] for mode in modes[:3] for r in samples[mode]}) != 1:
             raise ValueError("Loader projections differ")
-        if not args.io_only and len({r["common_sha256"] for m in ("cloud-prior", "cloud-current")
-                                     for r in samples[m]}) != 1:
-            raise ValueError("Rendering changed the non-PNG export")
+        if not args.io_only:
+            if len(fixtures) != 1:
+                raise ValueError("Export inputs differ")
+            if len({r["common_sha256"] for m in MATCHED for r in samples[m]}) != 1:
+                raise ValueError("Rendering changed the non-PNG export")
+            if len({r["product_sha256"] for m in MATCHED[1:] for r in samples[m]}) != 1:
+                raise ValueError("Sharing the board changed the export")
         metrics = ("seconds", "units_per_second", "peak_mib", "journal_opens", "journal_bytes", "input_opens",
                    "input_bytes", "product_bytes")
         summary = {m: {k: [func(r[k] for r in samples[m]) for func in (min, statistics.median, max)]
                        for k in metrics} for m in modes}
         print(json.dumps({"python": platform.python_version(), "platform": platform.platform(), "base": BASE,
-                          "before_plots": BEFORE_PLOTS,
+                          "before_plots": BEFORE_PLOTS, "after_plots": AFTER_PLOTS,
+                          "input_sha256": next(iter(fixtures), None),
                           "min_median_max": summary, "samples": samples}, indent=2))
 
 

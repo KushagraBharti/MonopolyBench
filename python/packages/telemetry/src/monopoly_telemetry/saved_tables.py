@@ -7,7 +7,7 @@ import re
 import statistics
 
 from .analysis import TRACE_ANALYZER_VERSION, trace_tables
-from .board import Holdings, load_board_spec
+from .board import Holdings
 from .execution_cost import reported_amount, token_count
 from .research_logs import ResearchLogs, Row, read_document, read_rows
 from .usage import cost_totals
@@ -129,8 +129,7 @@ def _usage_tables(calls: list[Row], roster: dict[str, Row], decisions: list[Row]
     return tables
 
 
-def _state_tables(run: Path, summary: Row, hashes: dict[str, str], closing: list[Row]) -> Tables:
-    board = load_board_spec()
+def _state_tables(run: Path, summary: Row, hashes: dict[str, str], board: Row, closing: list[Row]) -> Tables:
     holdings = Holdings(board)
     players = summary["players"]
     states: list[Row] = []
@@ -283,7 +282,7 @@ def saved_tables(run: Path, logs: ResearchLogs, summary: Row, hashes: dict[str, 
                 "action": _action(a["action"])} for a in logs.actions]
     calls = _usage(run, logs, hashes)
     turns = Counter(e["turn_index"] for e in events)
-    state = _state_tables(run, summary, hashes, closing)
+    state = _state_tables(run, summary, hashes, logs.board, closing)
     stats, usage = summary.get("decision_stats") or {}, summary.get("token_usage") or {}
     summary_row = {
         "saved_game": name, "run_id": logs.run_id, "winner_player_id": summary.get("winner_player_id"),
