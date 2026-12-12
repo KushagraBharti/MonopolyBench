@@ -1,5 +1,6 @@
 import asyncio
 from functools import partial
+import hashlib
 import json
 from pathlib import Path
 
@@ -27,33 +28,83 @@ def setup_job(tmp_path, monkeypatch, run_id="cloud-test"):
     return store, job, store.claim(job["job_id"])
 
 
-@pytest.mark.parametrize("cut", [0, 4, 8])
-def test_journal_repairs_partial_append(tmp_path, monkeypatch, cut):
+def _crash(*args):
+    raise RuntimeError("crash")
+
+
+def _after_log_sync(monkeypatch, target, callback):
+    from monopoly_arena import journal as journal_module
+    sync = journal_module.fsync_directory
+
+    def after(directory):
+        sync(directory)
+        if directory == target.parent:
+            callback()
+
+    monkeypatch.setattr(journal_module, "fsync_directory", after)
+
+
+def test_journal_repairs_partial_append(tmp_path, monkeypatch):
     store, job, execution = setup_job(tmp_path, monkeypatch)
     journal = Journal(store, job["job_id"], execution)
-    target = store.root / "runs" / job["run_id"] / "events.jsonl"
-    apply = journal._apply
-    monkeypatch.setattr(journal, "_apply", lambda record: (_ for _ in ()).throw(RuntimeError("crash")))
-    with pytest.raises(RuntimeError):
-        journal.write(target, b'{"x":1}\n', append=True)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b'{"x":1}\n'[:cut])
-    monkeypatch.setattr(journal, "_apply", apply)
+    run = store.root / "runs" / job["run_id"]
+    # One interrupted transition left different amounts of each target on disk.
+    cuts = {"decisions.jsonl": 0, "events.jsonl": 4, "actions.jsonl": 8}
+    prefix = b'{"msg":"' + b"a" * 300_000 + b'"}\n'
+    row = b'{"x":1}\n'
+    with journal.transition("initial"):
+        for name in cuts:
+            journal.write(run / name, prefix, append=True)
+    monkeypatch.setattr(journal, "_apply", _crash)
+    with pytest.raises(RuntimeError, match="crash"), journal.transition("action"):
+        for name in cuts:
+            journal.write(run / name, row, append=True)
+    for name, cut in cuts.items():
+        (run / name).write_bytes(prefix + row[:cut])
+    journal = Journal(store, job["job_id"], execution)
+    receipt_path = journal.directory / "recovery/repairs/2.json"
+    # A contradictory partial write blocks every target, including valid ones.
+    (run / "events.jsonl").write_bytes(prefix + b"bad")
+    with pytest.raises(ValueError, match="contradiction"):
+        journal.recover()
+    assert not receipt_path.exists() and (run / "decisions.jsonl").read_bytes() == prefix
+    (run / "events.jsonl").write_bytes(prefix + row[:cuts["events.jsonl"]])
+    # A restart after the first repair must retain the original repair ranges.
+    with monkeypatch.context() as patch:
+        _after_log_sync(patch, run / "decisions.jsonl", _crash)
+        with pytest.raises(RuntimeError, match="crash"):
+            journal.recover()
+    assert receipt_path.exists() and journal.last()["commit_seq"] == 1
     journal.recover()
-    assert target.read_bytes() == b'{"x":1}\n'
-    assert journal.last()["commit_seq"] == 1
+    committed = journal.last()
+    assert committed["commit_seq"] == 2 and committed["action_count"] == 2
+    assert json.loads(committed["offsets_json"]) == {
+        f"runs/{job['run_id']}/{name}": {"bytes": len(prefix + row), "sha256": hashlib.sha256(prefix + row).hexdigest()}
+        for name in cuts
+    }
+    receipt = json.loads(receipt_path.read_bytes())
+    assert [(r["path"].split("/")[-1], r["start"], r["end"]) for r in receipt["files"]] == [
+        ("decisions.jsonl", len(prefix), len(prefix) + 8),
+        ("events.jsonl", len(prefix) + 4, len(prefix) + 8),
+    ]
     journal.recover()
+    assert journal.last() == committed
+    for name in cuts:
+        assert (run / name).read_bytes() == prefix + row
 
 
-def test_journal_contradiction_keeps_evidence(tmp_path, monkeypatch):
+def test_journal_detects_changed_bytes_after_append_before_commit(tmp_path, monkeypatch):
     store, job, execution = setup_job(tmp_path, monkeypatch)
     journal = Journal(store, job["job_id"], execution)
     target = store.root / "runs" / job["run_id"] / "events.jsonl"
     journal.write(target, b'{"x":1}\n', append=True)
-    target.write_bytes(b'{"x":9}\n')
+    _after_log_sync(monkeypatch, target, lambda: target.write_bytes(b'{"x":1}\n{"x":9}\n'))
+    with pytest.raises(ValueError, match="changed during append"):
+        journal.write(target, b'{"x":2}\n', append=True)
     with pytest.raises(ValueError, match="contradiction"):
         journal.recover()
-    assert target.read_bytes() == b'{"x":9}\n'
+    assert target.read_bytes() == b'{"x":1}\n{"x":9}\n'
+    assert journal.last()["commit_seq"] == 1
 
 
 def test_pending_append_cannot_bless_corrupt_committed_prefix(tmp_path, monkeypatch):
@@ -62,13 +113,19 @@ def test_pending_append_cannot_bless_corrupt_committed_prefix(tmp_path, monkeypa
     target = store.root / "runs" / job["run_id"] / "events.jsonl"
     journal.write(target, b'{"x":1}\n', append=True)
     target.write_bytes(b'{"x":9}\n')
-    # The live write and subsequent recovery must both reject same-length corruption.
     with pytest.raises(ValueError, match="contradiction"):
+        journal.recover()
+    assert target.read_bytes() == b'{"x":9}\n'
+    # The live write and subsequent recovery must both reject same-length corruption.
+    other = target.with_name("actions.jsonl")
+    with pytest.raises(ValueError, match="contradiction"), journal.transition("action"):
+        journal.write(other, b'{"action":1}\n', append=True)
         journal.write(target, b'{"x":2}\n', append=True)
     assert len(read_jsonl_strict(journal.path)) == 2
     with pytest.raises(ValueError, match="contradiction"):
         journal.recover()
     assert target.read_bytes() == b'{"x":9}\n'
+    assert not other.exists()
     assert journal.last()["commit_seq"] == 1
 
 
@@ -76,6 +133,17 @@ def test_recovery_rejects_missing_committed_journal_records(tmp_path, monkeypatc
     store, job, execution = setup_job(tmp_path, monkeypatch)
     journal = Journal(store, job["job_id"], execution)
     journal.write(store.root / "runs" / job["run_id"] / "config.json", b'{}')
+    committed = journal.path.read_bytes()
+    fragment = b'{"journal_seq":2,"kind":"action'
+    journal.path.write_bytes(committed + fragment)
+    journal.recover()
+    assert journal.path.read_bytes() == committed
+    quarantined = journal.directory / "recovery/quarantine" / hashlib.sha256(fragment).hexdigest()
+    assert quarantined.read_bytes() == fragment
+    journal.path.write_bytes(committed + b'{invalid}\n')
+    with pytest.raises(ValueError, match="malformed JSON"):
+        journal.recover()
+    assert journal.path.read_bytes() == committed + b'{invalid}\n'
     journal.path.write_bytes(b"")
     (store.root / "runs" / job["run_id"] / "config.json").unlink()
     with pytest.raises(ValueError, match="Journal coverage"):
@@ -83,37 +151,58 @@ def test_recovery_rejects_missing_committed_journal_records(tmp_path, monkeypatc
 
 
 def test_new_writes_after_restart_are_not_repairs(tmp_path, monkeypatch):
-    store, job, _ = setup_job(tmp_path, monkeypatch)
-    store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (job["job_id"],))
-    journal = Journal(store, job["job_id"], store.claim(job["job_id"]))
+    store, job, execution = setup_job(tmp_path, monkeypatch)
+    old = Journal(store, job["job_id"], execution)
+    target = store.root / "runs" / job["run_id"] / "events.jsonl"
+
+    def change_owner():
+        store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (job["job_id"],))
+        store.claim(job["job_id"])
+
+    with monkeypatch.context() as patch:
+        _after_log_sync(patch, target, change_owner)
+        with pytest.raises(RuntimeError, match="Stale writer fencing token"):
+            old.write(target, b'{"x":1}\n', append=True)
+    assert old.last()["commit_seq"] == 0
+    pending = old.path.read_bytes()
+    with pytest.raises(RuntimeError, match="Stale writer fencing token"):
+        old.write(target, b'{"x":3}\n', append=True)
+    assert old.path.read_bytes() == pending
+    new = store.rows("SELECT execution_id FROM executions WHERE fencing_token=2")[0]
+    journal = Journal(store, job["job_id"], new["execution_id"])
     journal.recover()
-    journal.write(store.root / "runs" / job["run_id"] / "events.jsonl", b'{"x":1}\n', append=True)
+    journal.write(target, b'{"x":2}\n', append=True)
+    assert target.read_bytes() == b'{"x":1}\n{"x":2}\n'
     assert store.job(job["job_id"])["repaired"] == 0
 
 
-@pytest.mark.parametrize("folder", ["prompts", "state", "quality_check", "snapshots"])
-def test_recovery_quarantines_interrupted_atomic_write(tmp_path, monkeypatch, folder):
+def test_recovery_quarantines_interrupted_atomic_write(tmp_path, monkeypatch):
     store, job, execution = setup_job(tmp_path, monkeypatch)
     journal = Journal(store, job["job_id"], execution)
-    base = store.root / "runs" / job["run_id"] / folder
-    if folder == "quality_check":
-        base = store.root / folder / job["run_id"]
-    elif folder == "snapshots":
-        base = journal.directory / folder
-    target = base / "evidence.json"
-    apply = journal._apply
-    monkeypatch.setattr(journal, "_apply", lambda record: (_ for _ in ()).throw(RuntimeError("crash")))
-    with pytest.raises(RuntimeError):
-        journal.write(target, b'{"complete":true}')
-    base.mkdir(parents=True, exist_ok=True)
-    leftover = base / ".write-killed"
-    leftover.write_bytes(b'{"complete":tr')
-    monkeypatch.setattr(journal, "_apply", apply)
+    run = store.root / "runs" / job["run_id"]
+    quality = store.root / "quality_check" / job["run_id"]
+    roots = [run / "prompts", run / "state", quality, journal.directory / "snapshots"]
+    prior, complete = b'{"old":true}', b'{"complete":true}'
+    with journal.transition("initial"):
+        journal.write(run / "prompts/evidence.json", prior)
+        journal.write(quality / "evidence.json", prior)
+    monkeypatch.setattr(journal, "_apply", _crash)
+    with pytest.raises(RuntimeError, match="crash"), journal.transition("wire"):
+        for root in roots:
+            journal.write(root / "evidence.json", complete)
+    # One overwrite reached the canonical path. Other targets remain old or missing.
+    (quality / "evidence.json").write_bytes(complete)
+    for root in roots:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / ".write-killed").write_bytes(b'{"complete":tr')
+    journal = Journal(store, job["job_id"], execution)
     journal.recover()
-    assert target.read_bytes() == b'{"complete":true}'
-    assert not leftover.exists()
-    quarantined = list((journal.directory / "recovery/quarantine").rglob(".write-killed"))
-    assert len(quarantined) == 1 and quarantined[0].read_bytes() == b'{"complete":tr'
+    for root in roots:
+        assert (root / "evidence.json").read_bytes() == complete
+        assert not (root / ".write-killed").exists()
+        quarantined = journal.directory / "recovery/quarantine/temporary" / root.relative_to(store.root)
+        assert (quarantined / ".write-killed").read_bytes() == b'{"complete":tr'
+    assert (run / "prompts/interrupted/r0/2-evidence.json").read_bytes() == prior
     assert store.job(job["job_id"])["repaired"] == 1
     journal.recover()
 
