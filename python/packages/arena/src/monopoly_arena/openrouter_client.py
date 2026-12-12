@@ -5,6 +5,7 @@ import json
 import os
 import random
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -21,6 +22,36 @@ class OpenRouterResult:
     request_payload_raw: str | None = None
     response_text: str | None = None
     call_id: str | None = None
+
+
+async def read_openrouter_metadata(
+    factory: Any, *, include_models: bool = True, timestamps: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fetch batch observations, closing only clients created for this lookup."""
+    client = factory() if callable(factory) else factory
+
+    async def snapshot(method_name: str) -> dict[str, Any]:
+        data: dict[str, Any] = {"schema_version": "v1", "source": f"openrouter_{method_name}"}
+        method = getattr(client, method_name, None)
+        if method is None:
+            data.update(status="unavailable", reason=f"client_has_no_{method_name}")
+        else:
+            result = await method()
+            data["status"] = "ok" if getattr(result, "ok", False) else "error"
+            for key in ("status_code", "request_id", "error", "error_type"):
+                data[key] = getattr(result, key, None)
+            data["data"] = getattr(result, "response_json", None)
+        if timestamps:
+            data["observed_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        return data
+
+    try:
+        models = await snapshot("get_models") if include_models else {}
+        return models, await snapshot("get_credits")
+    finally:
+        close = getattr(client, "aclose", None)
+        if callable(factory) and close is not None:
+            await close()
 
 
 class OpenRouterClient:

@@ -10,7 +10,7 @@ from monopoly_telemetry import init_run_files
 
 from .llm_runner import LlmRunner
 from .openrouter_client import OpenRouterClient
-from .paths import default_players_config_path, resolve_repo_root, resolve_repo_path
+from .paths import artifact_id, default_players_config_path, resolve_repo_root, resolve_repo_path
 from .player_config import PlayerConfig, build_player_configs
 from .treatment import treatment_fingerprint
 
@@ -53,7 +53,7 @@ async def _run(args: argparse.Namespace) -> int:
     runs_dir = resolve_repo_path(args.runs_dir) if args.runs_dir else resolve_repo_root() / "runs"
     players_path = resolve_repo_path(args.players) if args.players else default_players_config_path()
     players = build_player_configs(requested_players=None, config_path=players_path)
-    run_id = args.run_id or _generate_run_id(
+    run_id = artifact_id(args.run_id) if args.run_id is not None else _generate_run_id(
         args.seed,
         players,
         max_trade_exchanges=args.max_trade_exchanges,

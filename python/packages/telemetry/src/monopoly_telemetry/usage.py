@@ -181,6 +181,8 @@ def _aggregate_usage(
     decision_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
     costs = cost_totals(attempt_rows)
+    # A decision's token subtotal can hide a missing attempt on either side of a retry.
+    missing_tokens = sum(row["total_tokens"] is None for row in attempt_rows)
     totals = _totals(decision_rows)
     totals["cost"] = costs["cost"]
     return {
@@ -193,6 +195,8 @@ def _aggregate_usage(
         "decision_count": len(decision_rows),
         "missing_usage_attempt_count": sum(1 for row in attempt_rows if row["accounting_status"] == "missing_openrouter_usage"),
         "missing_cost_attempt_count": costs["missing_cost_attempt_count"],
+        "missing_token_attempt_count": missing_tokens,
+        "token_coverage": "partial_or_missing" if missing_tokens else "complete",
         "cost_coverage": "complete" if costs["cost"] is not None else "partial_or_missing",
         "known_cost_subtotal": costs["known_cost_subtotal"],
         "fallback_attempt_count": sum(1 for row in attempt_rows if row.get("fallback_model_used")),
