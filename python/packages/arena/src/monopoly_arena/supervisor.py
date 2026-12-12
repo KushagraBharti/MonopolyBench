@@ -4,7 +4,6 @@ import asyncio
 from collections import Counter
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -14,8 +13,8 @@ from typing import Callable
 from .cloud_campaign import enqueue_cells
 from .campaign_controls import resume_campaign_jobs
 from .cloud_preflight import preflight
-from .execution_policy import data_root, MAX_ACTIVE_GAMES, DEFAULT_ACTIVE_GAMES
-from .job_store import JobStore, CampaignClosed
+from .execution_policy import data_root, worker_limits
+from .job_store import JobStore, CampaignClosed, boot_ready, control_pause
 from .worker import writer_lock
 
 
@@ -25,36 +24,52 @@ class Supervisor:
         self.children: dict[str, subprocess.Popen] = {}
         self.finalizer: subprocess.Popen | None = None
 
-    def tick(self) -> None:
+    def _reconcile(self) -> list[str] | None:
+        """Finish work even during a drain. Release DB locks before starting child processes."""
         store = self.store
-        store.execute("UPDATE cells SET status=(SELECT status FROM jobs WHERE jobs.job_id=cells.job_id) WHERE job_id IS NOT NULL")
-        store.execute("UPDATE campaigns SET status='done' WHERE status IN ('running','paused','frozen') AND EXISTS(SELECT 1 FROM cells WHERE cells.campaign_id=campaigns.campaign_id) AND NOT EXISTS(SELECT 1 FROM cells WHERE cells.campaign_id=campaigns.campaign_id AND (cells.status NOT IN ('completed','failed','cancelled') OR (cells.status='failed' AND cells.rerun_count=0)))")
-        for job_id, process in list(self.children.items()):
-            if process.poll() is not None:
-                del self.children[job_id]
-        for job in store.rows("SELECT * FROM jobs WHERE status='running'"):
+        self.children = {key: child for key, child in self.children.items() if child.poll() is None}
+        finalize = self.finalizer is None or self.finalizer.poll() is not None
+        with store.connect() as db:
+            db.execute("""UPDATE cells SET status=(SELECT status FROM jobs WHERE jobs.job_id=cells.job_id)
+                WHERE rowid IN (SELECT cells.rowid FROM cells JOIN jobs USING(job_id)
+                                WHERE cells.status IS NOT jobs.status)""")
+            db.execute("""UPDATE campaigns SET status='done' WHERE status IN ('running','paused','frozen')
+                AND EXISTS(SELECT 1 FROM cells WHERE cells.campaign_id=campaigns.campaign_id)
+                AND NOT EXISTS(SELECT 1 FROM cells WHERE cells.campaign_id=campaigns.campaign_id
+                    AND (cells.status NOT IN ('completed','failed','cancelled')
+                         OR (cells.status='failed' AND cells.rerun_count=0)))""")
+            running = db.execute("SELECT job_id,run_id FROM jobs WHERE status='running'").fetchall()
+            candidates = db.execute("""SELECT job_id,run_id,value_json FROM jobs
+                LEFT JOIN account_state ON key='finalize_retry:' || job_id
+                WHERE status IN ('finalizing','failed','cancelled') AND export_status IS NULL
+                ORDER BY created_at""").fetchall() if finalize else []
+            reruns = db.execute("""SELECT jobs.job_id, jobs.config_json, jobs.campaign_id,
+                    jobs.cell_index, jobs.execution_rank FROM jobs JOIN campaigns USING(campaign_id)
+                JOIN cells USING(job_id) WHERE jobs.status='failed' AND jobs.kind='campaign'
+                AND campaigns.status NOT IN ('cancelled','done') AND cells.rerun_count=0""").fetchall()
+            campaigns = None if control_pause(db) else [
+                row[0] for row in db.execute("SELECT campaign_id FROM campaigns WHERE status='running'")
+            ]
+
+        for job in running:
             if job["job_id"] in self.children:
                 continue
             try:
                 with writer_lock(store.root / "runs" / job["run_id"] / ".writer.lock"):
                     store.execute("UPDATE jobs SET status='recovering' WHERE job_id=? AND status='running'", (job["job_id"],))
             except BlockingIOError:
-                pass
-        if self.finalizer is None or self.finalizer.poll() is not None:
-            candidates = store.rows("SELECT * FROM jobs WHERE status IN ('finalizing','failed','cancelled') AND export_status IS NULL ORDER BY created_at")
-            for candidate in candidates:
-                if candidate["job_id"] in self.children or store.state("finalize_retry:" + candidate["job_id"], 0) > time.time():
-                    continue
-                try:
-                    with writer_lock(store.root / "runs" / candidate["run_id"] / ".writer.lock"):
-                        pass
-                except BlockingIOError:
-                    continue
-                self.finalizer = subprocess.Popen([sys.executable, "-m", "monopoly_arena.finalizer", "--job", candidate["job_id"]])
-                break
-        for job in store.rows("""SELECT jobs.* FROM jobs JOIN campaigns USING(campaign_id)
-                JOIN cells USING(job_id) WHERE jobs.status='failed' AND jobs.kind='campaign'
-                AND campaigns.status NOT IN ('cancelled','done') AND cells.rerun_count=0"""):
+                continue
+        for job in candidates:
+            if job["job_id"] in self.children or (job["value_json"] and json.loads(job["value_json"]) > time.time()):
+                continue
+            try:
+                with writer_lock(store.root / "runs" / job["run_id"] / ".writer.lock"):
+                    pass
+            except BlockingIOError:
+                continue
+            self.finalizer = subprocess.Popen([sys.executable, "-m", "monopoly_arena.finalizer", "--job", job["job_id"]])
+            break
+        for job in reruns:
             config = json.loads(job["config_json"])
             config["run_id"] += "-rerun1"
             try:
@@ -63,37 +78,56 @@ class Supervisor:
                                  rank=job["execution_rank"], rerun_of=job["job_id"])
             except CampaignClosed:
                 continue
-        if store.state("drain") or store.state("account_stop"):
+        return campaigns
+
+    def tick(self) -> None:
+        store = self.store
+        campaigns = self._reconcile()
+        limits = worker_limits()
+        if campaigns is None or not limits.has_space(store.root):
             return
-        if shutil.disk_usage(store.root).free < float(os.getenv("MB_DISK_RESERVE_GB", "5"))*1e9:
-            return
-        for campaign in store.rows("SELECT campaign_id FROM campaigns WHERE status='running'"):
-            resume_campaign_jobs(store, campaign["campaign_id"])
-        store.execute("""UPDATE jobs SET status='recovering',pause_reason=NULL WHERE status='paused'
-            AND job_id IN (SELECT job_id FROM pauses WHERE next_retry_at<=?)
-            AND (campaign_id IS NULL OR campaign_id IN (SELECT campaign_id FROM campaigns WHERE status='running')
-                 OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))""", (time.time(),))
+        for campaign_id in campaigns:
+            resume_campaign_jobs(store, campaign_id)
+
         with store.admission() as batch:
+            db = batch.db
+            if control_pause(db):
+                return
+            db.execute("""UPDATE jobs SET status='recovering',pause_reason=NULL WHERE status='paused'
+                AND job_id IN (SELECT job_id FROM pauses WHERE next_retry_at<=?)
+                AND (campaign_id IS NULL OR campaign_id IN (SELECT campaign_id FROM campaigns WHERE status='running')
+                     OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))""",
+                (time.time(),))
             enqueue_cells(batch)
-        ready = store.rows("""SELECT jobs.* FROM jobs LEFT JOIN campaigns USING(campaign_id)
-            WHERE jobs.status IN ('recovering','queued') AND (jobs.kind IN ('smoke','single') OR campaigns.status='running'
-                OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))
-            ORDER BY jobs.status='recovering' DESC,jobs.kind='smoke' DESC,execution_rank,jobs.created_at""")
-        running = store.rows("SELECT job_id,campaign_id FROM jobs WHERE status='running'")
-        # A live child still occupies its slot after a pause request, until its process exits.
-        live = set(self.children) | {row["job_id"] for row in running}
-        active = len(live)
-        # A frozen campaign's concurrency also bounds its simultaneous games and paid requests.
-        campaign_limits = {row["campaign_id"]: int(json.loads(row["config_json"]).get("concurrency") or 1)
-                           for row in store.rows("SELECT campaign_id,config_json FROM campaigns")}
-        live_campaigns = store.rows(f"SELECT job_id,campaign_id FROM jobs WHERE job_id IN ({','.join('?' * len(live))})",
-                                    tuple(live)) if live else []
-        campaign_active = Counter(row["campaign_id"] for row in live_campaigns if row["campaign_id"])
-        checked = bool(ready) and store.state("preflight", {}).get("passed") is True
+            ready = db.execute("""SELECT job_id,run_id,campaign_id,jobs.status,started_at
+                FROM jobs LEFT JOIN campaigns USING(campaign_id)
+                WHERE jobs.status IN ('recovering','queued') AND (jobs.kind IN ('smoke','single') OR campaigns.status='running'
+                    OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))
+                ORDER BY jobs.status='recovering' DESC,jobs.kind='smoke' DESC,execution_rank,jobs.created_at""").fetchall()
+            if not ready:
+                return
+
+            # A paused job still occupies its slot until its child actually exits.
+            live: dict[str, str | None] = dict.fromkeys(self.children)
+            live.update(db.execute("SELECT job_id,campaign_id FROM jobs WHERE status='running'"))
+            active = len(live)
+            if active >= limits.active_games:
+                return
+            if self.children:
+                marks = ",".join("?" for _ in self.children)
+                live.update(db.execute(f"SELECT job_id,campaign_id FROM jobs WHERE job_id IN ({marks})", tuple(self.children)))
+            campaign_active = Counter(key for key in live.values() if key)
+            campaign_limits = {
+                row[0]: int(json.loads(row[1]).get("concurrency") or 1)
+                for row in db.execute("""SELECT campaign_id,config_json FROM campaigns WHERE campaign_id IN
+                    (SELECT campaign_id FROM jobs WHERE status IN ('recovering','queued'))""")
+            }
+            checked = boot_ready(db)
+
         for job in ready:
             if job["job_id"] in self.children:
                 continue
-            if active >= min(MAX_ACTIVE_GAMES, int(os.getenv("MB_MAX_ACTIVE_GAMES", str(DEFAULT_ACTIVE_GAMES)))):
+            if active >= limits.active_games:
                 break
             campaign_id = job["campaign_id"]
             if campaign_id and campaign_active[campaign_id] >= campaign_limits.get(campaign_id, 1):
@@ -107,7 +141,7 @@ class Supervisor:
                     pass
             except BlockingIOError:
                 continue
-            execution = store.claim(job["job_id"])
+            execution = store.claim(job["job_id"], scheduled=True)
             if execution:
                 self.children[job["job_id"]] = subprocess.Popen([sys.executable, "-m", "monopoly_arena.worker", "--job", job["job_id"], "--execution", execution])
                 store.audit("launch", {"job_id": job["job_id"], "execution_id": execution})

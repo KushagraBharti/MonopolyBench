@@ -65,6 +65,11 @@ def test_demo_overrides_paid_route_and_refuses_shared_research_volume(tmp_path, 
         prepare_runtime(tmp_path)
     assert not list(tmp_path.iterdir())
     monkeypatch.setenv("MB_DEMO", "1")
+    with monkeypatch.context() as invalid:
+        invalid.setenv("MB_MAX_ACTIVE_GAMES", "0")
+        with pytest.raises(ValueError, match="MB_MAX_ACTIVE_GAMES"):
+            prepare_runtime(tmp_path)
+        assert not list(tmp_path.iterdir())
     assert prepare_runtime(tmp_path)
     assert os.environ["OPENROUTER_API_KEY"] == "mock-only"
     assert os.environ["MB_OPENROUTER_BASE_URL"] == "http://127.0.0.1:8765/api/v1"

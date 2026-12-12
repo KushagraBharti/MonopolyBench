@@ -68,6 +68,22 @@ def encode(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def read_state(db: sqlite3.Connection, key: str, default: Any = None) -> Any:
+    row = db.execute("SELECT value_json FROM account_state WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def control_pause(db: sqlite3.Connection) -> str | None:
+    if read_state(db, "account_stop"):
+        return "account_error"
+    return "drain" if read_state(db, "drain") else None
+
+
+def boot_ready(db: sqlite3.Connection) -> bool:
+    report = read_state(db, "preflight")
+    return isinstance(report, dict) and report.get("passed") is True
+
+
 class CampaignClosed(ValueError):
     """Admission lost a race with terminal campaign cancellation/completion."""
 
@@ -107,8 +123,8 @@ class JobStore:
         return rows[0]
 
     def state(self, key: str, default: Any = None) -> Any:
-        rows = self.rows("SELECT value_json FROM account_state WHERE key=?", (key,))
-        return json.loads(rows[0]["value_json"]) if rows else default
+        with self.connect() as db:
+            return read_state(db, key, default)
 
     def set_state(self, key: str, value: Any) -> None:
         self.execute("INSERT OR REPLACE INTO account_state VALUES(?,?,?)", (key, encode(value), time.time()))
@@ -130,11 +146,15 @@ class JobStore:
         with self.admission() as batch:
             return batch.create_job(config, kind=kind, key=key, **link)
 
-    def claim(self, job_id: str) -> str | None:
+    def claim(self, job_id: str, *, scheduled: bool = False) -> str | None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-            if not row or row[0] not in {"queued", "recovering"}:
+            row = db.execute("SELECT status,started_at FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if not row or row["status"] not in {"queued", "recovering"} or control_pause(db):
+                return None
+            # A hold can arrive between queue selection and taking the writer lock.
+            # The offline soak uses direct claims without a boot preflight.
+            if scheduled and row["started_at"] is None and not boot_ready(db):
                 return None
             token = db.execute("SELECT COALESCE(MAX(fencing_token),0)+1 FROM executions WHERE job_id=?", (job_id,)).fetchone()[0]
             execution = uuid.uuid4().hex
@@ -198,8 +218,7 @@ class JobStore:
     def resume_locked(db: sqlite3.Connection, job_id: str) -> None:
         """Caller holds both the writer lock and the transaction admitting this paused job."""
         key = "resume_epoch:" + job_id
-        row = db.execute("SELECT value_json FROM account_state WHERE key=?", (key,)).fetchone()
-        epoch = json.loads(row[0]) + 1 if row else 1
+        epoch = read_state(db, key, 0) + 1
         db.execute("INSERT OR REPLACE INTO account_state VALUES(?,?,?)", (key, encode(epoch), time.time()))
         db.execute("DELETE FROM pauses WHERE job_id=?", (job_id,))
         db.execute("UPDATE jobs SET status='recovering',pause_reason=NULL WHERE job_id=?", (job_id,))

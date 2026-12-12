@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import secrets
 
-from monopoly_arena.execution_policy import data_root, demo_enabled
+from monopoly_arena.execution_policy import data_root, demo_enabled, worker_limits
 from monopoly_telemetry.writer_jsonl import atomic_write
 
 SECRET_NAMES = ("MB_DASHBOARD_PASSWORD", "MB_SESSION_SECRET", "MB_EXPORT_TOKEN")
@@ -16,6 +16,7 @@ DEFAULT_DASHBOARD_PASSWORD = "monopoly"
 
 def prepare_runtime(root: Path) -> bool:
     demo = demo_enabled()
+    worker_limits()
     root.mkdir(parents=True, exist_ok=True)
     mode = "demo" if demo else "production"
     marker = root / "runtime_mode.json"

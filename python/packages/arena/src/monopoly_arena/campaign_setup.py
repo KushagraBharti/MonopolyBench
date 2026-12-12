@@ -5,13 +5,12 @@ import copy
 import hashlib
 import json
 import os
-import shutil
 import time
 import uuid
 from typing import TYPE_CHECKING, Any, Mapping
 
-from .cloud_campaign import freeze, planned_cells
-from .execution_policy import MAX_ACTIVE_GAMES
+from .cloud_campaign import current_preflight, freeze, planned_cells
+from .execution_policy import MAX_ACTIVE_GAMES, worker_limits
 from .job_store import JobStore, encode
 from .research_registry import research_dir, reserved_seeds, validate_campaign_config
 from .worker import build_identity
@@ -32,15 +31,13 @@ def readiness(store: JobStore, campaign: dict[str, Any], *, require_study: bool 
         reasons.append("This older draft has no games. Create a new campaign to choose its settings.")
     if any(campaign.get(key, identity[key]) != identity[key] for key in ("git_sha", "image_digest")):
         reasons.append("The app was updated after this campaign was saved. Create a new campaign on the current version; this campaign's records will be kept.")
-    preflight = store.state("preflight", {})
-    if require_study and (not preflight.get("passed") or time.time() - preflight.get("created_at", 0) > 21600
-            or any(preflight.get(key) != identity[key] for key in ("git_sha", "image_digest"))):
+    if require_study and not current_preflight(store.state("preflight"), identity):
         reasons.append("Check model connections before starting. A passing check on this app version is needed within six hours.")
     if store.state("account_stop"):
         reasons.append("Model requests are paused. Check your provider keys and available credits.")
     if store.state("drain"):
         reasons.append("The server is finishing existing work before maintenance. Try again when maintenance ends.")
-    if shutil.disk_usage(store.root).free < float(os.getenv("MB_DISK_RESERVE_GB", "5")) * 1e9:
+    if not worker_limits().has_space(store.root):
         reasons.append("Storage is below the reserved space. Free space or expand storage before starting.")
     if require_study and os.getenv("MB_DEMO") == "1":
         reasons.append("Demo mode supports test games only. Full campaigns need the research workspace.")
