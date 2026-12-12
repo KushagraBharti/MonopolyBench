@@ -1,12 +1,16 @@
+import hashlib
+import io
 import json
+import sys
 import zipfile
 
 import pytest
 
+from monopoly_telemetry import cloud_export
 from monopoly_telemetry.execution_cost import call_cost, execution_cost_report
-from monopoly_telemetry.usage import _normalize_usage
 from monopoly_telemetry.export import package_zip, unpack_verified
 from monopoly_telemetry.inventory import write_inventory, verify_inventory, tree_hash
+from monopoly_telemetry.usage import _normalize_usage
 from monopoly_telemetry.writer_jsonl import read_jsonl_strict, write_jsonl
 
 
@@ -34,13 +38,18 @@ def test_package_round_trip_and_tamper_detection(tmp_path):
     source = tmp_path / "source"
     (source / "run").mkdir(parents=True)
     (source / "run" / "events.jsonl").write_text('{"x":1}\n')
+    large = b'{"decision_id":"sample"}\n' * 60000
+    (source / "run" / "decisions.jsonl").write_bytes(large)
     manifest = write_inventory(source)
     archive = tmp_path / "game.zip"
     package_zip(source, archive)
     restored = tmp_path / "restored"
-    unpack_verified(archive, restored)
-    assert verify_inventory(restored) == manifest
+    assert unpack_verified(archive, restored) == manifest
+    assert manifest["files"][0]["sha256"] == hashlib.sha256(large).hexdigest()
+    assert manifest["files"][0]["bytes"] == len(large)
     assert tree_hash(list(reversed(manifest["files"]))) == manifest["tree_sha256"]
+    with pytest.raises(ValueError, match="empty staging directory"):
+        unpack_verified(archive, restored)
     (restored / "run" / "events.jsonl").write_text('{"x":2}\n')
     with pytest.raises(ValueError, match="mismatch"):
         verify_inventory(restored)
@@ -50,9 +59,53 @@ def test_package_round_trip_and_tamper_detection(tmp_path):
 def test_export_rejects_unsafe_paths(tmp_path, name):
     archive = tmp_path / "bad.zip"
     with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("valid", b"safe")
         handle.writestr(name, b"bad")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Unsafe inventory path"):
         unpack_verified(archive, tmp_path / "result")
+    assert not (tmp_path / "result" / "valid").exists()
+
+
+def test_cloud_export_resumes_and_retains_existing_verified_game(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "summary.json").write_text("{}")
+    manifest = write_inventory(source)
+    archive = tmp_path / "game.zip"
+    package_zip(source, archive)
+    data = archive.read_bytes()
+    entry = {"scope": "job", "job_kind": "single", "scope_id": "job1", "run_id": "run",
+             "export_id": "abc", "bytes": len(data), "manifest_sha256": manifest["tree_sha256"]}
+    destination = tmp_path / "games"
+    destination.mkdir()
+    partial = destination / ".abc.zip.partial"
+    partial.write_bytes(data[:12])
+    requests = []
+
+    def request(req, timeout):
+        if req.full_url.endswith("/api/exports"):
+            return io.BytesIO(json.dumps([entry]).encode())
+        requests.append(req.get_header("Range"))
+        response = io.BytesIO(data[12:])
+        response.status = 206
+        return response
+
+    monkeypatch.setattr(cloud_export, "urlopen", request)
+    monkeypatch.setattr(sys, "argv", ["export", "--dest", str(destination), "--url", "https://test.invalid",
+                                      "--token", "local-fixture"])
+    cloud_export.main()
+    cloud_export.main()
+    assert requests == ["bytes=12-"] and not partial.exists()
+    target = destination / "single" / "run"
+    assert verify_inventory(target) == manifest
+    entry["manifest_sha256"] = "different"
+    with pytest.raises(ValueError, match="Existing local package differs"):
+        cloud_export.main()
+    assert verify_inventory(target) == manifest
+    entry.update(campaign_id="group", cell_index="../..")
+    with pytest.raises(ValueError, match="Unsafe inventory path"):
+        cloud_export.main()
+    assert requests == ["bytes=12-"]
 
 
 def test_failed_report_replacement_keeps_prior_rows(tmp_path):

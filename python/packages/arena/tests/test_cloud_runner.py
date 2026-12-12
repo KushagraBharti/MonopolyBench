@@ -343,7 +343,10 @@ def test_freeze_failure_cannot_publish_campaign(tmp_path, monkeypatch):
 
 def test_campaign_exports_serialize_revisions(tmp_path, monkeypatch):
     from monopoly_arena.campaign_export import export_campaign
+    from monopoly_arena.cloud_campaign import create_cell_job
     from monopoly_arena.worker import writer_lock
+    from monopoly_telemetry.export import package_zip
+    from monopoly_telemetry.inventory import write_inventory
     import time
     store, _, _ = setup_job(tmp_path, monkeypatch)
     store.set_state("preflight", {"passed": True, "created_at": time.time(), **build_identity()})
@@ -354,9 +357,20 @@ def test_campaign_exports_serialize_revisions(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="already being prepared"):
             export_campaign(store, "export-test")
     first = export_campaign(store, "export-test")
+    job = create_cell_job(store, store.rows("SELECT * FROM cells ORDER BY cell_index")[0])
+    game = tmp_path / "game"
+    atomic_write(game / "summary.json", b"{}")
+    digest = write_inventory(game)["tree_sha256"]
+    archive = tmp_path / "game.zip"
+    package_zip(game, archive)
+    store.execute("INSERT INTO exports VALUES('game','job',?,1,'completed',?,?,?,?)",
+                  (job["job_id"], str(archive), archive.stat().st_size, "wrong", time.time()))
+    with pytest.raises(ValueError, match="contradicts export ledger"):
+        export_campaign(store, "export-test")
+    store.execute("UPDATE exports SET manifest_sha256=? WHERE export_id='game'", (digest,))
     second = export_campaign(store, "export-test")
     assert first != second
-    assert [r["revision"] for r in store.rows("SELECT revision FROM exports ORDER BY revision")] == [1, 2]
+    assert [r["revision"] for r in store.rows("SELECT revision FROM exports WHERE scope='campaign' ORDER BY revision")] == [1, 2]
 
 
 def test_unknown_request_limit(tmp_path, monkeypatch):

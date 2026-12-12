@@ -17,7 +17,7 @@ def file_fingerprint(path: Path) -> dict[str, Any]:
     """Measure and hash the same bytes, including journals larger than memory."""
     digest = hashlib.sha256()
     size = 0
-    with path.open("rb") as stream:
+    with path.open("rb", buffering=0) as stream:
         while chunk := stream.read(256 * 1024):
             size += len(chunk)
             digest.update(chunk)

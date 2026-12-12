@@ -34,7 +34,9 @@ def main() -> None:
         if entry.get("job_kind") == "smoke" and not args.include_smoke:
             continue
         safe_path(entry["scope_id"])
-        safe_path(entry["export_id"])
+        export_id = safe_path(entry["export_id"])
+        if "/" in export_id:
+            raise ValueError("Expected a single export ID")
         name = entry["scope_id"] + (f"-r{entry['revision']}" if entry["scope"] == "campaign" else "")
         if entry["scope"] == "job" and entry.get("run_id"):
             run_id = safe_path(entry["run_id"])
@@ -42,14 +44,19 @@ def main() -> None:
                 name = safe_path(entry["campaign_id"]) + f"/{entry['cell_index']}-{run_id}"
             else:
                 name = ("single/" if entry.get("job_kind") == "single" else "smoke/") + run_id
-        target = args.dest / name
+        target = args.dest / safe_path(name)
+        if not target.resolve().is_relative_to(args.dest.resolve()):
+            raise ValueError(f"Export destination escapes local directory: {target}")
         if target.exists():
-            verify_inventory(target)
-            if json.loads((target / "storage_manifest.json").read_text())["tree_sha256"] != entry["manifest_sha256"]:
+            if verify_inventory(target)["tree_sha256"] != entry["manifest_sha256"]:
                 raise ValueError(f"Existing local package differs: {target}")
             continue
-        partial = args.dest / f".{entry['export_id']}.zip.partial"
+        partial = args.dest / f".{export_id}.zip.partial"
+        if partial.is_symlink():
+            raise ValueError("Cannot resume an export through a symlink")
         offset = partial.stat().st_size if partial.exists() else 0
+        if offset > entry["bytes"]:
+            offset = 0
         request_headers = {**headers, **({"Range": f"bytes={offset}-"} if offset else {})}
         if offset != entry["bytes"]:
             with urlopen(Request(args.url.rstrip("/")+f"/api/exports/{entry['export_id']}/download", headers=request_headers), timeout=60) as response:
@@ -59,8 +66,7 @@ def main() -> None:
         with tempfile.TemporaryDirectory(dir=args.dest) as temporary:
             staging = Path(temporary) / "game"
             staging.mkdir()
-            unpack_verified(partial, staging)
-            manifest = verify_inventory(staging)
+            manifest = unpack_verified(partial, staging)
             if manifest["tree_sha256"] != entry["manifest_sha256"]:
                 raise ValueError("Downloaded manifest differs from server inventory")
             target.parent.mkdir(parents=True, exist_ok=True)

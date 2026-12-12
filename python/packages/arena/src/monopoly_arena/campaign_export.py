@@ -7,7 +7,7 @@ from typing import Any
 
 from monopoly_telemetry.execution_cost import execution_cost
 from monopoly_telemetry.export import package_zip, unpack_verified
-from monopoly_telemetry.inventory import write_inventory, verify_inventory
+from monopoly_telemetry.inventory import write_inventory
 from monopoly_telemetry.writer_jsonl import atomic_write
 from .job_store import JobStore, encode
 from .worker import writer_lock
@@ -48,8 +48,8 @@ def _export_campaign(store: JobStore, campaign_id: str) -> str:
         atomic_write(root / "freeze_manifest.json", manifest_path.read_bytes())
         for package in packages:
             game = root / campaign_id / f"{package['cell_index']}-{package['run_id']}"
-            unpack_verified(Path(package["path"]), game)
-            if verify_inventory(game)["tree_sha256"] != package["manifest_sha256"]:
+            manifest = unpack_verified(Path(package["path"]), game)
+            if manifest["tree_sha256"] != package["manifest_sha256"]:
                 raise ValueError("Game package contradicts export ledger")
         manifest = write_inventory(root)
         export_id = uuid.uuid4().hex
