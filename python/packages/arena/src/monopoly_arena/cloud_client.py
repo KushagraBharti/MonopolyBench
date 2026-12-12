@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import os
+from pathlib import Path
 import time
 from typing import Any
 import uuid
@@ -177,9 +178,25 @@ class CloudClient(OpenRouterClient):
         return result
 
     async def _get_json(self, **kwargs: Any) -> OpenRouterResult:
-        # Cache metadata observations to make response reuse deterministic.
-        name = hashlib.sha256(encode([self.observation_scope, kwargs]).encode()).hexdigest()
-        path = self.directory.parent / "observations" / f"{name}.json"
+        def observation(scope: object) -> Path:
+            name = hashlib.sha256(encode([scope, kwargs]).encode()).hexdigest()
+            return self.directory.parent / "observations" / f"{name}.json"
+
+        # Catalog and credit observations belong to the job. A generation
+        # receipt belongs to the successful POST at one decision and stage.
+        path = observation(self.observation_scope)
+        if kwargs["path"] == "/generation":
+            legacy = path
+            stage = self.stage - 1
+            path = observation([self.observation_scope, self.decision_id, stage])
+            if not path.exists() and legacy.is_file():
+                owners = self.store.rows("""SELECT decision_id,resolver_stage FROM calls
+                    WHERE job_id=? AND generation_id=? AND state='responded'""",
+                    (self.job_id, kwargs["params"]["id"]))
+                if owners == [{"decision_id": self.decision_id, "resolver_stage": stage}]:
+                    # Pin an unambiguous pre-upgrade observation to its owner
+                    # before another stage can reuse the same generation ID.
+                    atomic_write(path, legacy.read_bytes())
         if path.exists():
             return OpenRouterResult(**decode_json(path.read_bytes()))
         try:

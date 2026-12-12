@@ -96,14 +96,15 @@ def test_partial_charge_blocks_siblings_and_transport_retry_after_settlement(tmp
 
 def test_recovered_charge_includes_later_generation_cost_even_after_replay(tmp_path, monkeypatch):
     store = JobStore(tmp_path)
-    target = job(store, budget=1)
+    target = job(store, budget=1.75)
     payload = {"model": "test", "messages": [], "provider": {"only": ["openai"]}}
     requests = []
 
     def respond(request):
         requests.append(request.method)
         if request.method == "GET":
-            return httpx.Response(200, json={"data": {"is_byok": True, "upstream_inference_cost": 0.75}})
+            upstream = [0, 0.25, 0.75][requests.count("GET") - 1]
+            return httpx.Response(200, json={"data": {"is_byok": True, "upstream_inference_cost": upstream}})
         assert json.loads(request.content) == payload
         return httpx.Response(200, json={"model": "test", "provider": "openai", "id": "gen", "usage": {"cost": 0.25}})
 
@@ -112,36 +113,47 @@ def test_recovered_charge_includes_later_generation_cost_even_after_replay(tmp_p
 
     mock_gateway(monkeypatch, respond)
 
+    async def previous_calls(client):
+        # Three POSTs share a provider ID across decisions and stages. Each
+        # restart must recover their own observations, including a real zero.
+        for name, upstream in (("prior", 0), ("saved", 0.25)):
+            client.begin_decision(name)
+            await client.create_chat_completion(**payload)
+            result = await client.get_generation("gen")
+            assert result.generation_data["upstream_inference_cost"] == upstream
+
     async def run():
         async with aclosing(CloudClient(store, target)) as client:
-            client.begin_decision("saved")
+            await previous_calls(client)
             monkeypatch.setattr(client, "_record_result", crash)
             with pytest.raises(RuntimeError, match="before ledger update"):
                 await client.create_chat_completion(**payload)
         intent, = store.rows("SELECT call_id FROM calls WHERE state='intent'")
         async with aclosing(CloudClient(store, target)) as recovered:
-            recovered.begin_decision("saved")
+            await previous_calls(recovered)
             first = await recovered.create_chat_completion(**payload)
             assert first.ok and first.call_id == intent["call_id"]
             assert json.loads((recovered.directory / f"{first.call_id}.intent.json").read_text())["payload"] == payload
-            assert store.rows("SELECT state, total_cost FROM calls") == [{"state": "responded", "total_cost": 0.25}]
-            # A reused provider ID cannot attach this lookup to an earlier stage.
-            store.execute("""INSERT INTO calls(call_id,job_id,decision_id,resolver_stage,state,generation_id,
-                usage_cost,total_cost,cost_status) VALUES('prior',?,'prior',0,'responded','gen',0,0,'known')""", (target,))
+            assert store.rows("SELECT state, total_cost FROM calls WHERE call_id=?", (first.call_id,)) == [
+                {"state": "responded", "total_cost": 0.25},
+            ]
             await recovered.get_generation("gen")
             with pytest.raises(OperationalPause) as exc:
                 recovered.boundary()
             assert exc.value.reason == "budget"
         # A second restart must not downgrade a settled bill to the gateway fee alone.
         async with aclosing(CloudClient(store, target)) as replay:
-            replay.begin_decision("saved")
+            await previous_calls(replay)
             assert (await replay.create_chat_completion(**payload)).call_id == first.call_id
+            assert (await replay.get_generation("gen")).generation_data["upstream_inference_cost"] == 0.75
             replay.begin_decision("new")
             with pytest.raises(OperationalPause) as exc:
                 await replay.create_chat_completion(**payload)
             assert exc.value.reason == "budget"
 
     asyncio.run(run())
-    assert requests == ["POST", "GET"]
-    assert store.rows("SELECT total_cost FROM calls ORDER BY rowid") == [{"total_cost": 1}, {"total_cost": 0}]
+    assert requests == ["POST", "GET"] * 3
+    assert store.rows("SELECT total_cost FROM calls ORDER BY rowid") == [
+        {"total_cost": 0.25}, {"total_cost": 0.50}, {"total_cost": 1},
+    ]
     assert store.job(target)["status"] == "queued" and not store.rows("SELECT * FROM pauses")

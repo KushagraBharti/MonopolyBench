@@ -49,7 +49,9 @@ HTTP requests and model generations have separate IDs. When a body omits the gen
 
 `usage_accounting_v3` uses reported OpenRouter values. A reported zero is evidence. For BYOK, upstream inference charges are added when BYOK is explicit or the gateway charge is zero. A BYOK fee without an upstream amount still needs a lookup even when native token counts are present.
 
-Generation metadata can fill missing values only for the matching completion. An explicit ID mismatch stays visible in `openrouter_generation` as `generation_id_mismatch` and supplies neither prices nor tokens. Older responses that omit the ID remain readable. Missing charges stay missing and block further paid requests under a budget. Check raw usage before comparing reasoning and completion counts across providers.
+Generation metadata can fill missing values only for the matching completion. An explicit ID mismatch stays visible in `openrouter_generation` as `generation_id_mismatch` and supplies neither prices nor tokens. Older responses that omit the ID remain readable. Each worker caches the observation by decision, resolver stage and generation ID. A pre-upgrade cache entry is reusable only if one matching call owns it.
+
+When the completion omits the BYOK flag, the resolver checks generation metadata if the upstream bill could change the total. Missing charges stay missing and block further paid requests under a budget. Check raw usage before comparing reasoning and completion counts across providers.
 
 | Files | Unit |
 | --- | --- |

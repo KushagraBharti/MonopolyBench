@@ -1195,8 +1195,17 @@ def _needs_generation_lookup(response_json: dict[str, Any]) -> bool:
         native.get("completion_tokens"),
         native.get("total_tokens"),
     )
-    # Native token counts do not imply that the provider's BYOK bill is present.
-    return token_count(*native_fields) is None or call_cost(usage, raw=response_json)["total_cost"] is None
+    if token_count(*native_fields) is None:
+        return True
+    bill = call_cost(usage, raw=response_json)
+    if bill["total_cost"] is None:
+        return True
+    # A reported gateway fee (including zero) can precede the BYOK flag.
+    # Only ask for that flag if the upstream bill could change the total.
+    if bill["is_byok"] is not None:
+        return False
+    upstream = bill["upstream_cost"]
+    return upstream is None or (upstream > 0 and bill["usage_cost"] > 0)
 
 
 def _attach_generation_metadata(

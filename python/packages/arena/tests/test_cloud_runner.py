@@ -826,7 +826,9 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
         "flat_generation": ({}, {"usage": 1.25}),
         "completion_total": ({}, {"total_cost": 99}),  # Completion takes precedence.
         "byok": ({}, byok),
-        "byok_flag_only_in_generation": ({"cost": 0}, byok),
+        "byok_flag_only_in_generation": ({"cost": 0, "native_prompt_tokens": 13}, byok),
+        "byok_fee_without_flag": ({"cost": 0.25, "native_total_tokens": 13},
+                                  {"is_byok": True, "upstream_inference_cost": 1}),
         "upstream_without_flag": ({"cost": 0, "cost_details": {"upstream_inference_cost": 1.25}}, {}),
         "byok_without_upstream": ({"cost": 0}, {"is_byok": True, "total_cost": 0}),
         "byok_flag_only_in_completion": ({"cost": 0, "is_byok": True, "native_prompt_tokens": 13},
@@ -894,7 +896,8 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
     totals = execution_cost(charges)
     assert totals["known_total"] == usage["known_cost_subtotal"] == 1.25 * known
     credits = sum(mode in {"credits", "flat_generation", "completion_total", "invalid_credit"} for mode in posted.values())
-    assert totals["openrouter_charge"] == 1.25 * credits + 0.25 * list(posted.values()).count("complete_byok")
+    fees = sum(mode in {"complete_byok", "byok_fee_without_flag"} for mode in posted.values())
+    assert totals["openrouter_charge"] == 1.25 * credits + 0.25 * fees
     assert totals["provider_charge"] == totals["known_total"] - totals["openrouter_charge"]
     assert totals["missing_calls"] == usage["missing_cost_attempt_count"] == missing
     assert usage["totals"]["cost"] is None
