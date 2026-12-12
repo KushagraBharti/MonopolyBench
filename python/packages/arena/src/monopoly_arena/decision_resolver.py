@@ -124,65 +124,49 @@ class SharedDecisionResolver:
                 "error": result.error,
             }
 
-        def write_artifacts(outcome: DecisionResolutionOutcome) -> None:
+        def record_attempt(
+            bundle: PromptBundle, attempt_tools: list[dict[str, Any]], result: OpenRouterResult | None,
+            attempt: DecisionResolutionAttempt | None, action: dict[str, Any] | None,
+            reason: str | None, sequence_meta: dict[str, Any] | None,
+        ) -> None:
+            if self._run_files is None:
+                return
+            attempt_index = len(artifact_attempts)
+            parsed = {
+                "schema_version": "v1",
+                "decision_id": decision["decision_id"],
+                "attempt_index": attempt_index,
+                "parsed_tool_call": attempt.parsed_tool_call if attempt else None,
+                "parsed_tool_calls": attempt.parsed_tool_calls if attempt else None,
+                "validation_errors": attempt.validation_errors if attempt else ["No tools generated"],
+                "error_reason": reason,
+                "outcome": attempt.outcome if attempt else None,
+                "reason": attempt.reason if attempt else None,
+                "tool_action": action,
+                "openrouter_request_id": result.request_id if result else None,
+                "openrouter_status_code": result.status_code if result else None,
+                "openrouter_error_type": result.error_type if result else None,
+                "sequence_meta": sequence_meta,
+                "requested_model": attempt.requested_model if attempt else None,
+                "response_condition": attempt.response_condition if attempt else "standard",
+            }
+            artifact_attempts.append({
+                "decision_id": decision["decision_id"], "attempt_index": attempt_index,
+                "system_prompt": bundle.system_prompt, "user_payload": bundle.user_payload,
+                "tools": attempt_tools, "response": response_payload(result), "parsed": parsed,
+            })
+
+        def write_artifacts(outcome: DecisionResolutionOutcome | None) -> None:
             if self._run_files is None:
                 return
             for item in artifact_attempts:
-                attempt_index = int(item.get("attempt_index", 0))
-                prompt_item = item.get("prompt_bundle")
-                if not isinstance(prompt_item, PromptBundle):
-                    continue
-                attempt_item = item.get("attempt")
-                tool_action = item.get("action")
-                validation_errors = item.get("errors")
-                if not isinstance(validation_errors, list):
-                    validation_errors = []
-                error_reason = item.get("error_reason")
-                parsed = {
-                    "schema_version": "v1",
-                    "decision_id": decision["decision_id"],
-                    "attempt_index": attempt_index,
-                    "parsed_tool_call": attempt_item.parsed_tool_call
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "parsed_tool_calls": attempt_item.parsed_tool_calls
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "validation_errors": validation_errors,
-                    "error_reason": error_reason,
-                    "outcome": attempt_item.outcome
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "reason": attempt_item.reason
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "tool_action": tool_action,
-                    "openrouter_request_id": attempt_item.openrouter_request_id
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "openrouter_status_code": attempt_item.openrouter_status_code
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "openrouter_error_type": attempt_item.error_type
-                    if isinstance(attempt_item, DecisionResolutionAttempt)
-                    else None,
-                    "final_action": outcome.action,
-                    "retry_used": outcome.retry_used,
-                    "fallback_used": outcome.fallback_used,
-                    "fallback_reason": outcome.fallback_reason,
-                    "sequence_meta": outcome.sequence_meta,
-                    "requested_model": attempt_item.requested_model if isinstance(attempt_item, DecisionResolutionAttempt) else None,
-                    "response_condition": attempt_item.response_condition if isinstance(attempt_item, DecisionResolutionAttempt) else "standard",
-                }
-                self._run_files.write_prompt_artifacts(
-                    decision_id=decision["decision_id"],
-                    attempt_index=attempt_index,
-                    system_prompt=prompt_item.system_prompt,
-                    user_payload=prompt_item.user_payload,
-                    tools=item.get("tools", tools),
-                    response=response_payload(item.get("result")),
-                    parsed=parsed,
+                item["parsed"].update(
+                    final_action=outcome.action if outcome else None,
+                    retry_used=len(attempts) > 1,
+                    fallback_used=outcome.fallback_used if outcome else False,
+                    fallback_reason=outcome.fallback_reason if outcome else None,
                 )
+                self._run_files.write_prompt_artifacts(**item)
 
         if not tools:
             fallback_action = self._fallback_action(decision)
@@ -193,17 +177,7 @@ class SharedDecisionResolver:
                 fallback_used=True,
                 fallback_reason="unknown",
             )
-            artifact_attempts.append(
-                {
-                    "attempt_index": 0,
-                    "prompt_bundle": prompt_bundle,
-                    "result": None,
-                    "attempt": None,
-                    "action": None,
-                    "errors": ["No tools generated"],
-                    "error_reason": "no_tools",
-                }
-            )
+            record_attempt(prompt_bundle, tools, None, None, None, "no_tools", None)
             write_artifacts(outcome)
             return outcome
 
@@ -246,21 +220,22 @@ class SharedDecisionResolver:
             validation_decision = decision
             if condition != "standard":
                 validation_decision = {**decision, "micro_prompt_condition": "no_private_thought"}
-            action, errors, reason, sequence_meta = self._build_action_from_attempt(validation_decision, attempt)
+            infrastructure_failure = not result.ok and result.error_type != "invalid_json"
+            if infrastructure_failure:
+                # There is no model response to grade, and no action will be applied.
+                reason = result.error_type or "unknown"
+                _mark_attempt(attempt, "infrastructure_failure", reason)
+                action, errors, sequence_meta = None, attempt.validation_errors, None
+            else:
+                action, errors, reason, sequence_meta = self._build_action_from_attempt(validation_decision, attempt)
             sequence_meta = {**(sequence_meta or {}), "response_policy": policy_manifest(),
                 "response_condition": condition,
                 "requested_model": current_player.openrouter_model_id,
                 "returned_model": (result.response_json or {}).get("model"),
                 "model_fallback_used": current_player.openrouter_model_id != player_config.openrouter_model_id}
-            artifact_attempts.append({"attempt_index": index, "prompt_bundle": current_bundle,
-                "tools": current_tools, "result": result, "attempt": attempt, "action": action,
-                "errors": list(attempt.validation_errors), "error_reason": reason})
-            infrastructure_failure = not result.ok and result.error_type != "invalid_json"
+            record_attempt(current_bundle, current_tools, result, attempt, action, reason, sequence_meta)
             if infrastructure_failure:
-                outcome = self._build_decision_outcome(action=self._fallback_action(decision), attempts=attempts,
-                    retry_used=index > 0, fallback_used=True, fallback_reason=_map_openrouter_error(result.error_type),
-                    sequence_meta=sequence_meta)
-                write_artifacts(outcome)
+                write_artifacts(None)
                 raise RuntimeError(f"Infrastructure failure; no game action applied: {result.error_type}: {result.error}")
             if not errors:
                 outcome = self._build_decision_outcome(action=action or self._fallback_action(decision), attempts=attempts,
@@ -840,20 +815,6 @@ def _owns_call_records(client: Any) -> bool:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
-
-
-def _map_openrouter_error(error_type: str | None) -> str:
-    mapping = {
-        "no_api_key": "no_api_key",
-        "http_429": "openrouter_http_429",
-        "http_5xx": "openrouter_http_5xx",
-        "http_4xx": "openrouter_http_4xx",
-        "network_error": "openrouter_network_error",
-        "invalid_json": "invalid_tool_call",
-    }
-    if error_type is None:
-        return "unknown"
-    return mapping.get(error_type, "unknown")
 
 
 def _mark_attempt(
