@@ -3,7 +3,7 @@ from __future__ import annotations
 import secrets
 import os
 from typing import Any, Literal
-from fastapi import APIRouter, FastAPI, WebSocket, HTTPException, Query
+from fastapi import APIRouter, FastAPI, Request, Response, WebSocket, HTTPException, Query
 from fastapi import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -27,6 +27,8 @@ from monopoly_api.micro import (
     stream_micro_scenario,
 )
 from monopoly_api.run_manager import RunManager
+from monopoly_api.replay_view import replay_view
+from monopoly_api.responses import view_response
 from monopoly_api.settings import load_settings
 from monopoly_arena import OpenRouterClient, build_player_configs
 
@@ -86,6 +88,7 @@ class RecoverRunRequest(BaseModel):
 
 
 class ReviewLabelRequest(BaseModel):
+    label_id: str | None = Field(None, min_length=1, max_length=128)
     queue_item_id: str | None = None
     reviewer_id: str | None = None
     selected_labels: list[str] = Field(default_factory=list)
@@ -201,6 +204,17 @@ def model_detail(model_id: str) -> dict:
     return _found(run_manager.saved.get_model(model_id), "Model")
 
 
+@reads.get("/runs/{run_id}/replay-view")
+def runs_replay_view(run_id: str, request: Request) -> Response:
+    files = run_manager.saved.files(run_id)
+    if files is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    try:
+        return view_response(request, replay_view(files))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="A saved replay artifact is malformed.") from exc
+
+
 @reads.get("/runs/{run_id}/decisions")
 def runs_decisions(
     run_id: str, limit: int | None = Query(None, ge=1, le=1000), cursor: int | None = Query(None, ge=0),
@@ -228,8 +242,8 @@ def runs_artifacts(run_id: str) -> dict:
 
 
 @reads.get("/runs/{run_id}/artifacts/{artifact_name}")
-def runs_artifact(run_id: str, artifact_name: str) -> dict:
-    return _found(run_manager.saved.artifacts("run", run_id, artifact_name), "Artifact")
+def runs_artifact(request: Request, run_id: str, artifact_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.artifacts("run", run_id, artifact_name), "Artifact"))
 
 
 @reads.get("/runs/{run_id}/snapshots")
@@ -238,8 +252,8 @@ def runs_snapshots(run_id: str) -> dict:
 
 
 @reads.get("/runs/{run_id}/snapshots/{snapshot_name}")
-def runs_snapshot(run_id: str, snapshot_name: str) -> dict:
-    return _found(run_manager.saved.snapshots(run_id, snapshot_name), "Snapshot")
+def runs_snapshot(request: Request, run_id: str, snapshot_name: str) -> Response:
+    return view_response(request, _found(run_manager.saved.snapshots(run_id, snapshot_name), "Snapshot"))
 
 
 @reads.get("/runs/{run_id}/review/queue")

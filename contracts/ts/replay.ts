@@ -11,6 +11,7 @@ export interface ReplayView {
   trace: TraceFinding[];
   failures: TraceFinding[];
   queue: ReviewQueueItem[];
+  labeled_items?: string[];
   summary: ReviewSummary;
   report: Record<string, unknown>;
 }

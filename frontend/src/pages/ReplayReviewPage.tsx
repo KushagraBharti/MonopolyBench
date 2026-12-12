@@ -1,801 +1,409 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Board } from '@/components/board/Board';
-import { NeoBadge } from '@/components/ui/NeoPrimitive';
-import { cn } from '@/components/ui/cn';
-import { getPlayerColor } from '@/domain/monopoly/colors';
-import { fetchDecisionBundle, type DecisionBundle } from '@/net/decisions';
-import {
-  addReviewQueueItem,
-  fetchReviewLabels,
-  fetchReviewQueue,
-  fetchReviewSummary,
-  fetchRunArtifact,
-  fetchRunSnapshot,
-  fetchRunSnapshots,
-  normalizeReplayStep,
-  saveReviewLabel,
-  type LegacyReplayStep,
-  type ReplayFlag,
-  type ReplayStep,
-  type ReviewLabel,
-  type ReviewQueueItem,
-  type ReviewSummary,
-  type SnapshotIndexEntry,
-  type TraceFinding,
-} from '@/net/artifacts';
-import type { StateSnapshot } from '@/net/contracts';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { ReplayView } from '@contracts/replay'
+import type { ReviewQueueItem, ReviewSummary, StateSnapshot } from '@/net/contracts'
+import { Board } from '@/components/board/Board'
+import { useDecisionBundle } from '@/components/panels/useDecisionBundle'
+import { LoadState } from '@/components/ui/LoadState'
+import { NeoBadge } from '@/components/ui/NeoPrimitive'
+import { cn } from '@/components/ui/cn'
+import { getPlayerColor } from '@/domain/monopoly/colors'
+import { checkpoint, decisionId, filterSteps, locate, modes, neighbors, type Mode, type Selection } from '@/domain/replay'
+import { addReviewQueueItem, fetchDiff, fetchReplayView, fetchRunSnapshot, saveReviewLabel } from '@/net/artifacts'
+import { useResource } from '@/net/useResource'
+import { readOnlyCloud } from '@/net/ws'
 
-type SkipMode = 'all' | 'important' | 'trace' | 'failures' | 'negotiations' | 'auctions' | 'bankruptcies' | 'model';
-type InspectorTab = 'timeline' | 'findings' | 'review' | 'decision' | 'diff';
+const tabs = ['Timeline', 'Findings', 'Review', 'Decision', 'Diff'] as const
+const button = 'brutal-btn min-h-9 px-3 py-1 text-[11px]'
+const toggle = 'min-h-9 border border-black/25 rounded-[2px] text-[10px] font-black uppercase aria-pressed:bg-black aria-pressed:text-white hover:border-black'
+const row = 'flex w-full items-center justify-between gap-2 rounded-[2px] border border-black/20 p-2.5 text-left hover:border-black aria-pressed:border-black aria-pressed:bg-neo-yellow/30'
+const field = 'w-full border border-black/30 rounded-[2px] bg-white p-2 font-mono text-xs font-normal normal-case'
+const heading = 'text-[10px] font-black uppercase tracking-wide'
+const reviewerKey = 'monopolybench.reviewer_id'
 
-const skipModes: { id: SkipMode; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'important', label: 'Important' },
-  { id: 'trace', label: 'Trace' },
-  { id: 'failures', label: 'Failures' },
-  { id: 'negotiations', label: 'Trades' },
-  { id: 'auctions', label: 'Auctions' },
-  { id: 'bankruptcies', label: 'Bankruptcy' },
-  { id: 'model', label: 'Model' },
-];
+function storedReviewer() {
+  try { return localStorage.getItem(reviewerKey) || 'local_reviewer' }
+  catch { return 'local_reviewer' }
+}
 
-const parseRunId = (): string => {
-  const parts = window.location.pathname.split('/').filter(Boolean);
-  return parts[1] ?? '';
-};
+export function ReplayReviewPage() {
+  const id = decodeURIComponent(window.location.pathname.split('/')[2])
+  const replay = useResource(id, fetchReplayView)
+  return replay.data ? <Replay view={replay.data} /> : (
+    <main className="mx-auto max-w-xl p-4">
+      <a href="/runs" className="bench-link">All runs</a>
+      <LoadState {...replay} label="replay" />
+    </main>
+  )
+}
 
-const formatJson = (value: unknown): string => {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-};
-
-const asRows = <T,>(artifact: { kind: string; rows?: T[] } | null): T[] =>
-  artifact?.kind === 'jsonl' && Array.isArray(artifact.rows) ? artifact.rows : [];
-
-const asContent = <T,>(artifact: { kind: string; content?: T } | null): T | null =>
-  artifact?.kind === 'json' && artifact.content !== undefined ? artifact.content : null;
-
-const safeLoadArtifact = async <T,>(runId: string, name: string) => {
-  try {
-    return await fetchRunArtifact<T>(runId, name);
-  } catch {
-    return null;
-  }
-};
-
-const turnFromSnapshotName = (name: string): number => {
-  const match = /^turn_(\d{4})/.exec(name);
-  return match ? Number(match[1]) : 0;
-};
-
-const snapshotForTurn = (snapshots: SnapshotIndexEntry[], turnIndex: number | null | undefined): string | null => {
-  if (!snapshots.length) return null;
-  if (turnIndex === null || turnIndex === undefined) return snapshots[snapshots.length - 1]?.name ?? null;
-  const exact = snapshots.find((snapshot) => turnFromSnapshotName(snapshot.name) === turnIndex);
-  if (exact) return exact.name;
-  const earlier = [...snapshots].reverse().find((snapshot) => turnFromSnapshotName(snapshot.name) <= turnIndex);
-  return earlier?.name ?? snapshots[0]?.name ?? null;
-};
-
-const decisionIdFromStep = (step: ReplayStep | null): string | null => {
-  const value = step?.payload?.decision_id;
-  return typeof value === 'string' ? value : null;
-};
-
-const eventPlayerId = (step: ReplayStep | null): string | null => {
-  const payloadPlayer = step?.payload?.player_id;
-  if (typeof payloadPlayer === 'string') return payloadPlayer;
-  const actorPlayer = step?.actor?.player_id;
-  return typeof actorPlayer === 'string' ? actorPlayer : null;
-};
-
-const severityVariant = (severity?: string): 'neutral' | 'success' | 'warning' | 'error' | 'info' => {
-  if (severity === 'error' || severity === 'critical' || severity === 'high') return 'error';
-  if (severity === 'warning' || severity === 'medium') return 'warning';
-  if (severity === 'info' || severity === 'low') return 'info';
-  return 'neutral';
-};
-
-const isBankruptcyLike = (step: ReplayStep): boolean => {
-  const reason = step.payload?.reason;
-  return step.event_type === 'GAME_ENDED' || (typeof reason === 'string' && reason.includes('BANKRUPTCY'));
-};
-
-const filterSteps = (
-  steps: ReplayStep[],
-  mode: SkipMode,
-  flags: ReplayFlag[],
-  traceFindings: TraceFinding[],
-  failureFindings: TraceFinding[]
-): ReplayStep[] => {
-  const important = new Set(flags.map((flag) => flag.step_index).filter((value): value is number => typeof value === 'number'));
-  const traceSeqs = new Set(traceFindings.flatMap(findingSeqs));
-  const failureSeqs = new Set(failureFindings.flatMap(findingSeqs));
-  switch (mode) {
-    case 'important':
-      return steps.filter((step) => important.has(step.step_index));
-    case 'trace':
-      return steps.filter((step) => typeof step.event_seq === 'number' && traceSeqs.has(step.event_seq));
-    case 'failures':
-      return steps.filter((step) => typeof step.event_seq === 'number' && failureSeqs.has(step.event_seq));
-    case 'negotiations':
-      return steps.filter((step) => step.event_type.startsWith('TRADE_'));
-    case 'auctions':
-      return steps.filter((step) => step.event_type.startsWith('AUCTION_'));
-    case 'bankruptcies':
-      return steps.filter(isBankruptcyLike);
-    case 'model':
-      return steps.filter((step) => step.event_type.startsWith('LLM_'));
-    default:
-      return steps;
-  }
-};
-
-const findingSeqs = (finding: TraceFinding): number[] => {
-  const direct = (finding as TraceFinding & { event_seq_start?: number | null; event_seq_end?: number | null }).event_seq;
-  const start = (finding as TraceFinding & { event_seq_start?: number | null; event_seq_end?: number | null }).event_seq_start;
-  const end = (finding as TraceFinding & { event_seq_start?: number | null; event_seq_end?: number | null }).event_seq_end ?? start;
-  if (typeof direct === 'number') return [direct];
-  if (typeof start !== 'number' || typeof end !== 'number') return [];
-  const seqs: number[] = [];
-  for (let seq = start; seq <= end; seq += 1) seqs.push(seq);
-  return seqs;
-};
-
-const playerName = (snapshot: StateSnapshot | null, playerId: string | null): string => {
-  if (!playerId) return 'system';
-  const player = snapshot?.players.find((entry) => entry.player_id === playerId);
-  return player?.name ?? playerId;
-};
-
-const compactMoney = (value: unknown): string => {
-  if (typeof value !== 'number') return '-';
-  return `$${value.toLocaleString('en-US')}`;
-};
-
-export const ReplayReviewPage = () => {
-  const runId = useMemo(() => parseRunId(), []);
-  const [steps, setSteps] = useState<ReplayStep[]>([]);
-  const [flags, setFlags] = useState<ReplayFlag[]>([]);
-  const [traceFindings, setTraceFindings] = useState<TraceFinding[]>([]);
-  const [failureFindings, setFailureFindings] = useState<TraceFinding[]>([]);
-  const [reviewQueue, setReviewQueue] = useState<ReviewQueueItem[]>([]);
-  const [reviewLabels, setReviewLabels] = useState<ReviewLabel[]>([]);
-  const [reviewSummary, setReviewSummary] = useState<ReviewSummary | null>(null);
-  const [replayReport, setReplayReport] = useState<Record<string, unknown> | null>(null);
-  const [stateReplayReport, setStateReplayReport] = useState<Record<string, unknown> | null>(null);
-  const [artifactReplayReport, setArtifactReplayReport] = useState<Record<string, unknown> | null>(null);
-  const [replayDiff, setReplayDiff] = useState<Record<string, unknown> | null>(null);
-  const [eventHashes, setEventHashes] = useState<Record<string, unknown> | null>(null);
-  const [snapshots, setSnapshots] = useState<SnapshotIndexEntry[]>([]);
-  const [snapshotState, setSnapshotState] = useState<{ name: string; snapshot: StateSnapshot | null } | null>(null);
-  const [selectedStepIndex, setSelectedStepIndex] = useState(0);
-  const [selectedSnapshotName, setSelectedSnapshotName] = useState<string | null>(null);
-  const [skipMode, setSkipMode] = useState<SkipMode>('all');
-  const [tab, setTab] = useState<InspectorTab>('timeline');
-  const [decisionBundleState, setDecisionBundleState] = useState<{ decisionId: string; bundle: DecisionBundle | null } | null>(null);
-  const [selectedReviewItem, setSelectedReviewItem] = useState<ReviewQueueItem | null>(null);
-  const [reviewerId, setReviewerId] = useState(() => window.localStorage.getItem('monopolybench.reviewer_id') ?? 'local_reviewer');
-  const [reviewLabelsText, setReviewLabelsText] = useState('');
-  const [reviewNotes, setReviewNotes] = useState('');
-  const [status, setStatus] = useState('Loading replay artifacts...');
-
-  const selectedStep = steps.find((step) => step.step_index === selectedStepIndex) ?? steps[0] ?? null;
-  const selectedDecisionId = selectedReviewItem?.decision_id ?? decisionIdFromStep(selectedStep);
-  const snapshot = selectedSnapshotName && snapshotState?.name === selectedSnapshotName ? snapshotState.snapshot : null;
-  const decisionBundle =
-    selectedDecisionId && decisionBundleState?.decisionId === selectedDecisionId ? decisionBundleState.bundle : null;
-  const filteredSteps = useMemo(
-    () => filterSteps(steps, skipMode, flags, traceFindings, failureFindings),
-    [steps, skipMode, flags, traceFindings, failureFindings]
-  );
-  const selectedPlayerId = eventPlayerId(selectedStep);
+function Replay({ view }: { view: ReplayView }) {
+  const { run_id: id, steps, snapshots, report } = view
+  const [selection, select] = useState<Selection>({ step: steps[0], snapshot: !steps.length ? snapshots[0] : undefined })
+  const [tab, setTab] = useState<typeof tabs[number]>(/\/review\/?$/.test(location.pathname) ? 'Review' : 'Timeline')
+  const [mode, setMode] = useState<Mode>('All')
+  const panel = useRef<HTMLDivElement>(null)
+  const [queue, setQueue] = useState(view.queue)
+  const [summary, setSummary] = useState(view.summary)
+  const [reviewer, setReviewer] = useState(storedReviewer)
+  const [labeled, setLabeled] = useState(() => new Set(view.labeled_items))
+  const [adding, setAdding] = useState(false)
+  const pendingQueue = useRef<{ decision: string; id: string } | null>(null)
+  const [queueError, setQueueError] = useState('')
+  const { step, item, finding } = selection
+  const decision = item?.decision_id ?? finding?.decision_id ?? decisionId(step)
+  const actor = step?.payload?.player_id ?? step?.actor?.player_id
+  const player = finding?.player_id ?? (typeof actor === 'string' ? actor : null)
+  const name = selection.snapshot ?? checkpoint(snapshots, step)
+  const read = useCallback((key: string, signal: AbortSignal) => fetchRunSnapshot(id, key, signal), [id])
+  const snapshot = useResource(name ?? null, read)
+  const rows = useMemo(() => filterSteps(view, mode), [view, mode])
+  const { prev, next, at } = neighbors(rows, step)
+  const status = String(report.status ?? 'unverified')
+  const space = step?.payload?.space_index ?? step?.payload?.to
 
   useEffect(() => {
-    let active = true;
-    const load = async () => {
-      setStatus('Loading replay artifacts...');
-      const [
-        replayReportArtifact,
-        stateReplayReportArtifact,
-        artifactReplayReportArtifact,
-        replayDiffArtifact,
-        eventHashesArtifact,
-        replayStepsArtifact,
-        replayFlagsArtifact,
-        traceArtifact,
-        failureArtifact,
-        snapshotIndex,
-        queue,
-        labels,
-        summary,
-      ] = await Promise.all([
-        safeLoadArtifact<Record<string, unknown>>(runId, 'replay_report'),
-        safeLoadArtifact<Record<string, unknown>>(runId, 'state_replay_report'),
-        safeLoadArtifact<Record<string, unknown>>(runId, 'artifact_replay_report'),
-        safeLoadArtifact<Record<string, unknown>>(runId, 'replay_diff'),
-        safeLoadArtifact<Record<string, unknown>>(runId, 'event_hashes'),
-        safeLoadArtifact<LegacyReplayStep>(runId, 'replay_steps'),
-        safeLoadArtifact<ReplayFlag>(runId, 'replay_flags'),
-        safeLoadArtifact<TraceFinding>(runId, 'trace_findings'),
-        safeLoadArtifact<TraceFinding>(runId, 'failure_findings'),
-        fetchRunSnapshots(runId).catch(() => ({ run_id: runId, snapshots: [] })),
-        fetchReviewQueue(runId).catch(() => []),
-        fetchReviewLabels(runId).catch(() => []),
-        fetchReviewSummary(runId).catch(() => null),
-      ]);
-      if (!active) return;
-      const loadedSteps = asRows<LegacyReplayStep>(replayStepsArtifact).map(normalizeReplayStep);
-      setReplayReport(asContent<Record<string, unknown>>(replayReportArtifact));
-      setStateReplayReport(asContent<Record<string, unknown>>(stateReplayReportArtifact));
-      setArtifactReplayReport(asContent<Record<string, unknown>>(artifactReplayReportArtifact));
-      setReplayDiff(asContent<Record<string, unknown>>(replayDiffArtifact));
-      setEventHashes(asContent<Record<string, unknown>>(eventHashesArtifact));
-      setSteps(loadedSteps);
-      setFlags(asRows<ReplayFlag>(replayFlagsArtifact));
-      setTraceFindings(asRows<TraceFinding>(traceArtifact));
-      setFailureFindings(asRows<TraceFinding>(failureArtifact));
-      setSnapshots(snapshotIndex.snapshots ?? []);
-      setReviewQueue(queue);
-      setReviewLabels(labels);
-      setReviewSummary(summary);
-      setSelectedStepIndex(loadedSteps[0]?.step_index ?? 0);
-      setSelectedSnapshotName(snapshotForTurn(snapshotIndex.snapshots ?? [], loadedSteps[0]?.turn_index));
-      setStatus(loadedSteps.length ? 'Replay loaded.' : 'No replay steps found for this run.');
-    };
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [runId]);
-
-  useEffect(() => {
-    if (!selectedSnapshotName) return;
-    let active = true;
-    const snapshotName = selectedSnapshotName;
-    fetchRunSnapshot(runId, snapshotName)
-      .then((loaded) => {
-        if (active) setSnapshotState({ name: snapshotName, snapshot: loaded });
-      })
-      .catch(() => {
-        if (active) setSnapshotState({ name: snapshotName, snapshot: null });
-      });
-    return () => {
-      active = false;
-    };
-  }, [runId, selectedSnapshotName]);
-
-  useEffect(() => {
-    if (!selectedDecisionId) return;
-    let active = true;
-    const decisionId = selectedDecisionId;
-    fetchDecisionBundle(runId, decisionId)
-      .then((bundle) => {
-        if (active) setDecisionBundleState({ decisionId, bundle });
-      })
-      .catch(() => {
-        if (active) setDecisionBundleState({ decisionId, bundle: null });
-      });
-    return () => {
-      active = false;
-    };
-  }, [runId, selectedDecisionId]);
-
-  const selectStep = (stepIndex: number) => {
-    const nextStep = steps.find((step) => step.step_index === stepIndex) ?? null;
-    setSelectedStepIndex(stepIndex);
-    setSelectedSnapshotName(snapshotForTurn(snapshots, nextStep?.turn_index));
-    setSelectedReviewItem(null);
-  };
-
-  const moveWithinMode = (direction: -1 | 1) => {
-    if (!filteredSteps.length) return;
-    const current = filteredSteps.findIndex((step) => step.step_index === selectedStepIndex);
-    const currentIndex = current >= 0 ? current : 0;
-    const next = filteredSteps[Math.max(0, Math.min(filteredSteps.length - 1, currentIndex + direction))];
-    if (next) selectStep(next.step_index);
-  };
-
-  const jumpToFinding = (finding: TraceFinding) => {
-    const step = steps.find((item) => item.event_seq === finding.event_seq);
-    if (step) selectStep(step.step_index);
-    if (finding.decision_id) {
-      setSelectedReviewItem({
-        queue_item_id: `finding-${finding.finding_id ?? finding.decision_id}`,
-        run_id: runId,
-        decision_id: finding.decision_id,
-        turn_index: finding.turn_index,
-        player_id: finding.player_id,
-        model_id: finding.model_id,
-        severity: finding.severity,
-        reason_for_review: finding.finding_type,
-        suggested_labels: finding.finding_type ? [finding.finding_type] : [],
-        status: finding.human_review_status,
-      });
+    function onKey(e: KeyboardEvent) {
+      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.defaultPrevented) return
+      if (e.target instanceof Element && e.target.closest('textarea, input, select, [contenteditable], pre')) return
+      const target = e.key === 'ArrowLeft' ? prev : e.key === 'ArrowRight' ? next : undefined
+      if (target) {
+        e.preventDefault()
+        select({ step: target })
+      }
     }
-    setTab('findings');
-  };
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [prev, next])
 
-  const jumpToQueueItem = (item: ReviewQueueItem) => {
-    setSelectedReviewItem(item);
-    const step = steps.find((entry) => entry.turn_index === item.turn_index && (!item.decision_id || decisionIdFromStep(entry) === item.decision_id));
-    if (step) selectStep(step.step_index);
-    setReviewLabelsText((item.suggested_labels ?? []).join(', '));
-    setTab('review');
-  };
+  useEffect(() => {
+    if (panel.current) panel.current.scrollTop = 0
+  }, [tab, item, mode])
 
-  const saveReview = async () => {
-    const selectedLabels = reviewLabelsText
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-    const response = await saveReviewLabel(runId, {
-      queue_item_id: selectedReviewItem?.queue_item_id ?? null,
-      reviewer_id: reviewerId,
-      selected_labels: selectedLabels,
-      notes: reviewNotes,
-      confidence: null,
-      adjudication_status: 'unadjudicated',
-      gold_label: false,
-      evidence_references: selectedReviewItem ? [{ queue_item_id: selectedReviewItem.queue_item_id }] : [],
-    });
-    window.localStorage.setItem('monopolybench.reviewer_id', reviewerId);
-    setReviewLabels((current) => [response.label, ...current]);
-    setReviewSummary(response.summary);
-    setReviewNotes('');
-    setStatus('Review label saved.');
-  };
-
-  const queueSelectedDecision = async () => {
-    if (!selectedDecisionId) {
-      setStatus('No decision selected to queue.');
-      return;
+  async function enqueue() {
+    if (!decision || adding) return
+    setAdding(true)
+    setQueueError('')
+    try {
+      if (pendingQueue.current?.decision !== decision) pendingQueue.current = { decision, id: 'review-' + crypto.randomUUID() }
+      const { queue_item } = await addReviewQueueItem(id, {
+        queue_item_id: pendingQueue.current.id,
+        decision_id: decision, turn_index: step?.turn_index, player_id: player,
+        model_id: finding?.model_id, reviewer_id: reviewer, suggested_labels: ['user_selected_decision'],
+      })
+      pendingQueue.current = null
+      setQueue(current => [queue_item, ...current])
+      select(current => current === selection ? { ...selection, item: queue_item } : current)
+      setTab(current => current === 'Decision' ? 'Review' : current)
+    } catch (err) {
+      setQueueError(err instanceof Error ? err.message : 'Could not queue this decision.')
+    } finally {
+      setAdding(false)
     }
-    const response = await addReviewQueueItem(runId, {
-      decision_id: selectedDecisionId,
-      turn_index: selectedStep?.turn_index ?? null,
-      player_id: selectedPlayerId,
-      model_id: selectedReviewItem?.model_id ?? null,
-      severity: 'medium',
-      reason_for_review: 'user_selected_decision',
-      suggested_labels: ['user_selected_decision'],
-      reviewer_id: reviewerId,
-    });
-    setReviewQueue((current) => [response.queue_item, ...current]);
-    setSelectedReviewItem(response.queue_item);
-    setTab('review');
-    setStatus('Selected decision queued for human review.');
-  };
+  }
 
-  const timelineRows = filteredSteps.length ? filteredSteps : steps;
-  const activeFlagCount = flags.length;
-  const replayStatus = String(replayReport?.status ?? 'unknown');
-
-  return (
-    <div className="flex min-h-screen w-full flex-col overflow-y-auto bg-neo-bg text-black lg:h-screen lg:flex-row lg:overflow-hidden">
-      <aside className="flex w-full flex-col border-b-2 border-black bg-white lg:h-full lg:w-[22rem] lg:border-b-0 lg:border-r-2">
-        <header className="p-3 border-b-2 border-black bg-neo-bg/70">
-          <div className="flex items-center justify-between gap-2">
-            <a href="/" className="inline-flex min-h-8 items-center text-base font-black uppercase tracking-normal">
-              Monopoly<span className="text-neo-pink">Bench</span>
-            </a>
-            <NeoBadge variant={replayStatus === 'passed' ? 'success' : replayStatus === 'failed' ? 'error' : 'neutral'}>
-              {replayStatus}
-            </NeoBadge>
-          </div>
-          <div className="mt-2 text-[10px] font-mono text-gray-500 break-all">{runId}</div>
-          <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-            <Metric label="Steps" value={steps.length} />
-            <Metric label="Flags" value={activeFlagCount} />
-            <Metric label="Labels" value={reviewSummary?.label_count ?? reviewLabels.length} />
-          </div>
-        </header>
-
-        <section className="p-3 border-b border-black/10">
-          <div className="text-[10px] font-black uppercase mb-2">Skip Mode</div>
-          <div className="grid grid-cols-2 gap-1.5">
-            {skipModes.map((mode) => (
-              <button
-                key={mode.id}
-                type="button"
-                onClick={() => setSkipMode(mode.id)}
-                className={cn(
-                  'min-h-8 px-2 py-1.5 border border-black/20 rounded-[2px] text-[9px] font-black uppercase',
-                  skipMode === mode.id ? 'bg-black text-white' : 'bg-white hover:bg-neo-bg'
-                )}
-              >
-                {mode.label}
-              </button>
-            ))}
-          </div>
-          <div className="mt-2 flex gap-2">
-            <button type="button" onClick={() => moveWithinMode(-1)} className="brutal-btn text-[10px] px-3 py-1 flex-1">
-              Prev
-            </button>
-            <button type="button" onClick={() => moveWithinMode(1)} className="brutal-btn text-[10px] px-3 py-1 flex-1">
-              Next
-            </button>
-          </div>
-        </section>
-
-        <section className="p-3 border-b border-black/10">
-          <div className="text-[10px] font-black uppercase mb-2">Snapshot</div>
-          <select
-            value={selectedSnapshotName ?? ''}
-            onChange={(event) => setSelectedSnapshotName(event.target.value || null)}
-            className="w-full border border-black/25 rounded-[2px] px-2 py-1.5 text-[11px] font-mono bg-white"
-          >
-            {snapshots.map((item) => (
-              <option key={item.name} value={item.name}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        </section>
-
-        <section className="flex-1 min-h-0 overflow-y-auto brutal-scroll p-3">
-          <div className="text-[10px] font-black uppercase mb-2">Players</div>
-          <div className="space-y-2">
-            {(snapshot?.players ?? []).map((player) => (
-              <div key={player.player_id} className="border border-black/15 rounded-[2px] bg-white p-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="w-3 h-3 rounded-[2px] border border-black shrink-0" style={{ backgroundColor: getPlayerColor(player.player_id) }} />
-                    <span className="text-[11px] font-black uppercase truncate">{player.name}</span>
-                  </div>
-                  {player.bankrupt ? <NeoBadge variant="error">Out</NeoBadge> : null}
-                </div>
-                <div className="mt-1 grid grid-cols-3 gap-1 text-[10px] font-mono">
-                  <span>{compactMoney(player.cash)}</span>
-                  <span>Pos {player.position}</span>
-                  <span>{player.in_jail ? 'Jail' : 'Active'}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      </aside>
-
-      <main className="relative flex min-h-[32rem] min-w-0 flex-1 items-center justify-start overflow-x-auto bg-neo-bg p-3 brutal-scroll lg:h-full lg:justify-center lg:overflow-hidden lg:p-4">
-        <Board
-          spaces={snapshot?.board ?? []}
-          players={snapshot?.players ?? []}
-          activePlayerId={selectedPlayerId ?? (snapshot?.phase === 'GAME_OVER' ? null : snapshot?.active_player_id ?? null)}
-          highlightState={{ eventHighlight: selectedStep?.payload?.space_index && typeof selectedStep.payload.space_index === 'number' ? [selectedStep.payload.space_index] : null }}
-          className="aspect-square w-full min-w-[34rem] max-w-[min(100%,calc(100vh-2rem))] lg:min-w-0"
-          centerContent={
-            <div className="z-10 rotate-[-6deg] text-center">
-              <div className="text-4xl font-black uppercase leading-none tracking-normal">Replay</div>
-              <div className="mt-2 text-[11px] font-mono uppercase tracking-wide">
-                Step {selectedStep?.step_index ?? 0} / {steps.length}
-              </div>
-            </div>
-          }
-        />
-      </main>
-
-      <aside className="flex w-full flex-col border-t-2 border-black bg-white lg:h-full lg:w-[27rem] lg:border-l-2 lg:border-t-0">
-        <header className="px-3 py-2 border-b-2 border-black bg-neo-bg/70">
-          <div className="flex items-center gap-1.5">
-            {(['timeline', 'findings', 'review', 'decision', 'diff'] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() => setTab(item)}
-                className={cn(
-                  'min-h-8 px-2.5 py-1 border border-black/25 rounded-[2px] text-[9px] font-black uppercase',
-                  tab === item ? 'bg-black text-white' : 'bg-white'
-                )}
-              >
-                {item}
-              </button>
-            ))}
-          </div>
-          <div className="mt-2 text-[10px] font-mono text-gray-500">{status}</div>
-          <div className="mt-2">
-            <button
-              type="button"
-              onClick={queueSelectedDecision}
-              className="brutal-btn text-[10px] px-3 py-1 w-full"
-              disabled={!selectedDecisionId}
-            >
-              Queue Selected Decision
-            </button>
-          </div>
-        </header>
-
-        <div className="flex-1 min-h-0 overflow-y-auto brutal-scroll p-3">
-          {tab === 'timeline' ? (
-            <TimelinePanel rows={timelineRows} selectedStepIndex={selectedStepIndex} onSelect={selectStep} />
-          ) : null}
-          {tab === 'findings' ? (
-            <FindingsPanel trace={traceFindings} failures={failureFindings} onJump={jumpToFinding} />
-          ) : null}
-          {tab === 'review' ? (
-            <ReviewPanel
-              queue={reviewQueue}
-              labels={reviewLabels}
-              summary={reviewSummary}
-              selected={selectedReviewItem}
-              reviewerId={reviewerId}
-              labelsText={reviewLabelsText}
-              notes={reviewNotes}
-              onSelect={jumpToQueueItem}
-              onReviewerId={setReviewerId}
-              onLabelsText={setReviewLabelsText}
-              onNotes={setReviewNotes}
-              onSave={saveReview}
-            />
-          ) : null}
-          {tab === 'decision' ? (
-            <DecisionPanel step={selectedStep} bundle={decisionBundle} snapshot={snapshot} />
-          ) : null}
-          {tab === 'diff' ? (
-            <DiffPanel
-              replayReport={replayReport}
-              stateReplayReport={stateReplayReport}
-              artifactReplayReport={artifactReplayReport}
-              replayDiff={replayDiff}
-              eventHashes={eventHashes}
-            />
-          ) : null}
-        </div>
-      </aside>
+  const replayLabel = (
+    <div className="max-w-[90%] -rotate-6 text-center">
+      <div className="font-mono text-xs font-bold uppercase tracking-widest">Turn {step?.turn_index ?? '–'}</div>
+      <h1 className="my-1 text-[clamp(1.8rem,4.5vw,4.5rem)] leading-none font-black uppercase">Replay</h1>
+      <div className="inline-block border-2 border-black bg-neo-yellow px-3 py-1 text-[11px] font-black uppercase shadow-neo-sm">
+        {step ? 'Step #' + step.step_index : 'No event'}
+      </div>
     </div>
-  );
-};
-
-const Metric = ({ label, value }: { label: string; value: number }) => (
-  <div className="border border-black/15 bg-white rounded-[2px] px-2 py-1">
-    <div className="text-[8px] uppercase font-bold text-gray-500">{label}</div>
-    <div className="text-sm font-mono font-black">{value}</div>
-  </div>
-);
-
-const TimelinePanel = ({
-  rows,
-  selectedStepIndex,
-  onSelect,
-}: {
-  rows: ReplayStep[];
-  selectedStepIndex: number;
-  onSelect: (stepIndex: number) => void;
-}) => (
-  <div className="space-y-2">
-    {rows.map((step) => (
-      <button
-        key={`${step.step_index}-${step.event_id ?? step.event_type}`}
-        type="button"
-        onClick={() => onSelect(step.step_index)}
-        className={cn(
-          'w-full text-left border rounded-[2px] p-2 bg-white',
-          step.step_index === selectedStepIndex ? 'border-black bg-neo-yellow/20' : 'border-black/15 hover:border-black/40'
-        )}
-      >
+  )
+  return (
+    <main className="grid min-h-dvh min-w-0 bg-neo-bg text-xs lg:h-dvh lg:grid-cols-[clamp(14rem,19vw,20rem)_1fr_clamp(23rem,31vw,32rem)] lg:grid-rows-[auto_minmax(0,1fr)]">
+      <header className="min-w-0 border-b-2 border-black bg-white p-3 lg:border-r-2 lg:p-4">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] font-black uppercase">{step.event_type}</span>
-          <span className="text-[9px] font-mono text-gray-500">#{step.step_index}</span>
+          <a href="/" className="text-base font-black uppercase">Monopoly<span className="text-neo-pink">Bench</span></a>
+          <NeoBadge variant={status === 'passed' ? 'success' : status === 'failed' ? 'error' : 'neutral'}>{status}</NeoBadge>
         </div>
-        <div className="mt-1 text-[10px] font-mono text-gray-500">turn {step.turn_index ?? '-'}</div>
-      </button>
-    ))}
-  </div>
-);
+        <a href={'/runs/' + encodeURIComponent(id)} className="mt-1 block truncate font-mono text-[11px] text-gray-600 underline" title={id}>{id}</a>
+        <div className="mt-3 grid grid-cols-3 gap-1 text-center">
+          <Metric label="Steps" value={steps.length} /><Metric label="Flags" value={view.flagged_steps.length} /><Metric label="Labels" value={summary.label_count} />
+        </div>
+      </header>
 
-const FindingsPanel = ({
-  trace,
-  failures,
-  onJump,
-}: {
-  trace: TraceFinding[];
-  failures: TraceFinding[];
-  onJump: (finding: TraceFinding) => void;
-}) => {
-  const rows = [...failures.map((finding) => ({ ...finding, kind: 'failure' })), ...trace.map((finding) => ({ ...finding, kind: 'trace' }))];
-  return (
-    <div className="space-y-2">
-      {rows.length === 0 ? <div className="text-sm text-gray-500">No trace or failure findings.</div> : null}
-      {rows.map((finding, index) => (
-        <button
-          key={`${finding.finding_id ?? index}`}
-          type="button"
-          onClick={() => onJump(finding)}
-          className="w-full text-left border border-black/15 rounded-[2px] bg-white p-2 hover:border-black/40"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] font-black uppercase">{finding.finding_type ?? 'finding'}</span>
-            <NeoBadge variant={severityVariant(finding.severity)}>{finding.kind ?? 'trace'}</NeoBadge>
+      <section className="flex min-w-0 items-center justify-center p-1 sm:p-3 lg:col-start-2 lg:row-span-2 lg:row-start-1">
+        {snapshot.data ? (
+          <Board
+            className="aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] p-2 sm:p-3"
+            label={'Saved board ' + name} centerContent={replayLabel}
+            spaces={snapshot.data.board} players={snapshot.data.players}
+            activePlayerId={snapshot.data.active_player_id} phase={snapshot.data.phase}
+            highlightState={{ eventHighlight: typeof space === 'number' && !selection.snapshot ? [space] : null }}
+          />
+        ) : (
+          <div className="grid aspect-square w-full max-w-[min(100%,calc(100dvh-2rem))] place-items-center">
+            {name ? <LoadState {...snapshot} label="checkpoint" /> : <p>No saved checkpoint for this event.</p>}
           </div>
-          <div className="mt-1 text-[10px] font-mono text-gray-500">
-            turn {finding.turn_index ?? '-'} / seq {finding.event_seq ?? '-'}
-          </div>
-        </button>
-      ))}
-    </div>
-  );
-};
+        )}
+      </section>
 
-const ReviewPanel = ({
-  queue,
-  labels,
-  summary,
-  selected,
-  reviewerId,
-  labelsText,
-  notes,
-  onSelect,
-  onReviewerId,
-  onLabelsText,
-  onNotes,
-  onSave,
-}: {
-  queue: ReviewQueueItem[];
-  labels: ReviewLabel[];
-  summary: ReviewSummary | null;
-  selected: ReviewQueueItem | null;
-  reviewerId: string;
-  labelsText: string;
-  notes: string;
-  onSelect: (item: ReviewQueueItem) => void;
-  onReviewerId: (value: string) => void;
-  onLabelsText: (value: string) => void;
-  onNotes: (value: string) => void;
-  onSave: () => void;
-}) => (
-  <div className="space-y-3">
-    <div className="grid grid-cols-3 gap-2">
-      <Metric label="Queue" value={queue.length} />
-      <Metric label="Labels" value={summary?.label_count ?? labels.length} />
-      <Metric label="Gold" value={summary?.gold_label_count ?? 0} />
-    </div>
-    <div className="border border-black/15 rounded-[2px] bg-white p-2">
-      <div className="text-[10px] font-black uppercase mb-2">Reviewer</div>
-      <input
-        value={reviewerId}
-        onChange={(event) => onReviewerId(event.target.value)}
-        className="w-full border border-black/25 rounded-[2px] px-2 py-1 text-[11px] font-mono"
-      />
-    </div>
-    <div className="space-y-2">
-      {queue.map((item) => (
-        <button
-          key={item.queue_item_id}
-          type="button"
-          onClick={() => onSelect(item)}
-          className={cn(
-            'w-full text-left border rounded-[2px] p-2 bg-white',
-            selected?.queue_item_id === item.queue_item_id ? 'border-black bg-neo-yellow/20' : 'border-black/15'
+      <section className="min-w-0 border-black bg-white lg:col-start-1 lg:row-start-2 lg:overflow-y-auto lg:border-r-2 brutal-scroll">
+        <div className="space-y-2 p-3 lg:p-4">
+          <div className="flex items-center justify-between">
+            <h2 className={heading}>Step through</h2>
+            <span className="font-mono text-[11px]">{rows.length.toLocaleString('en-US')} events</span>
+          </div>
+          <div className="grid grid-cols-4 gap-1 lg:grid-cols-2">
+            {modes.map(m => <button key={m} className={toggle} aria-pressed={m === mode} onClick={() => setMode(m)}>{m}</button>)}
+          </div>
+          <div className="grid grid-cols-2 gap-2 pb-1">
+            <button className={button} disabled={!prev} aria-keyshortcuts="ArrowLeft" onClick={() => select({ step: prev })}>Prev</button>
+            <button className={cn(button, 'brutal-btn-primary')} disabled={!next} aria-keyshortcuts="ArrowRight" onClick={() => select({ step: next })}>Next</button>
+          </div>
+          {steps.length > 0 && (
+            <form className="flex items-center gap-2" onSubmit={e => {
+              e.preventDefault()
+              const input = e.currentTarget.elements.namedItem('step') as HTMLInputElement
+              const target = steps.find(s => s.step_index === input.valueAsNumber)
+              if (target) {
+                setMode('All')
+                select({ step: target })
+                setTab('Timeline')
+              } else {
+                input.setCustomValidity('There is no recorded event at that step.')
+                input.reportValidity()
+              }
+            }}>
+              <label className={cn(heading, 'shrink-0')} htmlFor="step">Step #</label>
+              <input key={step?.step_index} className={cn(field, 'min-w-0')} type="number" id="step" name="step"
+                min={steps[0].step_index} max={steps.at(-1)?.step_index} required defaultValue={step?.step_index}
+                onInput={e => e.currentTarget.setCustomValidity('')} />
+              <button className={cn(toggle, 'px-3')}>Jump</button>
+            </form>
           )}
-        >
-          <div className="text-[10px] font-black uppercase">{item.reason_for_review ?? item.queue_item_id}</div>
-          <div className="text-[10px] font-mono text-gray-500">turn {item.turn_index ?? '-'} / {item.status ?? 'unreviewed'}</div>
-        </button>
+          <label className={cn(heading, 'block')}>
+            {selection.snapshot ? 'Manual checkpoint' : step?.checkpoint ? 'Linked checkpoint' : 'Turn checkpoint'}
+            <select className={cn(field, 'mt-1')} value={name ?? ''} disabled={!snapshots.length}
+              onChange={e => select({ ...selection, snapshot: e.target.value || undefined })}>
+              {!name && <option value="">No checkpoint</option>}
+              <SnapshotOptions names={snapshots} />
+            </select>
+          </label>
+          {selection.snapshot && step && <button className="underline" onClick={() => select({ ...selection, snapshot: undefined })}>Follow selected step</button>}
+        </div>
+        <Seats snapshot={snapshot.data} />
+      </section>
+
+      <section className="flex min-h-0 min-w-0 flex-col border-t-2 border-black bg-white lg:col-start-3 lg:row-span-2 lg:row-start-1 lg:border-t-0 lg:border-l-2">
+        <header className="border-b-2 border-black bg-neo-bg p-3">
+          <div className="mb-2 flex items-center justify-between gap-2" aria-live="polite">
+            <b className="break-words">{step?.event_type.replaceAll('_', ' ') ?? 'No replay step'}</b>
+            <span className="shrink-0 font-mono">#{step?.step_index ?? '–'}</span>
+          </div>
+          <div className="grid grid-cols-[1.1fr_1.1fr_1fr_1.1fr_.7fr] gap-1">
+            {tabs.map(t => <button key={t} className={cn(toggle, 'bg-white')} aria-pressed={tab === t} onClick={() => setTab(t)}>{t}</button>)}
+          </div>
+          {queueError && <p role="alert" className="mt-2">{queueError}</p>}
+        </header>
+        <div ref={panel} className="min-h-0 flex-1 p-3 [overflow-wrap:anywhere] lg:overflow-y-auto brutal-scroll">
+          {tab === 'Timeline' && (
+            <Page key={mode} rows={rows} anchor={Math.min(at, rows.length - 1)} empty="No events match this filter.">
+              {s => <button className={row} aria-pressed={s === step} onClick={() => select({ step: s })}>
+                <span><b>{s.event_type.replaceAll('_', ' ')}</b><span className="block font-mono text-[11px] text-gray-600">Turn {s.turn_index ?? '–'} · {s.actor?.player_id ?? 'engine'}</span></span>
+                <span className="font-mono">#{s.step_index}</span>
+              </button>}
+            </Page>
+          )}
+          {tab === 'Findings' && (
+            <Page rows={[...view.failures, ...view.trace]} empty="No trace or failure findings.">
+              {f => <button className={row} aria-pressed={f === finding} onClick={() => select(locate({ ...view, queue }, f))}>
+                <span><b className="uppercase">{f.finding_type?.replaceAll('_', ' ') ?? 'Finding'}</b>
+                  <span className="my-1 block">{f.summary}</span>
+                  <span className="font-mono text-[11px]">Turn {f.turn_index ?? '–'} · Seq {f.event_seq ?? f.event_seq_start ?? '–'}</span>
+                </span>
+                <NeoBadge variant={['high', 'critical', 'error'].includes(f.severity ?? '') ? 'error' : 'neutral'}>
+                  {view.failures.includes(f) ? 'Failure' : 'Trace'}
+                </NeoBadge>
+              </button>}
+            </Page>
+          )}
+          <div hidden={tab !== 'Review'}>
+            {readOnlyCloud ? <p className="mb-3 font-bold">Read-only archive</p> : (
+              <LabelForm key={item?.queue_item_id ?? 'run'} id={id} reviewer={reviewer} setReviewer={setReviewer}
+                item={item} onSaved={result => {
+                  setSummary(current => result.label_count >= current.label_count ? result : current)
+                  if (item) setLabeled(current => new Set(current).add(item.queue_item_id))
+                }} />
+            )}
+            {tab === 'Review' && <>
+              <h2 className={cn(heading, 'my-2')}>Queue ({queue.length}) · {summary.gold_label_count ?? 0} gold labels</h2>
+              <Page rows={queue} empty="No queued reviews." anchor={item ? queue.indexOf(item) : 0}>
+                {q => <button className={row} aria-pressed={q === item} onClick={() => select(locate(view, q))}>
+                  <span><b className="uppercase">{q.reason_for_review?.replaceAll('_', ' ') ?? q.queue_item_id}</b>
+                    <span className="block font-mono text-[11px]">Turn {q.turn_index ?? '–'} · {q.player_id ?? '–'} · {labeled.has(q.queue_item_id) ? 'labeled' : q.status ?? 'unreviewed'}</span>
+                  </span>
+                  <span className="font-mono text-[11px]">{q.queue_item_id}</span>
+                </button>}
+              </Page>
+            </>}
+          </div>
+          {tab === 'Decision' && <div className="space-y-3">
+            {decision && !readOnlyCloud && <button className={cn(button, 'w-full')} onClick={enqueue} disabled={adding}>
+              {adding ? 'Adding…' : 'Queue selected decision'}
+            </button>}
+            <p className="font-bold">{snapshot.data?.players.find(p => p.player_id === player)?.name ?? player ?? 'System'}</p>
+            {step && <Json title="Selected event" data={step} />}
+            {decision ? <Decision id={id} decision={decision} /> : <p>No decision linked to this event.</p>}
+          </div>}
+          {tab === 'Diff' && <Diff view={view} />}
+        </div>
+      </section>
+    </main>
+  )
+}
+
+const SnapshotOptions = memo(({ names }: { names: string[] }) => (
+  <>{names.map(name => <option key={name}>{name}</option>)}</>
+))
+
+function Seats({ snapshot }: { snapshot?: StateSnapshot }) {
+  return (
+    <div className="grid grid-cols-2 gap-2 px-3 pb-3 lg:grid-cols-1 lg:px-4">
+      {snapshot?.players.map(p => (
+        <section key={p.player_id} className="min-w-0 rounded-[2px] border border-black/20 p-2.5">
+          <div className="flex items-center gap-2">
+            <span className="size-3 shrink-0 rounded-[2px] border border-black" style={{ background: getPlayerColor(p.player_id) }} />
+            <b className="truncate uppercase" title={p.name}>{p.name}</b>
+          </div>
+          <div className="mt-1 flex flex-wrap justify-between gap-1 font-mono text-[11px]">
+            <b>${p.cash.toLocaleString('en-US')}</b><span>Pos {p.position}</span>
+            <span>{p.bankrupt ? 'Out' : p.in_jail ? 'In jail' : 'Active'}</span>
+          </div>
+        </section>
       ))}
-      {queue.length === 0 ? <div className="text-sm text-gray-500">No queued review items.</div> : null}
     </div>
-    <div className="border border-black/15 rounded-[2px] bg-white p-2 space-y-2">
-      <div className="text-[10px] font-black uppercase">Label Selected Item</div>
-      <input
-        value={labelsText}
-        onChange={(event) => onLabelsText(event.target.value)}
-        placeholder="comma,separated,labels"
-        className="w-full border border-black/25 rounded-[2px] px-2 py-1 text-[11px] font-mono"
-      />
-      <textarea
-        value={notes}
-        onChange={(event) => onNotes(event.target.value)}
-        placeholder="review notes"
-        className="w-full min-h-24 border border-black/25 rounded-[2px] px-2 py-1 text-[11px] font-mono"
-      />
-      <button type="button" onClick={onSave} className="brutal-btn brutal-btn-primary text-[10px] px-3 py-1">
-        Save Label
-      </button>
-    </div>
-  </div>
-);
+  )
+}
 
-const DecisionPanel = ({
-  step,
-  bundle,
-  snapshot,
-}: {
-  step: ReplayStep | null;
-  bundle: DecisionBundle | null;
-  snapshot: StateSnapshot | null;
-}) => {
-  const privateThought = step?.event_type === 'LLM_PRIVATE_THOUGHT' ? step.payload?.thought : null;
-  const publicMessage = step?.event_type === 'LLM_PUBLIC_MESSAGE' ? step.payload?.message : null;
+function Page<T>({ rows, anchor = 0, empty, children }: {
+  rows: T[]; anchor?: number; empty: string; children: (value: T) => ReactNode
+}) {
+  const size = 30
+  const [jump, setJump] = useState<{ anchor: number; start: number }>()
+  const list = useRef<HTMLDivElement>(null)
+  const start = jump?.anchor === anchor ? jump.start : Math.floor(Math.max(0, anchor) / size) * size
+  useEffect(() => {
+    const parent = list.current?.parentElement
+    if (parent && parent.scrollHeight > parent.clientHeight) {
+      parent.scrollTop = 0
+    }
+  }, [start])
+  useEffect(() => {
+    const parent = list.current?.parentElement
+    const active = list.current?.querySelector('[aria-pressed="true"]')
+    if (!parent || !active || parent.scrollHeight <= parent.clientHeight) return
+    const { top, bottom } = active.getBoundingClientRect()
+    const box = parent.getBoundingClientRect()
+    if (top < box.top + 48) parent.scrollBy(0, top - box.top - 48)
+    if (bottom > box.bottom) parent.scrollBy(0, bottom - box.bottom + 6)
+  }, [anchor])
+  if (!rows.length) return <p className="text-gray-600">{empty}</p>
+  return (
+    <div ref={list} className="space-y-1.5">
+      {rows.length > size && (
+        <div className="sticky -top-3 z-10 flex items-center justify-between bg-white py-1">
+          <button className={toggle + ' px-2 disabled:opacity-50'} disabled={!start} onClick={() => setJump({ anchor, start: start - size })}>Earlier</button>
+          <span className="font-mono text-[11px]">{start + 1}–{Math.min(start + size, rows.length)} of {rows.length}</span>
+          <button className={toggle + ' px-2 disabled:opacity-50'} disabled={start + size >= rows.length} onClick={() => setJump({ anchor, start: start + size })}>Later</button>
+        </div>
+      )}
+      {rows.slice(start, start + size).map((entry, i) => <div key={start + i}>{children(entry)}</div>)}
+    </div>
+  )
+}
+
+function LabelForm({ id, item, reviewer, setReviewer, onSaved }: {
+  id: string; item?: ReviewQueueItem; reviewer: string
+  setReviewer: (id: string) => void; onSaved: (summary: ReviewSummary) => void
+}) {
+  const [labels, setLabels] = useState(item?.suggested_labels?.join(', ') ?? '')
+  const [notes, setNotes] = useState('')
+  const receipt = useRef<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [message, setMessage] = useState('')
+  const selected = [...new Set(labels.split(',').map(v => v.trim()).filter(Boolean))]
+  async function save() {
+    if (saving || !selected.length) return
+    setSaving(true)
+    setMessage('')
+    try {
+      receipt.current ??= 'review_label_' + crypto.randomUUID()
+      const { summary } = await saveReviewLabel(id, {
+        label_id: receipt.current,
+        reviewer_id: reviewer.trim(), queue_item_id: item?.queue_item_id,
+        selected_labels: selected, notes, evidence_references: item ? [{ queue_item_id: item.queue_item_id }] : [],
+      })
+      receipt.current = null
+      onSaved(summary)
+      try { localStorage.setItem(reviewerKey, reviewer.trim()) } catch { /* Storage is optional. */ }
+      setNotes('')
+      setLabels('')
+      setMessage('Review label saved.')
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Could not save. Check the run before retrying.')
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <details open={Boolean(item)} className="rounded-[2px] border border-black bg-neo-bg p-3">
+      <summary className="cursor-pointer font-black uppercase">{item ? 'Label ' + item.queue_item_id + ' · Turn ' + (item.turn_index ?? '–') : 'Label the whole run'}</summary>
+      <form className="mt-3 space-y-2" onChange={() => { receipt.current = null; setMessage('') }}
+        onSubmit={e => { e.preventDefault(); void save() }}>
+        <fieldset disabled={saving} className="space-y-2">
+          <label className={cn(heading, 'block')}>Reviewer<input className={field} value={reviewer} required onChange={e => setReviewer(e.target.value)} /></label>
+          <label className={cn(heading, 'block')}>Labels, separated by commas<input className={field} value={labels} required onChange={e => setLabels(e.target.value)} /></label>
+          <label className={cn(heading, 'block')}>Review notes<textarea className={field} rows={2} value={notes} onChange={e => setNotes(e.target.value)} /></label>
+          <button className={cn(button, 'brutal-btn-primary')} disabled={!selected.length || !reviewer.trim()}>{saving ? 'Saving…' : 'Save label'}</button>
+        </fieldset>
+        {message && <p role="status" className="font-bold">{message}</p>}
+      </form>
+    </details>
+  )
+}
+
+function Decision({ id, decision }: { id: string; decision: string }) {
+  const { bundle, error, refresh, loading } = useDecisionBundle(id, decision)
+  return bundle ? <Json title="Decision bundle" data={bundle} />
+    : <LoadState error={error} retry={refresh} loading={loading} label="decision" />
+}
+
+function Diff({ view }: { view: ReplayView }) {
+  const result = useResource(view.run_id, fetchDiff)
+  if (!result.data) return <LoadState {...result} label="replay reports" />
+  const { state, artifacts, diff, hashes } = result.data
   return (
     <div className="space-y-3">
-      <div className="border border-black/15 rounded-[2px] bg-white p-2">
-        <div className="text-[10px] font-black uppercase mb-1">Selected Event</div>
-        <div className="text-[11px] font-mono whitespace-pre-wrap">{formatJson(step)}</div>
+      <div className="grid grid-cols-3 gap-1 text-center">
+        <Metric label="Aggregate" value={view.report.status} />
+        <Metric label="State" value={state?.status ?? view.report.state_status} />
+        <Metric label="Artifact" value={artifacts?.status ?? view.report.artifact_status} />
       </div>
-      <div className="border border-black/15 rounded-[2px] bg-white p-2">
-        <div className="text-[10px] font-black uppercase mb-1">Public / Private Text</div>
-        <div className="text-[11px] leading-snug">
-          <div><span className="font-black uppercase">Player:</span> {playerName(snapshot, eventPlayerId(step))}</div>
-          <div className="mt-2"><span className="font-black uppercase">Public:</span> {typeof publicMessage === 'string' ? publicMessage : '-'}</div>
-          <div className="mt-2"><span className="font-black uppercase">Private:</span> {typeof privateThought === 'string' ? privateThought : '-'}</div>
-        </div>
-      </div>
-      <div className="border border-black/15 rounded-[2px] bg-white p-2">
-        <div className="text-[10px] font-black uppercase mb-1">Decision Bundle</div>
-        <div className="text-[11px] font-mono whitespace-pre-wrap">{bundle ? formatJson(bundle) : 'No decision artifact for this event.'}</div>
-      </div>
+      <Json title="Replay diff" data={diff} />
+      <Json title="State replay report" data={state} />
+      <Json title="Artifact replay report" data={artifacts} />
+      <Json title="Aggregate replay report" data={view.report} />
+      <Json title="Event hashes" data={hashes} />
     </div>
-  );
-};
+  )
+}
 
-const DiffPanel = ({
-  replayReport,
-  stateReplayReport,
-  artifactReplayReport,
-  replayDiff,
-  eventHashes,
-}: {
-  replayReport: Record<string, unknown> | null;
-  stateReplayReport: Record<string, unknown> | null;
-  artifactReplayReport: Record<string, unknown> | null;
-  replayDiff: Record<string, unknown> | null;
-  eventHashes: Record<string, unknown> | null;
-}) => {
-  const aggregateStatus = statusValue(replayReport);
-  const stateStatus = statusValue(stateReplayReport) || stringValue(replayReport?.state_status);
-  const artifactStatus = statusValue(artifactReplayReport) || stringValue(replayReport?.artifact_status);
+function Json({ title, data }: { title: string; data: unknown }) {
   return (
-    <div className="space-y-3">
-      <div className="border border-black/15 rounded-[2px] bg-white p-2">
-        <div className="text-[10px] font-black uppercase mb-1">Replay Status</div>
-        <div className="grid grid-cols-3 gap-2">
-          <TextMetric label="Aggregate" value={aggregateStatus || 'missing'} />
-          <TextMetric label="State" value={stateStatus || 'missing'} />
-          <TextMetric label="Artifact" value={artifactStatus || 'missing'} />
-        </div>
-      </div>
-      <div className="border border-black/15 rounded-[2px] bg-white p-2">
-        <div className="text-[10px] font-black uppercase mb-1">Replay Diff</div>
-        <div className="grid grid-cols-3 gap-2 mb-2">
-          <TextMetric label="Status" value={typeof replayDiff?.status === 'string' ? replayDiff.status : 'missing'} />
-          <Metric label="Mismatch" value={typeof replayDiff?.first_mismatch_index === 'number' ? replayDiff.first_mismatch_index : 0} />
-          <Metric label="Errors" value={Array.isArray(replayDiff?.errors) ? replayDiff.errors.length : 0} />
-        </div>
-        <pre className="text-[11px] font-mono whitespace-pre-wrap bg-black text-white p-3 rounded-[2px] max-h-64 overflow-auto brutal-scroll">
-          {formatJson(replayDiff ?? { status: 'missing_replay_diff' })}
-        </pre>
-      </div>
-      <ReplayJsonPanel title="State Replay Report" payload={stateReplayReport ?? { status: 'missing_state_replay_report' }} />
-      <ReplayJsonPanel
-        title="Artifact Replay Report"
-        payload={artifactReplayReport ?? { status: 'missing_artifact_replay_report' }}
-      />
-      <ReplayJsonPanel title="Aggregate Replay Report" payload={replayReport ?? { status: 'missing_replay_report' }} />
-      <ReplayJsonPanel title="Event Hashes" payload={eventHashes ?? { status: 'missing_event_hashes' }} />
-    </div>
-  );
-};
+    <section>
+      <h2 className={cn(heading, 'mb-1')}>{title}</h2>
+      <pre tabIndex={0} className="max-h-64 overflow-auto rounded-[2px] bg-neo-black p-3 font-mono text-[11px] whitespace-pre-wrap text-white brutal-scroll">
+        {JSON.stringify(data, null, 2) ?? 'Missing artifact'}
+      </pre>
+    </section>
+  )
+}
 
-const ReplayJsonPanel = ({ title, payload }: { title: string; payload: Record<string, unknown> }) => (
-  <div className="border border-black/15 rounded-[2px] bg-white p-2">
-    <div className="text-[10px] font-black uppercase mb-1">{title}</div>
-    <pre className="text-[11px] font-mono whitespace-pre-wrap bg-black text-white p-3 rounded-[2px] max-h-56 overflow-auto brutal-scroll">
-      {formatJson(payload)}
-    </pre>
+function Metric({ label, value }: { label: string; value: unknown }) {
+  return <div className="rounded-[2px] border border-black/20 p-1">
+    <div className={heading}>{label}</div>
+    <b className="font-mono text-sm">{typeof value === 'number' ? value.toLocaleString('en-US') : String(value ?? 'missing')}</b>
   </div>
-);
-
-const statusValue = (payload: Record<string, unknown> | null): string | null => stringValue(payload?.status);
-
-const stringValue = (value: unknown): string | null => (typeof value === 'string' ? value : null);
-
-const TextMetric = ({ label, value }: { label: string; value: string }) => (
-  <div className="border border-black/15 bg-white rounded-[2px] px-2 py-1">
-    <div className="text-[8px] uppercase font-bold text-gray-500">{label}</div>
-    <div className="text-sm font-mono font-black truncate">{value}</div>
-  </div>
-);
+}

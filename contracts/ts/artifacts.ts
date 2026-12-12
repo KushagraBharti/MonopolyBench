@@ -186,6 +186,7 @@ export interface TraceFinding {
 
 export interface ReviewQueueItem {
   queue_item_id: string;
+  origin?: string;
   run_id?: string;
   batch_id?: string | null;
   decision_id?: string | null;

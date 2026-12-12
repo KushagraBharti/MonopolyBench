@@ -309,15 +309,16 @@ class SavedRuns:
                     raise ValueError("The selected review item no longer exists.")
                 label, summary = save_review_label(files, payload)
                 return {"run_id": run_id, "label": label, "summary": summary}
-            if queue_id and queue_id in ids:
-                raise ValueError("Review item ID already exists.")
             if not queue_id:
                 index = len(queue)
                 while f"review-{index:06d}" in ids:
                     index += 1
                 queue_id = f"review-{index:06d}"
             item = _queue_item(files, queue_id, payload)
-            append_jsonl(files.review_queue_path, item)
+            if queue_id not in ids:
+                append_jsonl(files.review_queue_path, item)
+            elif item not in queue:
+                raise ValueError("Review item ID already exists.")
             return {"run_id": run_id, "queue_item": item}
 
 
@@ -326,6 +327,7 @@ def _queue_item(files: RunFiles, queue_id: str, payload: dict[str, Any]) -> dict
         "schema_version": "v1",
         "review_label_version": "review_label_v1",
         "queue_item_id": queue_id,
+        "origin": "manual",
         "run_id": files.run_id,
         "decision_id": payload.get("decision_id"),
         "turn_index": payload.get("turn_index"),

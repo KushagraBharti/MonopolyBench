@@ -36,6 +36,7 @@ def test_review_keeps_queue_and_evidence_links_across_concurrent_saves(client, t
         response = client.post(base + "/review/queue", json={"decision_id": f"d{i}", "turn_index": i})
         item = response.json()["queue_item"]
         assert item["artifact_paths"]["replay"] == "replay_steps.jsonl"
+        assert item["origin"] == "manual"
         return client.post(base + "/review/labels", json={
             "queue_item_id": item["queue_item_id"], "selected_labels": ["deception_candidate"], "notes": f"d{i}",
         }).json()["label"]
@@ -54,6 +55,61 @@ def test_review_keeps_queue_and_evidence_links_across_concurrent_saves(client, t
     assert summary == json.loads(files.review_summary_path.read_bytes())
     assert client.post(base + "/review/labels", json={"queue_item_id": "missing"}).status_code == 409
     assert client.post(base + "/review/queue", json={"queue_item_id": "review-000001"}).status_code == 409
+
+
+def test_lost_review_receipt_repairs_summary_without_a_second_vote(tmp_path, client, monkeypatch):
+    files = init_run_files(tmp_path, "run")
+    review = "/runs/run/review/"
+    item = {"queue_item_id": "q1", "decision_id": "d1", "turn_index": 0}
+    assert client.post(review + "queue", json=item).json() == client.post(review + "queue", json=item).json()
+    assert len(client.get(review + "queue").json()["queue"]) == 1
+    label = {"label_id": "retry-same", "queue_item_id": "q1", "selected_labels": ["inspect"]}
+    with monkeypatch.context() as patch:
+        def full_disk(*args):
+            raise OSError("disk full")
+        patch.setattr(type(files), "write_json_artifact", full_disk)
+        with pytest.raises(OSError, match="disk full"):
+            client.post(review + "labels", json=label)
+    prior = files.review_labels_path.read_bytes()
+    result = client.post(review + "labels", json=label).json()
+    assert result["label"] == json.loads(prior)
+    assert result["summary"]["label_count"] == 1
+    assert json.loads(files.review_summary_path.read_bytes()) == result["summary"]
+    assert client.post(review + "labels", json={**label, "notes": "changed"}).status_code == 409
+    assert files.review_labels_path.read_bytes() == prior
+    assert client.get("/runs/run/replay-view").json()["labeled_items"] == ["q1"]
+    files.review_labels_path.write_bytes(prior + b'{"partial":')
+    assert client.post(review + "labels", json={"selected_labels": ["more"]}).status_code == 409
+    assert files.review_labels_path.read_bytes() == prior + b'{"partial":'
+
+
+def test_replay_links_legacy_and_flat_events_to_their_recorded_checkpoints(client, tmp_path):
+    files = init_run_files(tmp_path, "run")
+    view = "/runs/run/replay-view"
+    start, later, terminal = [
+        files.write_snapshot({"turn_index": 0, "phase": phase, "cash": amount})
+        for phase, amount in (("AWAITING_DECISION", 90), ("AWAITING_DECISION", 30), ("GAME_OVER", 0))
+    ]
+    event = {"type": "LLM_DECISION_REQUESTED", "turn_index": 0, "seq": 0, "payload": {"decision_id": "a"}}
+    append_jsonl(files.replay_steps_path, {"step_index": 0, "event": event, "event_seq": None})
+    append_jsonl(files.replay_steps_path, {"step_index": 4, **event, "seq": 4, "payload": {"decision_id": "b"}})
+    append_jsonl(files.replay_steps_path, {"step_index": 5, "event_type": "GAME_ENDED", "turn_index": 0})
+    append_jsonl(files.replay_flags_path, {"step_index": 0})
+    append_jsonl(files.trace_findings_path, {"event_seq_start": 0, "event_seq_end": 4})
+    data = client.get(view).json()
+    assert data["flagged_steps"] == [0] and data["trace"][0]["event_seq_start"] == 0
+    assert [row["checkpoint"] for row in data["steps"]] == [start.name, later.name, terminal.name]
+    assert [row["event_seq"] for row in data["steps"]] == [0, 4, None]
+    assert data["steps"][0]["payload"] == {"decision_id": "a"}
+    later.unlink()
+    assert all("checkpoint" not in s for s in client.get(view).json()["steps"][:2])
+    files.replay_steps_path.write_bytes(files.replay_steps_path.read_bytes() + b'{"step":')
+    assert len(client.get(view).json()["steps"]) == 3
+    files.replay_steps_path.write_bytes(files.replay_steps_path.read_bytes() + b'\n')
+    assert client.get(view).status_code == 409
+    files.replay_steps_path.unlink()
+    files.replay_steps_path.symlink_to(files.trace_findings_path)
+    assert client.get(view).status_code == 409
 
 
 def test_batch_artifact_and_model_card_endpoints(tmp_path, client) -> None:

@@ -15,6 +15,7 @@
     "trace": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
     "failures": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
     "queue": { "type": "array", "items": { "$ref": "benchmark_artifact.schema.json#/$defs/reviewQueueItem" } },
+    "labeled_items": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
     "summary": { "$ref": "benchmark_artifact.schema.json#/$defs/reviewSummary" },
     "report": { "type": "object" }
   },

@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from '@/net/ws';
+import type { ReplayView } from '@contracts/replay';
 import { readJson } from './http';
 import type {
   BatchArtifact,
@@ -8,12 +9,12 @@ import type {
   BatchModelCard,
   ModelDetail,
   LegacyReplayStep,
-  ReplayStep,
+  ReplayFlag,
+  TraceFinding,
   ReviewLabel,
   ReviewQueueItem,
   ReviewSummary,
   RunDetail,
-  RunArtifact,
   RunList,
   SnapshotIndex,
   StateSnapshot,
@@ -50,16 +51,8 @@ export type {
   UsageReport,
 } from '@/net/contracts';
 
-export const normalizeReplayStep = (step: LegacyReplayStep): ReplayStep => ({
-  ...step,
-  event_type: step.event_type ?? step.type ?? step.event?.type ?? 'UNKNOWN',
-  event_seq: step.event_seq ?? step.seq ?? step.event?.seq,
-  actor: step.actor ?? step.event?.actor,
-  payload: step.payload ?? step.event?.payload ?? {},
-});
-
-const apiGet = async <T>(path: string): Promise<T> =>
-  readJson<T>(await fetch(`${getApiBaseUrl()}${path}`));
+const apiGet = async <T>(path: string, signal?: AbortSignal): Promise<T> =>
+  readJson<T>(await fetch(`${getApiBaseUrl()}${path}`, { signal }));
 
 const apiPost = async <T>(path: string, body: unknown): Promise<T> => {
   const res = await fetch(`${getApiBaseUrl()}${path}`, {
@@ -78,25 +71,70 @@ export const fetchRun = (runId: string): Promise<RunDetail> =>
 export const fetchModel = (modelId: string): Promise<ModelDetail> =>
   apiGet(`/models/${encodeURIComponent(modelId)}`);
 
-export const fetchRunArtifact = <T = unknown>(runId: string, artifactName: string): Promise<RunArtifact<T>> =>
-  apiGet(`/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactName)}`);
+const runPath = (id: string) => `/runs/${encodeURIComponent(id)}`;
 
-export const fetchRunSnapshots = (runId: string): Promise<SnapshotIndex> =>
-  apiGet(`/runs/${encodeURIComponent(runId)}/snapshots`);
+// Older servers have only the individual artifact endpoints. Only absence is
+// optional. Surface denied, corrupt and interrupted reads to the reviewer.
+async function optional<T>(path: string, signal: AbortSignal) {
+  const res = await fetch(getApiBaseUrl() + path, { signal });
+  return res.status === 404 ? undefined : readJson<T>(res);
+}
 
-export const fetchRunSnapshot = (runId: string, snapshotName: string): Promise<StateSnapshot> =>
-  apiGet<{ content: StateSnapshot }>(
-    `/runs/${encodeURIComponent(runId)}/snapshots/${encodeURIComponent(snapshotName)}`
-  ).then((payload) => payload.content);
+type Report = Record<string, unknown>;
+async function report(id: string, name: string, signal: AbortSignal) {
+  return (await optional<{ content: Report }>(`${runPath(id)}/artifacts/${name}`, signal))?.content;
+}
 
-export const fetchReviewQueue = (runId: string): Promise<ReviewQueueItem[]> =>
-  apiGet<{ queue: ReviewQueueItem[] }>(`/runs/${encodeURIComponent(runId)}/review/queue`).then(
-    (payload) => payload.queue ?? []
+export async function fetchReplayView(id: string, signal: AbortSignal): Promise<ReplayView> {
+  const path = runPath(id);
+  const view = await optional<ReplayView>(path + '/replay-view', signal);
+  if (view) {
+    if (view.run_id !== id || view.replay_view_version !== 'replay_view_v1') throw new Error('Unexpected replay version or run.');
+    return view;
+  }
+  const rows = async <T>(name: string) =>
+    (await optional<{ rows: T[] }>(path + '/artifacts/' + name, signal))?.rows ?? [];
+  const [steps, flags, trace, failures, snapshots, reviews, summary, replay] = await Promise.all([
+    rows<LegacyReplayStep>('replay_steps'), rows<ReplayFlag>('replay_flags'),
+    rows<TraceFinding>('trace_findings'), rows<TraceFinding>('failure_findings'),
+    apiGet<SnapshotIndex>(path + '/snapshots', signal),
+    optional<{ queue: ReviewQueueItem[] }>(path + '/review/queue', signal),
+    apiGet<ReviewSummary>(path + '/review/summary', signal), report(id, 'replay_report', signal),
+  ]);
+  return {
+    schema_version: 'v1', replay_view_version: 'replay_view_v1', run_id: id,
+    steps: steps.map(({ event, ...step }) => ({
+      ...step, event_type: step.event_type ?? step.type ?? event?.type ?? 'UNKNOWN',
+      event_seq: step.event_seq ?? step.seq ?? event?.seq, turn_index: step.turn_index ?? event?.turn_index,
+      actor: step.actor ?? event?.actor, payload: step.payload ?? event?.payload ?? {},
+    })),
+    snapshots: snapshots.snapshots.map(s => s.name), queue: reviews?.queue ?? [],
+    flagged_steps: flags.flatMap(flag => flag.step_index ?? []),
+    trace, failures, summary, report: replay ?? {},
+  };
+}
+
+export async function fetchDiff(id: string, signal: AbortSignal) {
+  const [state, artifacts, diff, hashes] = await Promise.all(
+    ['state_replay_report', 'artifact_replay_report', 'replay_diff', 'event_hashes'].map(name => report(id, name, signal))
   );
+  return { state, artifacts, diff, hashes };
+}
+
+export async function fetchRunSnapshot(id: string, name: string, signal: AbortSignal) {
+  const { content } = await apiGet<{ content: StateSnapshot }>(
+    `${runPath(id)}/snapshots/${encodeURIComponent(name)}`, signal
+  );
+  if (content.run_id !== id || !Array.isArray(content.board) || !Array.isArray(content.players)) {
+    throw new Error('Invalid snapshot for this run.');
+  }
+  return content;
+}
 
 export const addReviewQueueItem = (
   runId: string,
   body: {
+    queue_item_id?: string;
     decision_id?: string | null;
     turn_index?: number | null;
     player_id?: string | null;
@@ -109,17 +147,10 @@ export const addReviewQueueItem = (
 ): Promise<{ queue_item: ReviewQueueItem }> =>
   apiPost(`/runs/${encodeURIComponent(runId)}/review/queue`, body);
 
-export const fetchReviewLabels = (runId: string): Promise<ReviewLabel[]> =>
-  apiGet<{ labels: ReviewLabel[] }>(`/runs/${encodeURIComponent(runId)}/review/labels`).then(
-    (payload) => payload.labels ?? []
-  );
-
-export const fetchReviewSummary = (runId: string): Promise<ReviewSummary> =>
-  apiGet(`/runs/${encodeURIComponent(runId)}/review/summary`);
-
 export const saveReviewLabel = (
   runId: string,
   body: {
+    label_id?: string;
     queue_item_id?: string | null;
     reviewer_id?: string | null;
     selected_labels: string[];
