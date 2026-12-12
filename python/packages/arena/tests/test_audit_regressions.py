@@ -546,16 +546,17 @@ def test_legacy_empty_cost_requires_confirmed_zero_calls(attempt_count, should_s
     assert batch_cost_coverage(entries) == ("partial_or_missing" if should_stop else "complete")
 
 
-@pytest.mark.parametrize("second_cost", [2.0, None])
-def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(tmp_path, second_cost):
+def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(tmp_path):
     from monopoly_arena.batch_artifacts import batch_paths, should_stop_for_budget, write_batch_dynamic_artifacts
     entries = []
-    for index, cost in enumerate([2.0, second_cost]):
+    failure = {"finding_id": "x", "finding_type": "timeout", "severity": "high", "player_id": "p1",
+               "model_id": "m-2026", "failure_taxonomy_version": "legacy", "trace_analyzer_version": "first"}
+    for index in range(2):
         run = tmp_path / f"game-{index}"
         run.mkdir()
-        (run / "failure_findings.jsonl").write_text('{"model_id":"m","finding_type":"timeout","severity":"high"}\n')
+        (run / "failure_findings.jsonl").write_text(json.dumps(failure) + "\n")
         (run / "trace_findings.jsonl").write_text('{"model_id":"m","finding_type":"trade","severity":"low"}\n')
-        group = {"cost": cost, "decision_count": 2}
+        group = {"cost": 2.0, "decision_count": 2}
         entries.append({"run_id": run.name, "run_dir": str(run), "run_index": index,
             "status": "completed", "scorecard": {"scorecard_version": "scorecard_v4", "players": [
             {"player_id": p, "openrouter_model_id": "m", "final_net_worth_estimate": 1000,
@@ -563,33 +564,49 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
             "usage": {"by_model": {"m": group}, "totals": {
                 "input_tokens": 0 if index == 0 else None, "output_tokens": 0 if index == 0 else None,
                 "prompt_tokens": 7, "completion_tokens": 9}},
-            "cost_report": {"total_actual_cost": cost, "by_model": {"m": group},
-                            "known_cost_subtotal": cost if cost is not None else 0.75}})
+            "cost_report": {"total_actual_cost": 2.0, "by_model": {"m": group},
+                            "known_cost_subtotal": 2.0}})
     paths = batch_paths(tmp_path, "test")
-    write_batch_dynamic_artifacts(paths=paths, config={"batch_id": "test"}, run_entries=entries,
-                                  credits_before={}, credits_after={}, budget_stop_reason=None)
-    leaderboard = json.loads(paths["leaderboard"].read_text())
-    expected = 4.0 if second_cost is not None else None
-    assert leaderboard["rankings"][0]["total_cost"] == expected
-    card = json.loads((paths["model_cards_dir"] / "m.json").read_text())
-    assert card["scoring_version"] == "scorecard_v4"
+    def publish():
+        write_batch_dynamic_artifacts(paths=paths, config={"batch_id": "test"}, run_entries=entries,
+                                      credits_before={}, credits_after={}, budget_stop_reason=None)
+        return (json.loads(paths["leaderboard"].read_text())["rankings"][0],
+                json.loads((paths["model_cards_dir"] / "m.json").read_text()),
+                json.loads(paths["usage_summary"].read_text()))
+
+    rank, card, summary = publish()
+    assert rank["total_cost"] == card["usage"]["total_cost"] == summary["actual_cost"] == 4.0
+    assert summary["cost_report"]["by_model"]["m"]["cost"] == 4.0
+    assert card["scoring_version"] == "scorecard_v4" and card["failure_taxonomy_version"] == "legacy"
     assert card["decisions"]["valid_first_response_count"] == 2
     assert card["decisions"]["valid_first_response_rate"] == 0.5
     assert card["behavior"]["failure_taxonomy_counts"] == {"timeout": 2}
     assert json.loads(paths["failure_leaderboard"].read_text())["rankings"][0]["total_failures"] == 2
-    assert [r["finding_type"] for r in load_jsonl(paths["top_findings"])] == ["timeout", "timeout", "trade", "trade"]
-    assert card["usage"]["total_cost"] == expected
-    summary = json.loads(paths["usage_summary"].read_text())
-    assert summary["actual_cost"] == expected
-    assert summary["cost_report"]["by_model"]["m"]["cost"] == expected
+    top = load_jsonl(paths["top_findings"])
+    assert [r["finding_type"] for r in top] == ["timeout", "timeout", "trade", "trade"]
+    assert (top[0]["model_id"], top[0]["batch_participant_model_id"]) == ("m-2026", "m")
     by_run = summary["cost_report"]["by_run"]
     assert [by_run[key]["input_tokens"] for key in ("game-0", "game-1")] == [0, 7]
     assert [by_run[key]["output_tokens"] for key in ("game-0", "game-1")] == [0, 9]
-    assert bool(should_stop_for_budget({"cost_budget": 50}, entries)) is (expected is None)
-    if expected is None:
-        assert leaderboard["rankings"][0]["cost_adjusted_score"] is None
-        assert card["usage"]["cost_per_game"] is None
-        assert summary["known_cost_subtotal"] == 2.75
+    assert not should_stop_for_budget({"cost_budget": 50}, entries)
+
+    # A refreshed game changes source version and withdraws its cost total.
+    entries[1]["cost_report"].update(total_actual_cost=None, known_cost_subtotal=0.75)
+    entries[1]["usage"]["by_model"]["m"]["cost"] = None
+    path = tmp_path / "game-1/failure_findings.jsonl"
+    path.write_text(json.dumps(dict(failure, failure_taxonomy_version="later")) + "\n")
+    rank, card, summary = publish()
+    assert rank["total_cost"] is None and rank["cost_adjusted_score"] is None
+    assert card["usage"]["total_cost"] is None and card["usage"]["cost_per_game"] is None
+    assert summary["actual_cost"] is None and summary["cost_report"]["by_model"]["m"]["cost"] is None
+    assert summary["known_cost_subtotal"] == 2.75
+    assert should_stop_for_budget({"cost_budget": 50}, entries)
+    assert card["failure_taxonomy_version"] == "mixed"
+    assert [s["by_finding_type"] for s in card["behavior"]["failure_sources"]] == [{"timeout": 1}] * 2
+    assert not json.loads(paths["failure_leaderboard"].read_text())["rankings"]
+    path.write_bytes(path.read_bytes() * 2)
+    with pytest.raises(ValueError, match="repeated failure"):
+        publish()
 
 
 def _resume_run(files):

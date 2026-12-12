@@ -556,6 +556,8 @@
         "model_id": { "type": "string" },
         "benchmark_version": { "type": "string" },
         "scoring_version": { "type": ["string", "null"] },
+        "failure_taxonomy_version": { "type": "string" },
+        "trace_analyzer_version": { "type": "string" },
         "decisions": {
           "type": "object",
           "properties": {
@@ -567,7 +569,26 @@
         "prompt_pipeline": { "$ref": "research_registry.schema.json#/$defs/promptPipelineMarker" },
         "usage": { "type": "object", "additionalProperties": true },
         "performance": { "type": "object", "additionalProperties": true },
-        "behavior": { "type": "object", "properties": { "failure_taxonomy_counts": { "$ref": "#/$defs/counts" } } },
+        "behavior": {
+          "type": "object",
+          "properties": {
+            "failure_taxonomy_counts": { "$ref": "#/$defs/counts" },
+            "missing_failure_run_ids": { "type": "array", "items": { "type": "string" } },
+            "failure_sources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["failure_taxonomy_version", "trace_analyzer_version", "run_count", "by_finding_type"],
+                "properties": {
+                  "failure_taxonomy_version": { "type": "string" },
+                  "trace_analyzer_version": { "type": "string" },
+                  "run_count": { "type": "integer", "minimum": 1 },
+                  "by_finding_type": { "$ref": "#/$defs/counts" }
+                }
+              }
+            }
+          }
+        },
         "failures": { "type": "object", "additionalProperties": true }
       }
     }
