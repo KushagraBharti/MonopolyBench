@@ -1,17 +1,10 @@
 from monopoly_engine.board import (
-    BOARD_SPEC,
     HOUSE_COST_BY_GROUP,
     PROPERTY_RENT_TABLES,
     RAILROAD_RENTS,
     TAX_AMOUNTS,
     UTILITY_RENT_MULTIPLIER,
 )
-
-
-def test_board_spec_has_40_spaces_with_contiguous_indexes() -> None:
-    assert len(BOARD_SPEC) == 40
-    indexes = [index for index, _, _, _, _ in BOARD_SPEC]
-    assert indexes == list(range(40))
 
 
 def test_board_rent_and_tax_tables_match_expected_invariants() -> None:

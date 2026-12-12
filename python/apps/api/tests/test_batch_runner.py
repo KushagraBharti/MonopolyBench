@@ -166,7 +166,11 @@ def test_batch_failure_continuation_obeys_unknown_cost_budget_guard(tmp_path: Pa
 
 def test_batch_budget_preflight_uses_historical_actual_costs() -> None:
     config = {"cost_budget": 1.6, "budget_policy": "stop_immediately"}
+    # Legacy baselines reported a null bill even when no calls were made.
+    baseline = {"status": "completed", "usage": {"attempt_count": 0, "cost_coverage": "complete"},
+                "cost_report": {"total_actual_cost": None}}
     entries = [
+        baseline,
         {"cost_report": {"total_actual_cost": 0.6}},
         {"cost_report": {"total_actual_cost": 0.5}},
     ]
@@ -174,10 +178,14 @@ def test_batch_budget_preflight_uses_historical_actual_costs() -> None:
     preflight = budget_preflight_estimate(config, entries)
 
     assert preflight["source"] == "historical_max_actual_run_cost"
+    assert preflight["cost_coverage"] == "complete"
+    assert should_stop_for_budget(config, entries[:2]) is None
     assert preflight["estimated_next_run_cost"] == 0.6
     assert preflight["remaining_budget"] == 0.5
     assert preflight["would_exceed_remaining_budget"] is True
     assert should_stop_for_budget(config, entries) == "remaining_budget_0.5_less_than_historical_max_run_cost_0.6"
+    del baseline["usage"]["attempt_count"]
+    assert should_stop_for_budget(config, entries) == "incomplete_cost_coverage_cannot_verify_remaining_budget"
     for invalid in (False, -1, float("nan"), float("inf"), 10**400):
         malformed = {"cost_report": {"total_actual_cost": invalid, "known_cost_subtotal": invalid}}
         assert should_stop_for_budget(config, [malformed]) == "incomplete_cost_coverage_cannot_verify_remaining_budget"

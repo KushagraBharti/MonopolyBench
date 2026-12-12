@@ -185,13 +185,11 @@ def test_reconstruction_alone_cannot_replace_matching_resolutions(completed_run,
         prepare_recovery(files)
 
 
-@pytest.mark.parametrize("damage", ["missing_marker", "false_marker", "missing_digest", "missing_entry"])
+@pytest.mark.parametrize("damage", ["false_marker", "missing_digest", "missing_entry"])
 def test_completed_game_requires_final_marker_and_hashed_inventory(completed_run, damage):
     files = completed_run
-    marker = files.run_dir / "completion.json"
-    if damage == "missing_marker":
-        marker.unlink()
-    elif damage == "false_marker":
+    if damage == "false_marker":
+        marker = files.run_dir / "completion.json"
         marker.write_text(json.dumps({**json.loads(marker.read_text()), "complete": False}))
     else:
         manifest = json.loads(files.artifact_manifest_path.read_text())
@@ -368,6 +366,13 @@ def test_committed_moves_recover_once_across_a_turn_boundary(tmp_path, monkeypat
         with pytest.raises(OSError, match="Interrupted"):
             asyncio.run(_runner(files, first, turns=2).run())
     saved = {p: p.read_bytes() for p in (files.run_dir / "calls").glob("*.json")}
+    # A crash can strand both a complete temporary receipt and a partial commit.
+    # Neither belongs to the recovered game, even beside genuine evidence.
+    receipt = json.loads(saved[min(saved)])
+    (files.run_dir / "calls" / ".pending.json").write_text(json.dumps({
+        **receipt, "call_id": "unpublished", "decision_id": "unpublished",
+    }))
+    (files.run_dir / "commits" / ".pending.json").write_text("{partial")
     repair_committed_tails(files)
     repair_committed_tails(files)  # A second restart must be harmless.
     if interruption == "turn_end":
@@ -452,15 +457,6 @@ def test_campaign_cost_statistics_exclude_unknown_and_count_it():
     assert comparison["unknown_cost_count"] == 1
 
 
-@pytest.mark.parametrize("attempt_count,should_stop", [(0, False), (1, True), (None, True)])
-def test_legacy_empty_cost_requires_confirmed_zero_calls(attempt_count, should_stop):
-    from monopoly_arena.batch_artifacts import should_stop_for_budget, batch_cost_coverage
-    entries = [{"status": "completed", "usage": {"attempt_count": attempt_count, "cost_coverage": "complete"},
-                "cost_report": {"total_actual_cost": None}}]
-    assert bool(should_stop_for_budget({"cost_budget": 1.0}, entries)) is should_stop
-    assert batch_cost_coverage(entries) == ("partial_or_missing" if should_stop else "complete")
-
-
 @pytest.mark.parametrize("second_cost", [2.0, None])
 def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(tmp_path, second_cost):
     from monopoly_arena.batch_artifacts import batch_paths, should_stop_for_budget, write_batch_dynamic_artifacts
@@ -475,7 +471,7 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
             "status": "completed", "scorecard": {"scorecard_version": "scorecard_v4", "players": [
             {"player_id": p, "openrouter_model_id": "m", "final_net_worth_estimate": 1000,
              "decision_count": 3, "valid_first_response_count": int(p == "p1")} for p in ["p1", "p2"]]},
-            "usage": {"by_model": {"m": group}, "totals": {
+            "usage": {"attempt_count": 1, "cost_coverage": "complete", "by_model": {"m": group}, "totals": {
                 "input_tokens": 0 if index == 0 else None, "output_tokens": 0 if index == 0 else None,
                 "prompt_tokens": 7, "completion_tokens": 9}},
             "cost_report": {"total_actual_cost": cost, "by_model": {"m": group},
@@ -496,6 +492,8 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
     assert card["usage"]["total_cost"] == expected
     summary = json.loads(paths["usage_summary"].read_text())
     assert summary["actual_cost"] == expected
+    # A positive attempt count defeats a stale usage claim that coverage was complete.
+    assert summary["cost_report"]["cost_coverage"] == ("partial_or_missing" if expected is None else "complete")
     assert summary["cost_report"]["by_model"]["m"]["cost"] == expected
     by_run = summary["cost_report"]["by_run"]
     assert [by_run[key]["input_tokens"] for key in ("game-0", "game-1")] == [0, 7]

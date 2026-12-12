@@ -34,29 +34,6 @@ def test_static_run_artifacts_are_written_without_system_prompt_text(tmp_path):
     assert recovery == {p.player_id: p.system_prompt for p in players}
 
 
-def test_generation_endpoint_backfills_usage_artifacts(tmp_path):
-    class MeteredScript(Script):
-        async def get_generation(self, generation_id):
-            data = {
-                "id": generation_id, "total_cost": {"gen-1": 0.0015, "gen-2": 0}[generation_id],
-                "usage": 0.009, "tokens_prompt": 10, "tokens_completion": 25,
-                "native_tokens_prompt": 11, "native_tokens_completion": 26,
-                "native_tokens_reasoning": 5, "native_tokens_cached": 3,
-            }
-            return OpenRouterResult(True, 200, {"data": data}, None, None, "metadata")
-
-    files = init_run_files(tmp_path / "runs", "game")
-    asyncio.run(runner(files, MeteredScript("buy_property", "end_turn")).run())
-    paid, free = load_jsonl(files.usage_attempts_path)
-    assert paid["accounting_status"] == "actual_openrouter_usage"
-    assert paid["accounting_source"] == "chat_completion_usage_with_generation_backfill"
-    assert (paid["prompt_tokens"], paid["completion_tokens"], paid["total_tokens"]) == (10, 25, 35)
-    assert (paid["native_prompt_tokens"], paid["native_completion_tokens"], paid["native_total_tokens"]) == (11, 26, 37)
-    assert (paid["reasoning_tokens"], paid["cached_tokens"]) == (5, 3)
-    assert (paid["cost"], free["cost"]) == (0.0015, 0)
-    assert json.loads(files.cost_report_path.read_text())["total_actual_cost"] == 0.0015
-
-
 def test_rejected_call_can_resume_the_same_private_decision_without_replaying_a_purchase(tmp_path):
     costs = iter((0.001, 0.002, 0.004))
 

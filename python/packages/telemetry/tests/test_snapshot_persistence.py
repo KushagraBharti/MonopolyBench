@@ -92,19 +92,28 @@ def test_write_scorecard_artifacts_from_logs(tmp_path) -> None:
         (3, "HOUSE_BUILT", "p2", {"player_id": "p2", "space_index": 3, "count": 1}),
         (3, "HOUSE_BUILT", "p2", {"player_id": "p2", "space_index": 1, "count": 2}),
     ])
-    files.write_decision({
-        "phase": "decision_resolved", "decision_id": "dec-1", "decision_type": "BUY_OR_AUCTION_DECISION",
-        "player_id": "p1", "retry_used": True, "final_action": {"action": "buy_property"},
-        "attempts": [{"validation_errors": ["bad"]}, {"validation_errors": []}], "latency_ms": 123,
-    })
-    files.write_action({"decision_id": "dec-1", "actor_player_id": "p1", "action": {"action": "buy_property"}})
+    def record(actor, move, attempts):
+        action = {"action": move}
+        files.write_decision({
+            "phase": "decision_resolved", "decision_id": move, "player_id": actor, "final_action": action,
+            "attempts": attempts, "retry_used": len(attempts) > 1, "automated": not attempts,
+            "fallback_used": bool(attempts and attempts[-1].get("validation_errors")),
+        })
+        files.write_action({"decision_id": move, "actor_player_id": actor, "action": action})
+
+    bad = {"validation_errors": ["No tool call found"]}
+    record("p1", "buy_property", [bad, {}])
+    record("p1", "propose_trade", [{}])
+    record("p2", "counter_trade", [])
+    record("p1", "reject_trade", [bad, bad])
     files.write_summary({
         "winner_player_id": "p1", "turn_count": 4, "reason": "TURN_LIMIT",
         "players": {"p1": {"cash": 1580, "net_worth_estimate": 1580},
-                    "p2": {"cash": 1200, "net_worth_estimate": 1370}},
+                    "p2": {"cash": 1310, "net_worth_estimate": 1580},
+                    "p3": {"cash": 1500, "net_worth_estimate": 1500}},
     })
     card = write_scorecard_artifacts(files)
-    a, b = card["players"]
+    a, b, idle = card["players"]
     assert json.loads(files.scorecard_path.read_bytes()) == card
     assert json.loads(files.scorecard_players_path.read_bytes()) == card["players"]
     assert read_jsonl_strict(files.scorecard_decisions_path) == card["decision_rows"]
@@ -113,8 +122,18 @@ def test_write_scorecard_artifacts_from_logs(tmp_path) -> None:
     assert card["run"]["total_houses_built"] == b["houses_owned"] == 3
     assert card["run"]["strategic_descriptive_metrics"]["development_event_count"] == 2
     assert b["final_complete_color_group_count"] == b["final_developed_monopoly_count"] == 1
-    assert card["run"]["decision_stats"]["invalid_attempts"] == a["retries_used"] == 1
+    # Five calls, three model decisions, one automated response.
+    stats = card["run"]["decision_stats"]
+    assert (stats["attempts"], stats["invalid_attempts"], a["retries_used"]) == (5, 3, 2)
+    reliability = card["run"]["reliability_metrics"]
+    assert reliability["invalid_attempt_rate"] == a["invalid_attempt_rate"] == 3 / 5
+    assert reliability["invalid_decision_rate"] == 2 / 4
+    assert a["valid_first_response_rate"] == 1 / 3
+    assert b["invalid_attempt_rate"] is b["valid_first_response_rate"] is None
+    assert b["valid_first_response_count"] == 0
     assert a["winner"] and a["primary_score"] == 1580
+    assert (a["final_rank"], b["final_rank"], idle["final_rank"]) == (1, 1, 3)
+    assert [row["rank"] for row in card["run"]["rankings"]] == [1, 1, 3]
     assert a["properties_bought_directly"] == b["properties_won_by_auction"] == 1
     assert a["properties_lost_by_trade"] == b["properties_acquired_by_trade"] == 1
     assert (a["counters_made"], b["counters_made"]) == (1, 2)
@@ -148,12 +167,16 @@ def test_bankruptcy_distinguishes_bank_repossession_from_creditor_transfers(tmp_
     assert summary["winner_player_id"] == "c" and not summary["players"]["c"]["bankrupt"]
     assert summary["players"]["b"]["bankrupt"]
     assert summary["players"]["c"]["building_value_estimate"] == 0
+    # A stale summary cannot mark the recorded winner bankrupt.
+    summary["winner_player_id"] = None
+    summary["players"]["c"]["bankrupt"] = True
     files.write_summary(summary)
     a, b, c, d, e = build_scorecard(files)["players"]
     assert a["bankruptcy_creditor_type"] == "bank" and a["properties_lost_by_bankruptcy"] == 2
     assert b["bankruptcy_creditor_player_id"] == "c" and b["properties_lost_by_bankruptcy"] == 1
     assert d["bankruptcy_creditor_player_id"] == "c" and e["bankruptcy_creditor_player_id"] is None
     assert c["opponents_bankrupted"] == 2 and not c["bankrupt"]
+    assert c["winner"] and c["survival_censored"] and c["score_matrix"]["survival_score"] == 1.0
     assert c["final_property_count"] == 2 and c["final_building_value_estimate"] == 0
     files.write_snapshot({
         "turn_index": 3, "phase": "GAME_OVER", "players": [{"player_id": "e", "bankrupt_to": "c"}],
@@ -191,16 +214,6 @@ def test_scorecard_turn_observations_ignore_duplicate_snapshots_and_idle_seats(t
     assert (a["jail_turns"], b["jail_turns"]) == (1, 0)
     assert (a["ended_turn_low_cash_count"], b["ended_turn_low_cash_count"], c["ended_turn_low_cash_count"]) == (1, 0, 0)
     assert b["lowest_cash_reached"] == 50
-
-
-def test_scorecard_winner_not_bankrupt_even_if_summary_is_stale(tmp_path) -> None:
-    files = init_run_files(tmp_path, "winner")
-    _record_events(files, [(10, "GAME_ENDED", None, {"winner_player_id": "winner", "reason": "BANKRUPTCY"})])
-    files.write_summary({"winner_player_id": None, "turn_count": 10,
-                         "players": {"winner": {"cash": 2000, "net_worth_estimate": 2000, "bankrupt": True}}})
-    winner, = write_scorecard_artifacts(files)["players"]
-    assert winner["winner"] and not winner["bankrupt"] and winner["survival_censored"]
-    assert winner["score_matrix"]["survival_score"] == 1.0
 
 
 def test_terminal_holdings_compare_deeds_even_when_counts_match(tmp_path) -> None:

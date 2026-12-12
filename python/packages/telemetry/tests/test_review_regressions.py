@@ -4,19 +4,8 @@ import pytest
 
 from monopoly_telemetry import build_scorecard, build_summary, build_usage_report, init_run_files, write_usage_artifacts
 from monopoly_telemetry.commit import repair_committed_tails, write_commit
-from monopoly_telemetry.scorecard import _rank_players
 from monopoly_telemetry.experiment import build_review_cost_aggregate
 from monopoly_telemetry.writer_jsonl import read_jsonl_strict
-
-
-def test_net_worth_ranks_tie_independently_of_winner_and_cash():
-    rows = {
-        "a": {"player_id": "a", "final_net_worth_estimate": 1500, "winner": True, "final_cash": 1000, "primary_score": 1500},
-        "b": {"player_id": "b", "final_net_worth_estimate": 1500, "winner": False, "final_cash": 700, "primary_score": 1500},
-        "c": {"player_id": "c", "final_net_worth_estimate": 1000, "winner": False, "final_cash": 1000, "primary_score": 1000},
-    }
-    _rank_players(rows, {})
-    assert [rows[key]["final_rank"] for key in rows] == [1, 1, 3]
 
 
 @pytest.fixture
@@ -185,53 +174,3 @@ def test_unknown_resolution_prevents_repair_of_the_action_tail(committed_pair):
     with pytest.raises(ValueError, match="Unknown"):
         repair_committed_tails(files)
     assert {path: path.read_bytes() for path in paths} == before
-
-
-def test_hidden_files_are_not_cost_or_commit_evidence(tmp_path):
-    files = init_run_files(tmp_path, "hidden-evidence")
-    (files.run_dir / "calls").mkdir()
-    (files.run_dir / "calls" / ".extra.json").write_text(json.dumps({
-        "call_id": "injected", "decision_id": "d", "attempt_index": 0, "status": "received",
-        "request": {"model": "test"}, "result": {"response_json": {"usage": {"cost": 123}}}}))
-    (files.run_dir / "commits").mkdir()
-    (files.run_dir / "commits" / ".write-partial.json").write_text("{not json")
-    assert build_usage_report(files)["attempt_count"] == 0
-    repair_committed_tails(files)  # The interrupted temporary is ignored, not parsed as a commit.
-    assert not files.events_path.exists()
-
-
-def test_generation_backfills_missing_byok_fields_but_respects_explicit_false(tmp_path):
-    files = init_run_files(tmp_path, "backfill")
-    # Same quoted charge for both attempts. Only the first needs the generation's BYOK flag.
-    attempts = [{"raw_response": {
-        "usage": {"cost": 0.5, "is_byok": flag, "cost_details": {"upstream_inference_cost": None}},
-        "openrouter_generation": {"status": "ok", "data": {"is_byok": True, "upstream_inference_cost": 1.25}},
-    }} for flag in (None, False)]
-    files.write_decision({"phase": "decision_resolved", "decision_id": "retry", "attempts": attempts})
-    report = write_usage_artifacts(files)
-    rows = read_jsonl_strict(files.usage_attempts_path)
-    assert [row["cost"] for row in rows] == [1.75, 0.5]
-    assert report["totals"]["cost"] == 2.25
-
-
-def test_invalid_attempt_rate_divides_calls_by_calls_not_decisions():
-    from monopoly_telemetry.scorecard import _apply_decision_metrics, _decision_row, _empty_player_score, _empty_run_metrics
-    bad = {"validation_errors": ["No tool call found"]}
-    entries = [
-        {"decision_id": "d1", "player_id": "p1", "fallback_used": True, "retry_used": True, "attempts": [bad, bad]},
-        {"decision_id": "d2", "player_id": "p1", "attempts": [{}]},
-        {"decision_id": "d3", "player_id": "p2", "automated": True, "attempts": []},
-    ]
-    by_player = {pid: _empty_player_score({"player_id": pid}) for pid in ("p1", "p2")}
-    run_metrics = _empty_run_metrics("rate-run", {}, [], [], [])
-    _apply_decision_metrics(by_player, run_metrics, [_decision_row(entry) for entry in entries])
-    reliability = run_metrics["reliability_metrics"]
-    # Two invalid calls out of three calls, not two per two model decisions (the old 100%).
-    assert reliability["invalid_attempt_rate"] == pytest.approx(2 / 3)
-    assert reliability["invalid_decision_rate"] == pytest.approx(1 / 3)
-    assert run_metrics["decision_stats"]["attempts"] == 3
-    assert by_player["p1"]["invalid_attempt_rate"] == pytest.approx(2 / 3)
-    assert by_player["p2"]["invalid_attempt_rate"] is None  # A baseline seat made no model calls.
-    assert by_player["p2"]["valid_first_response_count"] == 0
-    assert by_player["p2"]["valid_first_response_rate"] is None
-    assert by_player["p1"]["valid_first_response_rate"] == 0.5

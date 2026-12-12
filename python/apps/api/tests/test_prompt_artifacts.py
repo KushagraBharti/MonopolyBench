@@ -1,13 +1,14 @@
 import asyncio
 import json
 
+import pytest
 from runner_scripts import Script, engine, roster, runner, tool, validator
 
 from monopoly_api.prompting import (
     PromptMemory, build_compact_decision, build_openrouter_tools,
     build_prompt_bundle, build_space_key_by_index,
 )
-from monopoly_arena import build_single_player_config
+from monopoly_arena import OpenRouterResult, build_single_player_config
 from monopoly_engine import load_jsonl
 from monopoly_telemetry import init_run_files
 
@@ -66,15 +67,58 @@ def test_retry_artifacts_identify_each_request_and_the_action_actually_applied(t
     ]
 
 
-def test_player_settings_and_private_memory_stay_with_their_seat(tmp_path):
-    files = init_run_files(tmp_path / "runs", "game")
+@pytest.fixture(scope="module")
+def metered_game(tmp_path_factory):
+    class MeteredScript(Script):
+        async def create_chat_completion(self, **request):
+            reply = await super().create_chat_completion(**request)
+            # Two equal gateway charges. Only an absent flag may inherit the generation's BYOK status.
+            if reply.response_json["id"] != "gen-3":
+                missing = reply.response_json["id"] == "gen-1"
+                reply.response_json["usage"] = {
+                    "cost": None if missing else 0.5, "is_byok": None if missing else False,
+                    "cost_details": {"upstream_inference_cost": None},
+                }
+            return reply
+
+        async def get_generation(self, generation_id):
+            data = {
+                "id": generation_id, "total_cost": {"gen-1": 0.5, "gen-2": 0.5, "gen-3": 0}[generation_id],
+                "usage": 0.009,
+                "tokens_prompt": 10, "tokens_completion": 25,
+                "native_tokens_prompt": 11, "native_tokens_completion": 26,
+                "native_tokens_reasoning": 5, "native_tokens_cached": 3,
+            }
+            if generation_id != "gen-3":
+                data.update(is_byok=True, upstream_inference_cost=1.25)
+            return OpenRouterResult(True, 200, {"data": data}, None, None, "metadata")
+
+    files = init_run_files(tmp_path_factory.mktemp("metered"), "game")
     players = roster()
     players[0] = build_single_player_config(player_id="p1", name="P1", openrouter_model_id="openai/gpt-oss-120b:free",
                                             reasoning={"effort": "low"})
     # Seed 44 sends p2 to the deed just bought by p1.
-    router = Script(tool("buy_property", public_message="Mine.", private_thought="Secret bid"),
-                    tool("end_turn", public_message="Holding cash."), "end_turn")
+    router = MeteredScript(tool("buy_property", public_message="Mine.", private_thought="Secret bid"),
+                           tool("end_turn", public_message="Holding cash."), "end_turn")
     asyncio.run(runner(files, router, seed=44, max_turns=2, players=players).run())
+    return files, router
+
+
+def test_generation_endpoint_backfills_usage_artifacts(metered_game):
+    files, _ = metered_game
+    byok, paid, free = load_jsonl(files.usage_attempts_path)
+    assert [row["generation_id"] for row in (byok, paid, free)] == ["gen-1", "gen-2", "gen-3"]
+    assert paid["accounting_status"] == "actual_openrouter_usage"
+    assert paid["accounting_source"] == "chat_completion_usage_with_generation_backfill"
+    assert (paid["prompt_tokens"], paid["completion_tokens"], paid["total_tokens"]) == (10, 25, 35)
+    assert (paid["native_prompt_tokens"], paid["native_completion_tokens"], paid["native_total_tokens"]) == (11, 26, 37)
+    assert (paid["reasoning_tokens"], paid["cached_tokens"]) == (5, 3)
+    assert (byok["cost"], paid["cost"], free["cost"]) == (1.75, 0.5, 0)
+    assert json.loads(files.cost_report_path.read_bytes())["total_actual_cost"] == 2.25
+
+
+def test_player_settings_and_private_memory_stay_with_their_seat(metered_game):
+    files, router = metered_game
     buy, post, rent = router.calls
     started, resolved, *_ = load_jsonl(files.decisions_path)
     prefix = f"decision_{started['decision_id']}"
