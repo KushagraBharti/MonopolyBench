@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import re
 import hashlib
 from dataclasses import dataclass
@@ -98,14 +99,9 @@ class RunFiles:
                    for path in self.snapshots_dir.glob(f"turn_{turn_index:04d}*.json"))
 
     def write_summary(self, summary: dict[str, Any]) -> None:
-        self.summary_path.parent.mkdir(parents=True, exist_ok=True)
-        self._write_text(self.summary_path,
-            json.dumps(summary, separators=(",", ":"), ensure_ascii=True),
-            encoding="utf-8",
-        )
+        self.write_json_artifact(self.summary_path, summary)
 
     def write_json_artifact(self, path: Path, payload: dict[str, Any] | list[Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
         self._write_text(path,
             json.dumps(payload, separators=(",", ":"), ensure_ascii=True),
             encoding="utf-8",
@@ -231,9 +227,16 @@ def evidence_paths(directory: Path, pattern: str = "*.json") -> list[Path]:
 
 
 def init_run_files(runs_dir: Path, run_id: str) -> RunFiles:
-    run_files = build_run_files(runs_dir, run_id)
-    run_files.snapshots_dir.mkdir(parents=True, exist_ok=True)
-    return run_files
+    return build_run_files(runs_dir, run_id)
+
+
+def read_json_object(path: Path) -> dict[str, Any]:
+    """Return an empty object for missing or damaged optional report inputs."""
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def build_run_files(
@@ -415,19 +418,11 @@ def _compact_prompt_file_prefix(decision_id: str, *, attempt_index: int) -> str:
 
 def _next_snapshot_variant_path(snapshots_dir: Path, turn_index: int, kind: str) -> Path:
     prefix = f"turn_{turn_index:04d}_{kind}_"
-    pattern = re.compile(rf"^{re.escape(prefix)}(?P<num>[0-9]+)\.json$")
+    # Avoid a filesystem stat per snapshot from every previous turn.
     max_seen = 0
-    if snapshots_dir.exists():
-        for path in snapshots_dir.iterdir():
-            if not path.is_file():
-                continue
-            match = pattern.match(path.name)
-            if not match:
-                continue
-            try:
-                num = int(match.group("num"))
-            except (TypeError, ValueError):
-                continue
-            if num > max_seen:
-                max_seen = num
+    for name in os.listdir(snapshots_dir):
+        if name.startswith(prefix) and name.endswith(".json"):
+            number = name[len(prefix):-5]
+            if number.isascii() and number.isdigit():
+                max_seen = max(max_seen, int(number))
     return snapshots_dir / f"{prefix}{max_seen + 1:04d}.json"

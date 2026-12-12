@@ -24,6 +24,13 @@ def test_write_snapshot_does_not_overwrite_turn_file(tmp_path) -> None:
     assert variant_path.name.endswith(".json")
     assert json.loads(canonical_path.read_text(encoding="utf-8"))["phase"] == "START_TURN"
     assert json.loads(variant_path.read_text(encoding="utf-8"))["phase"] == "AWAITING_DECISION"
+    # A resumed writer must skip prior suffixes, including a gap left by interrupted work.
+    moved = variant_path.rename(run_files.snapshots_dir / "turn_0001_decision_0004.json")
+    resumed = init_run_files(tmp_path, "run-snapshots")
+    next_variant = resumed.write_snapshot({**decision, "active_player_id": "p2"})
+    assert next_variant.name == "turn_0001_decision_0005.json"
+    assert json.loads(moved.read_bytes()) == decision
+    assert json.loads(canonical_path.read_bytes()) == start_turn
 
 
 def test_run_files_exposes_research_artifact_paths_and_manifest(tmp_path) -> None:
@@ -33,6 +40,8 @@ def test_run_files_exposes_research_artifact_paths_and_manifest(tmp_path) -> Non
     run_files.write_players({"schema_version": "v1", "players": []})
     run_files.write_seat_assignment({"schema_version": "v1", "assignments": []})
     run_files.write_summary({"schema_version": "v1", "run_id": "run-artifacts"})
+    (run_files.run_dir / ".writer.lock").write_text("")
+    (run_files.snapshots_dir / ".write-interrupted").write_text("partial")
     run_files.write_artifact_manifest()
 
     manifest = json.loads(run_files.artifact_manifest_path.read_text(encoding="utf-8"))
@@ -40,6 +49,7 @@ def test_run_files_exposes_research_artifact_paths_and_manifest(tmp_path) -> Non
 
     assert manifest["schema_version"] == "v1"
     assert manifest["run_id"] == "run-artifacts"
+    assert not any(entry["relative_path"].split("/")[-1].startswith(".") for entry in manifest["artifacts"])
     assert by_label["run_config"]["exists"] is True
     assert by_label["players"]["exists"] is True
     assert by_label["seat_assignment"]["exists"] is True

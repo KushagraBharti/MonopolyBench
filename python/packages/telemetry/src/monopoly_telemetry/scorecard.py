@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import json
-import re
 from pathlib import Path
 from typing import Any
 
-from .run_files import RunFiles
+from .board import load_board_spec
+from .run_files import RunFiles, read_json_object
+from .writer_jsonl import read_jsonl_lenient, write_jsonl
 
 
 SCORECARD_VERSION = "scorecard_v3"
@@ -13,14 +13,14 @@ DEFAULT_STARTING_CASH = 1500
 
 
 def build_scorecard(run_files: RunFiles) -> dict[str, Any]:
-    events = _read_jsonl(run_files.events_path)
-    decisions = _read_jsonl(run_files.decisions_path)
-    actions = _read_jsonl(run_files.actions_path)
-    summary = _read_json(run_files.summary_path)
-    usage = _read_json(run_files.usage_path)
-    players_payload = _read_json(run_files.players_path)
-    seat_assignment = _read_json(run_files.seat_assignment_path)
-    board_spec = _load_board_spec()
+    events = read_jsonl_lenient(run_files.events_path)
+    decisions = read_jsonl_lenient(run_files.decisions_path)
+    actions = read_jsonl_lenient(run_files.actions_path)
+    summary = read_json_object(run_files.summary_path)
+    usage = read_json_object(run_files.usage_path)
+    players_payload = read_json_object(run_files.players_path)
+    seat_assignment = read_json_object(run_files.seat_assignment_path)
+    board_spec = load_board_spec()
     snapshots = _read_snapshots(run_files.snapshots_dir)
     return _build_scorecard_from_logs(
         run_id=run_files.run_id,
@@ -40,8 +40,8 @@ def write_scorecard_artifacts(run_files: RunFiles) -> dict[str, Any]:
     scorecard = build_scorecard(run_files)
     run_files.write_json_artifact(run_files.scorecard_path, scorecard)
     run_files.write_json_artifact(run_files.scorecard_players_path, scorecard["players"])
-    _write_jsonl(run_files.scorecard_decisions_path, scorecard["decision_rows"])
-    _write_jsonl(run_files.scorecard_events_path, scorecard["event_rows"])
+    write_jsonl(run_files.scorecard_decisions_path, scorecard["decision_rows"])
+    write_jsonl(run_files.scorecard_events_path, scorecard["event_rows"])
     return scorecard
 
 
@@ -1014,61 +1014,15 @@ def _increment(mapping: dict[str, int], key: str) -> None:
     mapping[key] = mapping.get(key, 0) + 1
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            entries.append(parsed)
-    return entries
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _read_snapshots(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     snapshots: list[dict[str, Any]] = []
     for child in sorted(path.glob("turn_*.json")):
-        parsed = _read_json(child)
+        parsed = read_json_object(child)
         if parsed:
             snapshots.append(parsed)
     return snapshots
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
-    path.write_text(text, encoding="utf-8")
-
-
-def _resolve_repo_root() -> Path:
-    start = Path(__file__).resolve()
-    current = start if start.is_dir() else start.parent
-    for parent in [current, *current.parents]:
-        if (parent / "contracts").is_dir():
-            return parent
-    raise RuntimeError("Repo root not found (expected contracts/).")
-
-
-def _load_board_spec() -> dict[str, Any]:
-    board_path = _resolve_repo_root() / "contracts" / "data" / "board.json"
-    return json.loads(board_path.read_text(encoding="utf-8"))
 
 
 def _int(value: Any) -> int:
@@ -1093,8 +1047,3 @@ def _number_or_min(value: Any) -> float:
 
 def _number_or_zero(value: Any) -> float:
     return float(value) if isinstance(value, (int, float)) else 0.0
-
-
-def _normalize_space_key(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", name.strip())
-    return cleaned.strip("_").upper()

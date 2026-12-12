@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from .run_files import RunFiles
-from .writer_jsonl import append_jsonl
+from .writer_jsonl import append_jsonl, read_jsonl_lenient
 
 
 REVIEW_LABEL_VERSION = "review_label_v1"
@@ -80,19 +80,7 @@ def build_review_summary(run_files: RunFiles) -> dict[str, Any]:
 
 
 def read_review_labels(run_files: RunFiles) -> list[dict[str, Any]]:
-    if not run_files.review_labels_path.exists():
-        return []
-    labels: list[dict[str, Any]] = []
-    for line in run_files.review_labels_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            labels.append(parsed)
-    return labels
+    return read_jsonl_lenient(run_files.review_labels_path)
 
 
 def _label_id(run_id: str, payload: dict[str, Any], reviewed_at: str) -> str:

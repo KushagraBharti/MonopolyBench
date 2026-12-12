@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .run_files import RunFiles
-from .writer_jsonl import append_jsonl
+from .writer_jsonl import read_jsonl_lenient, write_jsonl
 
 
 EXPERIMENT_MANIFEST_VERSION = "experiment_manifest_v1"
@@ -171,10 +171,7 @@ def write_experiment_review_artifacts(
     )
     run_files.write_json_artifact(run_files.experiment_manifest_path, manifest)
     run_files.write_json_artifact(run_files.review_cost_aggregate_path, aggregate)
-    if run_files.review_cost_calls_path.exists():
-        run_files.review_cost_calls_path.unlink()
-    for row in usage_calls_jsonl(aggregate):
-        append_jsonl(run_files.review_cost_calls_path, row)
+    write_jsonl(run_files.review_cost_calls_path, usage_calls_jsonl(aggregate))
     return aggregate
 
 
@@ -227,7 +224,7 @@ def _collect_usage_rows(entries: list[dict[str, Any]], filename: str) -> list[di
     for entry in entries:
         run_dir = Path(str(entry.get("run_dir") or ""))
         run_id = str(entry.get("run_id") or "")
-        for row in _read_jsonl(run_dir / filename):
+        for row in read_jsonl_lenient(run_dir / filename):
             item = _with_usage_aliases(dict(row))
             item["batch_run_id"] = run_id
             item["batch_run_index"] = entry.get("run_index")
@@ -400,19 +397,3 @@ def _suggested_labels(row: dict[str, Any], item_type: str) -> list[str]:
     if item_type == "high_reasoning_tokens_call":
         labels.append("reasoning_token_outlier")
     return labels or ["manual_review"]
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            rows.append(parsed)
-    return rows

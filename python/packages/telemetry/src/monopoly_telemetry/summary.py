@@ -1,22 +1,22 @@
 from __future__ import annotations
 
-import json
-import re
-from pathlib import Path
 from typing import Any
 
-from .run_files import RunFiles
+from .board import load_board_spec, normalize_space_key
+from .run_files import RunFiles, read_json_object
+from .usage import _usage_for_decisions
+from .writer_jsonl import read_jsonl_lenient
 
 
 DEFAULT_STARTING_CASH = 1500
 
 
 def build_summary(run_files: RunFiles) -> dict[str, Any]:
-    events = _read_jsonl(run_files.events_path)
-    decisions = _read_jsonl(run_files.decisions_path)
-    actions = _read_jsonl(run_files.actions_path)
-    players_payload = _read_json(run_files.players_path)
-    board_spec = _load_board_spec()
+    events = read_jsonl_lenient(run_files.events_path)
+    decisions = read_jsonl_lenient(run_files.decisions_path)
+    actions = read_jsonl_lenient(run_files.actions_path)
+    players_payload = read_json_object(run_files.players_path)
+    board_spec = load_board_spec()
     summary = _build_summary_from_logs(
         run_id=run_files.run_id,
         events=events,
@@ -25,9 +25,7 @@ def build_summary(run_files: RunFiles) -> dict[str, Any]:
         players_payload=players_payload,
         board_spec=board_spec,
     )
-    from .usage import build_usage_report
-
-    usage = build_usage_report(run_files)
+    usage, _, _ = _usage_for_decisions(run_files, decisions)
     if usage["attempt_count"]:
         # Cost covers every physical call, including ones no resolved decision references.
         token_usage = summary.setdefault("token_usage", {})
@@ -250,9 +248,6 @@ def _build_decision_stats(decisions: list[dict[str, Any]]) -> tuple[dict[str, An
     latencies: list[int] = []
     token_usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     token_usage_seen = False
-    cost_total = 0.0
-    cost_seen = False
-    cost_missing = False
 
     for entry in resolved:
         for attempt in entry.get("attempts", []):
@@ -267,14 +262,6 @@ def _build_decision_stats(decisions: list[dict[str, Any]]) -> tuple[dict[str, An
                     if isinstance(value, int):
                         token_usage_totals[key] += value
                         token_usage_seen = True
-            if isinstance(raw, dict):
-                from .usage import _normalize_usage
-                cost = _normalize_usage(usage if isinstance(usage, dict) else {}, raw)["cost"]
-                if isinstance(cost, (int, float)):
-                    cost_total += float(cost)
-                    cost_seen = True
-                else:
-                    cost_missing = True
 
         latency = entry.get("latency_ms")
         if isinstance(latency, int):
@@ -290,16 +277,7 @@ def _build_decision_stats(decisions: list[dict[str, Any]]) -> tuple[dict[str, An
         "median_latency_ms": median_latency,
     }
 
-    token_usage: dict[str, Any] | None = None
-    if token_usage_seen or cost_seen:
-        token_usage = {}
-        if token_usage_seen:
-            token_usage.update(token_usage_totals)
-        if cost_seen or cost_missing:
-            # Match usage accounting v2: one unknown call cost makes the total unknown.
-            token_usage["total_cost"] = None if cost_missing else round(cost_total, 6)
-            token_usage["known_cost_subtotal"] = round(cost_total, 6)
-    return stats, token_usage
+    return stats, token_usage_totals if token_usage_seen else None
 
 
 def _median(values: list[int]) -> int:
@@ -371,54 +349,8 @@ def _collect_player_ids(
     return sorted(ids)
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            entries.append(parsed)
-    return entries
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
-
-
-def _resolve_repo_root() -> Path:
-    start = Path(__file__).resolve()
-    current = start if start.is_dir() else start.parent
-    for parent in [current, *current.parents]:
-        if (parent / "contracts").is_dir():
-            return parent
-    raise RuntimeError("Repo root not found (expected contracts/).")
-
-
-def _normalize_space_key(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", name.strip())
-    return cleaned.strip("_").upper()
-
-
-def _load_board_spec() -> dict[str, Any]:
-    repo_root = _resolve_repo_root()
-    board_path = repo_root / "contracts" / "data" / "board.json"
-    return json.loads(board_path.read_text(encoding="utf-8"))
 
 
 def _build_space_maps(board_spec: dict[str, Any]) -> tuple[dict[int, str], dict[int, int], dict[int, int]]:
@@ -436,7 +368,7 @@ def _build_space_maps(board_spec: dict[str, Any]) -> tuple[dict[int, str], dict[
         index = int(space.get("index", 0))
         name = str(space.get("name", ""))
         price = space.get("price")
-        space_key_by_index[index] = _normalize_space_key(name)
+        space_key_by_index[index] = normalize_space_key(name)
         price_by_index[index] = int(price) if price is not None else 0
         group = space.get("color_group") or space.get("group")
         if isinstance(group, str):

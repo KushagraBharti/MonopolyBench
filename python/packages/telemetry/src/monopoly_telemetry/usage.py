@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 from typing import Any
 
 from .run_files import RunFiles, evidence_paths
+from .writer_jsonl import read_jsonl_lenient, write_jsonl
 
 
 USAGE_ACCOUNTING_VERSION = "usage_accounting_v3"
@@ -14,11 +14,16 @@ USAGE_ACCOUNTING_VERSION = "usage_accounting_v3"
 FALLBACK_TRIGGERS = {"fallback_without_private_thought": "explicit_provider_refusal_after_same_model_retry"}
 
 
+def _usage_for_decisions(
+    run_files: RunFiles, decisions: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    attempts = _all_attempt_usage_rows(run_files, decisions)
+    per_decision = _decision_usage_rows(attempts)
+    return _aggregate_usage(run_files.run_id, attempts, per_decision), attempts, per_decision
+
+
 def build_usage_report(run_files: RunFiles, *, byok_aware: bool = False) -> dict[str, Any]:
-    decisions = _read_jsonl(run_files.decisions_path)
-    attempt_rows = _all_attempt_usage_rows(run_files, decisions)
-    decision_rows = _decision_usage_rows(attempt_rows)
-    report = _aggregate_usage(run_files.run_id, attempt_rows, decision_rows)
+    report, _, _ = _usage_for_decisions(run_files, read_jsonl_lenient(run_files.decisions_path))
     if byok_aware:
         # Usage v2 already adds BYOK upstream inference cost and keeps unknown cost null.
         report["source"] = "openrouter_and_byok_actuals"
@@ -26,12 +31,11 @@ def build_usage_report(run_files: RunFiles, *, byok_aware: bool = False) -> dict
 
 
 def write_usage_artifacts(run_files: RunFiles) -> dict[str, Any]:
-    decisions = _read_jsonl(run_files.decisions_path)
-    attempt_rows = _all_attempt_usage_rows(run_files, decisions)
-    decision_rows = _decision_usage_rows(attempt_rows)
-    report = _aggregate_usage(run_files.run_id, attempt_rows, decision_rows)
-    _write_jsonl(run_files.usage_attempts_path, attempt_rows)
-    _write_jsonl(run_files.usage_decisions_path, decision_rows)
+    report, attempt_rows, decision_rows = _usage_for_decisions(
+        run_files, read_jsonl_lenient(run_files.decisions_path)
+    )
+    write_jsonl(run_files.usage_attempts_path, attempt_rows)
+    write_jsonl(run_files.usage_decisions_path, decision_rows)
     run_files.write_json_artifact(run_files.usage_path, report)
     run_files.write_json_artifact(run_files.cost_report_path, _cost_report(report))
     return report
@@ -491,25 +495,3 @@ def _dict(value: Any) -> dict[str, Any]:
 
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            entries.append(parsed)
-    return entries
-
-
-def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(json.dumps(row, separators=(",", ":"), ensure_ascii=True) + "\n" for row in rows)
-    path.write_text(text, encoding="utf-8")
