@@ -140,8 +140,23 @@ def _check_archive(saved: Path, out: Path) -> None:
     (saved / "notes.txt").write_text("unrelated")
     with pytest.raises(FileExistsError):
         module.generate_analysis(saved)
-    manifest = module.export_archive(saved, out, plots=False)
+    # Two resolver stages, three usage records and four cloud requests.
+    details = [
+        dict(call_id=k, decision_id="d", resolver_stage=n, transport_attempt=t,
+             cost_status="known" if cost is not None else "unknown", total_cost=cost, estimated_cost=9)
+        for k, n, t, cost in (("lost", 0, 0, None), ("c0", 0, 1, .5), ("unused", 1, 0, None), ("c1", 1, 1, 1.25))
+    ]
+    cloud = saved / "cloud/execution_cost.json"
+    cloud.parent.mkdir()
+    cloud.write_text(json.dumps(dict(version="execution_cost_v1", calls=len(details), call_details=details)))
+    manifest = module.export_archive(saved, out, plots=False, copy_run=True)
     tables = out / "analysis/tables"
+    assert (out / "cloud/execution_cost.json").read_bytes() == cloud.read_bytes()
+    absent, = _csv(tables / "cloud_calls_outside_usage.csv")
+    summary, = _csv(tables / "run_summary.csv")
+    assert absent["call_id"] == "lost" and summary["cloud_call_records"] == "4"
+    assert (summary["cloud_cost"], summary["cloud_known_cost_subtotal"], summary["cloud_unknown_cost_calls"]) == (
+        "", "1.75", "2")
     assert (manifest["counts"]["decision_starts"], manifest["counts"]["decision_rows"]) == (2, 1)
     assert manifest["source_sha256"]["decisions.jsonl"] == sha256((saved / "run/decisions.jsonl").read_bytes()).hexdigest()
     d, = _csv(tables / "decisions.csv")
@@ -188,6 +203,11 @@ def _check_archive(saved: Path, out: Path) -> None:
     with pytest.raises(ValueError, match="Completion marker"):
         module.export_archive(saved, bad, plots=False)
     marker.unlink()
+    valid = cloud.read_bytes()
+    cloud.write_bytes(valid.replace(b'"c0"', b'"elsewhere"'))
+    with pytest.raises(ValueError, match="missing usage calls"):
+        module.export_archive(saved, bad, plots=False)
+    cloud.write_bytes(valid)
     calls = saved / "run/usage_attempts.jsonl"
     ledger = calls.read_bytes()
     rows = [json.loads(line) for line in ledger.splitlines()]

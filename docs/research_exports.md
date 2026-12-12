@@ -48,7 +48,7 @@ The v3 player projection assigned two meanings to `counterparty_player_id`. For 
 
 The archived twenty-game cohort has 944 `PROPERTY_PURCHASED` events. The event name alone cannot distinguish 475 direct purchases, 72 auction wins and 397 creditor receipts. The first stored balance happened to equal the opening balance in all 28 archived games. The fixture below covers a later first snapshot. These generic projection issues need separate evidence before attributing an error to a paper's independent calculation.
 
-## Standard analysis v3
+## Standard analysis v5
 
 The [runbook](../analysis/analysis_automated.md) replaces the in-place refresh workflow. The CLI builds a fresh archive outside the input tree. The cloud finalizer already wraps its staging directory in a ZIP. It includes the analysis once. The standalone CLI still produces a separate analysis ZIP. Generated files and original evidence have different roles.
 
@@ -62,7 +62,7 @@ Across all 28 saved games the 12,469 usage rows match recorded attempt identitie
 
 ### Which cost did a saved game record?
 
-Standard game tables v4 retain `cost` from the attempt ledger. The [historical accounting code](../python/packages/telemetry/src/monopoly_telemetry/execution_cost.py) adds upstream cost to an explicit BYOK call **or** to a zero gateway charge. A second measure, `credit_plus_byok`, counts gateway credits and adds upstream costs only for an explicit customer key in `raw_usage.is_byok`. A missing flag, amount required by that rule or unsettled bill leaves the second measure blank. The [OpenRouter field definitions](https://openrouter.ai/docs/cookbook/administration/usage-accounting) distinguish credits and provider cost. Neither measure establishes who ultimately paid an invoice. The prospective financing study has a separate approval ledger.
+Since v4, standard game tables retain `cost` from the attempt ledger. The [historical accounting code](../python/packages/telemetry/src/monopoly_telemetry/execution_cost.py) adds upstream cost to an explicit BYOK call **or** to a zero gateway charge. A second measure, `credit_plus_byok`, counts gateway credits and adds upstream costs only for an explicit customer key in `raw_usage.is_byok`. A missing flag, amount required by that rule or unsettled bill leaves the second measure blank. The [OpenRouter field definitions](https://openrouter.ai/docs/cookbook/administration/usage-accounting) distinguish credits and provider cost. Neither measure establishes who ultimately paid an invoice. The prospective financing study has a separate approval ledger.
 
 | Archived calls | Recorded cost coverage | Recorded subtotal | Credit plus BYOK coverage | Credit plus BYOK subtotal |
 |---|---:|---:|---:|---:|
@@ -71,7 +71,15 @@ Standard game tables v4 retain `cost` from the attempt ledger. The [historical a
 
 In the twenty games the two measures cover exactly the same calls. Router credits sum to $76.044988 and explicit BYOK upstream amounts to $65.3492444. All $0.313606 of the difference comes from 14 non-BYOK calls with zero gateway cost and positive upstream cost. All 14 are HTTP 200 replies with a 502 error inside the choice and a valid second attempt. For instance, see [game 20, decision 274](../saved_games/railway-research-8-games-2026-10-26/game-20-115turns-0d6c065e/run/decisions.jsonl#L550). Retrying did not erase the first usage record. The earlier ledgers have no raw payer flag. Do not treat those missing values as zero or add the two columns together.
 
-To check this directly, filter the original `run/usage_attempts.jsonl` files by `usage_accounting_version`. The twenty games use `usage_accounting_v3` and the eight earlier games use `usage_accounting_v1`. Read decimal amounts, count every row and keep the non-null `cost` values. On the same v3 rows sum `raw_usage.cost` and add `raw_usage.cost_details.upstream_inference_cost` when `raw_usage.is_byok` is true. The [CSV projection](../python/packages/telemetry/src/monopoly_telemetry/saved_tables.py) checks decision, call, seat and attempt identities, including extra interrupted requests with their own IDs. It uses the ledger's normalized gateway and upstream amounts. These agree with the raw fields on every covered v3 call.
+To check this directly, filter the original `run/usage_attempts.jsonl` files by `usage_accounting_version`. The twenty games use `usage_accounting_v3` and the eight earlier games use `usage_accounting_v1`. Read decimal amounts, count every row and keep the non-null `cost` values. On the same v3 rows sum `raw_usage.cost` and add `raw_usage.cost_details.upstream_inference_cost` when `raw_usage.is_byok` is true. The [CSV projection](../python/packages/telemetry/src/monopoly_telemetry/saved_usage.py) checks decision, call, seat and attempt identities, including extra interrupted requests with their own IDs. It uses the ledger's normalized gateway and upstream amounts. These agree with the raw fields on every covered v3 call.
+
+### How many requests left the decision loop?
+
+A decision may have a corrective retry or a changed response format. A request within either stage may fail and be sent again. Compare the two ledgers separately. The [cloud client](../python/packages/arena/src/monopoly_arena/cloud_client.py) records a request intent before transmission. That alone cannot prove a provider received it.
+
+- The twenty games contain 6,989 decisions, 8,679 resolved attempts and 8,687 cloud request records. All 8,679 usage IDs have the same decision and stage in the cloud data. The eight additional records are five timeouts and three network errors, each followed by transport attempt 1 in the same initial stage. None has an HTTP status, generation ID or known cost. In the full cloud ledger, 7,076 prices are known, 1,603 are missing and eight are unresolved. The full cost remains unknown.
+- Version 5 reads `cloud/execution_cost.json` once per game if present. It is available in staging before the final ledger is packaged. The 20 files total 5,798,352 bytes. Their call details agree with all 8,687 records in `cloud/ledger.json`. Only the extra rows need a separate table. Missing call IDs, duplicate IDs, an unmatched usage row, a wrong stage or a contradictory generation invalidate the join. Neither estimates nor unverified amounts enter the known subtotal.
+- Supply the game root for this check. The manifest fingerprints the cost file separately under `cloud_source_sha256`. The `--copy-run` option includes this one file alongside the raw run and quality checks. The CLI does not copy the cloud request store. When the file is absent the cloud counts are unavailable. A present, verified empty ledger reports zero.
 
 ### Software measurements
 

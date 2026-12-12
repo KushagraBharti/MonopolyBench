@@ -14,13 +14,13 @@ PY=python/.venv/bin/python
 "$PY" -B scripts/standardize_saved_games.py "$GAME" --output-dir output/saved-analysis
 ```
 
-Several names can share a command. Each game publishes separately under `output/saved-analysis/$GAME/` after passing the checks. Publication refuses an existing destination. The CLI requires explicit names. Use `--tables-only` to omit PNG generation or `--copy-run` to copy the raw game and quality checks into the new folder. The latter is a private working copy. A flat input copies recognized run artifacts only. Keep the original cloud records, storage manifest and release ZIP separately.
+Several names can share a command. Each game publishes separately under `output/saved-analysis/$GAME/` after passing the checks. Publication refuses an existing destination. The CLI requires explicit names. Use `--tables-only` to omit PNG generation or `--copy-run` to copy the raw game, quality checks and `cloud/execution_cost.json` when present into the new folder. The latter is a private working copy. Give the saved game root to include the cloud evidence. A flat input copies only recognized run artifacts and the named supporting files. Keep the original cloud records, storage manifest and release ZIP separately.
 
 | Output | How to use it |
 |---|---|
 | `saved_game_manifest.json` and `analysis/manifest.json` | Locate the source, check version labels, SHA-256 digests and row counts. Resolve source paths from the exported game folder. |
 | `analysis/coverage/` | Inspect file presence and logical sizes. Optional files vary across vintages. Presence alone says nothing about replay success. |
-| `analysis/tables/` | Reconcile participants and final balances with the source. Count resolutions once. Check observed calls, unlinked charges, alternate models, unknown totals and explicit subtotals. |
+| `analysis/tables/` | Reconcile participants and final balances with the source. Count resolutions once. Compare `usage_rows` with `cloud_call_records` where available. `cloud_calls_outside_usage.csv` lists extra requests. Never add the two ledgers or count a transport retry as another model decision. |
 | `analysis/expanded_metrics/` | Inspect trade, auction, acquisition, mortgage and shock episodes. The v4 player-role table has two rows per trade. Use the episode table for offer terms and outcome counts. |
 | `analysis/plots/` | Check canonical checkpoints, decision and event frequencies, and reported provider values. A later terminal observation stays in the tables. |
 | `analysis/reports/` | Read the run report, coverage and column definitions. |
