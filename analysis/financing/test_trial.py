@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from analysis.financing import study
 from analysis.financing.portfolios import BOARD, make_deeds
-from analysis.financing.trial import design, prepare
+from analysis.financing.trial import design, prepare, review
 from analysis.financing.trial.exclusions import EXAMPLES
 from analysis.financing.trial.game import Position
 from analysis.financing.trial.oracle import certify
@@ -26,6 +26,7 @@ def example(alt=3, house=False):
     return {"entry_cash": (122 if alt == 3 else 92) - 50 * house,
             "bill": 700 if alt == 3 else 800, "cap": 383 if alt == 3 else 513,
             "common_pledge": "BOARDWALK", "targets": targets,
+            "proposals": 1,
             "deeds": [dict(board[k], houses=int(house and k == "ST_CHARLES_PLACE")) for k in keys]}
 
 
@@ -35,7 +36,7 @@ def fixture_folder():
     Path("output").mkdir(exist_ok=True)
     with (tempfile.TemporaryDirectory(dir=Path("output")) as tmp,
           patch.dict(design.PHASES, pilot=1),
-          patch.object(prepare.secrets, "token_hex", return_value="0" * 64),
+          patch.object(prepare.secrets, "token_hex", side_effect=lambda n: "0" * (2 * n)),
           patch.object(prepare, "draw", return_value=[example()]),
           patch.object(prepare, "prior_holdings", return_value=set())):
         root = Path(tmp)
@@ -65,6 +66,17 @@ class Trial(unittest.TestCase):
                     certify(bad, (alt, house))
 
         case = example(3, True)
+        prices = {d["key"]: (d["group"], d["principal"], d["house_sale_value"])
+                  for d in make_deeds(json.loads(BOARD.read_bytes()))}
+        wins = review.check_case(case, prices, 1)
+        # Moving the bill and cash together preserves every attainable payment
+        # but produces an obligation outside the declared historical grid.
+        with self.assertRaisesRegex(ValueError, "historical bill"):
+            review.check_case(dict(case, entry_cash=case["entry_cash"] + 1, bill=701), prices, 1)
+        # This prefix already pledged the protected deed. A sibling win is
+        # still possible, even though the assigned instruction is lost.
+        self.assertEqual(review.signed({"status": "paused", "arm": "four"}, case, wins,
+                                       False, {"PACIFIC_AVENUE"}, False), (0, -1, 0, 1))
         game = fixture_position(case, "four", "reversed")
         with self.assertRaisesRegex(ValueError, "absent"):
             game.apply("mortgage:VIRGINIA_AVENUE")
@@ -96,6 +108,10 @@ class Trial(unittest.TestCase):
             rows = data["schedule"]
             self.assertCountEqual([(r["arm"], r["order"], r["repeat"]) for r in rows],
                                   product(design.ARMS, design.ORDERS, design.REPEATS))
+            flipped = design.schedule([case], data["record"]["seed"], "0f")
+            for a, b in zip(rows, flipped, strict=True):
+                other = {"four": "alternate", "alternate": "four"}.get(a["arm"], a["arm"])
+                self.assertEqual(b, dict(a, arm=other))
             with self.assertRaises(FileExistsError):
                 prepare.publish(folder / "design.json", {})
             # A power loss before publication can resume only the same commitment.

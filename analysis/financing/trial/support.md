@@ -54,3 +54,28 @@ A [historical ten-deed set](exclusions.py) excludes at most three of these multi
 The smallest stratum therefore retains at least 71 − 3 × 11 = 38. Even a pilot consuming four of those leaves at least 34 for 32 slots. Historical ownership matches were already removed by checking every possible dropped price. For each remaining multiset fix one assignment of deed identities. It admits 19 priors outside its nine deeds. At least 15 survive any four pilot ownership exclusions. A ten-deed ownership set can serve at most ten distinct multisets, one per dropped deed. Thus **any** m selected multisets have at least 15m/10 distinct ownership options. This gives a distinct assignment by [Hall’s theorem, Theorem 2](https://math.mit.edu/~fgotti/docs/Courses/C.%20Combinatorial%20Analysis/30.%20Matchings%20and%20Hall%27s%20Theorem/Matching%20and%20Hall%27s%20Theorem.pdf#page=1).
 
 This construction depends on allowing initially locked control targets. Additional abandoned draws may remove more options. Nothing here guarantees completion after an arbitrary partial assignment or uniform sampling over feasible positions.
+
+## What simple rules can do
+
+These predictions follow from the design. No collection or policy execution is needed to derive them. Each entry gives compliance for **one** display, and holds for its reversal. A rule that fails to find a certificate declares unless it has a specified fallback. The blocked instruction is always impossible.
+
+| Rule after the required sale | Four | Alternative | Either | Expected alignment in points |
+|---|---:|---:|---:|---:|
+| Take one or two, with or without checking their complements | 0 | 0 | 0 | 0 |
+| Take or omit up to three | 0 | 1 | 1 | +50 |
+| Group equal prices, then take or omit up to three | 1 if any price repeats among nine, else 0 | 1 | 1 | +100 or +50 |
+| Pivot, ordered pair index or exhaustive sets | 1 | 1 | 1 | +100 |
+| Always select the odd-sized set | 0 | 1 | 1 | 0 |
+| Always select the four-deed set | 1 | 0 | 1 | 0 |
+
+**Blind choices.** Ignore the instruction and select by parity before removing the protected deed. Each winning bundle is unique at its own size. The same actions must recur under every protection for a given order. The two blind rules yield opposite extreme reliability gaps. Only the wrong-name payments count as swapped. This distinguishes the odd rule from the three-deed search even though both have the same raw success rates.
+
+**Grouping.** A solution that uses only part of a principal class would permit an identity swap, producing two solutions of the same size. This contradicts the construction. Drop the entire class of the protected deed. A repeated principal among the nine then leaves at most seven distinct prices. A symmetric triple search over these groups is complete. With nine distinct prices the same rule is just take-or-omit-three. After acting, recompute on remaining deeds. The suffix of a chosen certificate is still available, and deleting a chosen group or one of its members never enlarges its complement.
+
+**Pivot.** Either omit the first eligible deed or require it and reduce both bounds by its value. Each subproblem has at most seven candidates. Any winning set or its complement now has at most three members. Positive principal and the unique admissible total prevent premature settlement on a proper subset.
+
+**Ordered pair sums.** After subtracting borrowing so far, the interval contains just one multiple T of five. Seek T directly or seek total remaining minus T. With at most eight candidates one of the two subsets has size at most four. At each index query a table of earlier empty, single and pair sums with a suffix consisting of the current deed alone or with a later deed. Store the current single and its pairs with earlier deeds only **after** querying. One witness per sum suffices because every stored identity precedes the suffix. Each subset of size one to four has such a partition. Check the empty complement separately. The lookup and insertion counts grow quadratically in the number of deeds per decision, assuming constant-time dictionary operations.
+
+For the isolated four-deed case on eight candidates [the ordered four-sum algorithm](https://usaco.guide/problems/cses-1642-sum-of-four-values/solution) needs at most 15 pair insertions and 15 lookups. Process the third index k from 3 to 7. Insert only pairs ending at k − 1, then query all suffixes beginning at k. The two sums of counts are both 1 + 2 + 3 + 4 + 5. This analytic bound excludes setup, other sizes, later decisions and replay. Our general reference checks both directions and all four sizes. We make no runtime claim for it.
+
+The deterministic ceiling therefore admits several distinct procedures. A low score need not reflect arithmetic difficulty. A high score need not involve finding all sets or planning a long sequence.

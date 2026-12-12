@@ -135,10 +135,20 @@ def draw(seed, phase, excluded):
             raise ValueError(f"No admissible portfolio at slot {index}. Retain the seed and stop.")
 
 
-def schedule(cases, seed):
+def schedule(cases, seed, allocation):
+    """Randomize focal labels independently of both the portfolio generator and slot order."""
     rows = [{"case": i, "arm": arm, "order": order, "repeat": repeat}
             for i, arm, order, repeat in product(range(len(cases)), ARMS, ORDERS, REPEATS)]
     Random("schedule/" + seed).shuffle(rows)
+    bits = int(allocation, 16)
+    first = set()
+    for row in rows:
+        if row["arm"] not in ("four", "alternate"):
+            continue
+        i = (row["case"] * len(ORDERS) + ORDERS.index(row["order"])) * len(REPEATS) + row["repeat"] - 1
+        alternative_first = bool(bits & (1 << i))
+        row["arm"] = "alternate" if alternative_first == (i not in first) else "four"
+        first.add(i)
     return rows
 
 

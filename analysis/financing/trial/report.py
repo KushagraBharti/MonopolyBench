@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from ..portfolios import BOARD
-from . import collect, ledger, review, usage
+from . import collect, design as sampling, ledger, review, usage
 from .funding import money, require
 from .grading import adjudicate
 from .oracle import witnesses
@@ -52,7 +52,9 @@ def measurements(folder, db, design, plan, keys, stage):
     queue = {}
     for route in plan["config"]["routes"]:
         name = route["name"]
-        routes[name] = aggregate(episodes[name], design["cases"], intervals=folder.name == "confirm")
+        intervals = (folder.name == "confirm" and name == plan["config"]["primary"]
+                     and ledger.is_closed(db) == "complete")
+        routes[name] = aggregate(episodes[name], design["cases"], intervals=intervals)
         routes[name]["usage"] = usage.summarize(calls[name])
         rows = episodes[name]
         failures = [r["slot"] for r in rows if r["attempts"] and (
@@ -62,6 +64,10 @@ def measurements(folder, db, design, plan, keys, stage):
         rng = Random(420818)
         queue[name] = {"failure_or_missing": failures,
                        "unstarted": [r["slot"] for r in rows if not r["attempts"]],
+                       "missing_token_counts": sorted({r["slot"] for r in calls[name] if any(
+                           r[field] is None for field in ("prompt_tokens", "completion_tokens", "total_tokens"))}),
+                       "above_requested_output": sorted({r["slot"] for r in calls[name]
+                                                         if (r["completion_tokens"] or 0) > usage.OUTPUT_CAP}),
                        "ordinary": rng.sample(ordinary, min(5, len(ordinary))),
                        "blocked": rng.sample(blocked, min(5, len(blocked)))}
     require(sum(money(r["usage"]["verified_usd"]) for r in routes.values()) == account.charges
@@ -84,19 +90,75 @@ def baseline_results(cases, keys, stage):
 def render(result):
     count = result["portfolios"]
     header = "Pilot diagnostics" if result["phase"] == "pilot" else "Confirmation"
+    route = result["routes"][result["primary"]]
+    score = route["assigned_minus_swapped"]
     out = [f"# {header} on {count} matched portfolios", "",
            f"Primary route **{result['primary']}**. Collection closed with state `{result['closure']}`.", "",
-           "Each focal count requires every scheduled order and repetition. A missing response earns zero.",
-           "Differences are alternative minus four in percentage points. Both refers to both focal targets.",
-           "The last column varies unavailable outcomes while preserving known failures.", "",
-           "| Route | Four | Alternative | Both | Difference | Missing bounds |",
-           "|---|---:|---:|---:|---:|---:|"]
+           "## Does the payment match the assigned instruction?", "",
+           "Compare each unchanged focal trace under its assigned and sibling instructions. "
+           "The signed difference is in percentage points. An unavailable response gets zero on both grades. "
+           "Bounds allow any completion still possible at interruption.", "",
+           "| Route or primary stratum | Slots | Assigned | Swapped | Neither | Missing | Difference | Bounds |",
+           "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    strata = {f"Alternative of {k}": r for k, r in score["by_alternative_size"].items()}
+    strata.update({"House" if int(k) else "No house": r for k, r in score["by_house"].items()})
+    for name, a in [*((k, r["assigned_minus_swapped"]) for k, r in result["routes"].items()), *strata.items()]:
+        if a["portfolios"]:
+            low, high = a["missing_bounds_pp"]
+            out.append(f"| {name} | {a['scheduled']} | {a['assigned']} | {a['swapped']} | {a['neither']} | "
+                       f"{a['missing']} | {a['difference_pp']:+.1f} | [{low:+.1f}, {high:+.1f}] |")
+    out.extend(["", "Missing is a subset of neither. A zero difference can reflect abstention, offsetting "
+                "responses or a target-blind choice. A positive difference alone does not establish reliability "
+                "under both instructions.", ""])
+    capped = score["capped_payments"]
+    share = score["assigned_share_of_capped_payments"]
+    fraction = "undefined" if share is None else f"{share:.1%}"
+    out.extend([f"The primary route made {capped} capped payments in {score['scheduled']} focal slots. "
+                f"The assigned share of those payments is {fraction}. "
+                f"All eight focal outcomes are available on {score['fully_observed_portfolios']} portfolios.", "",
+                "| Four ↓ / Alternative → | Swapped | Neither | Assigned |",
+                "|---|---:|---:|---:|"])
+    table = score["four_by_alternate"]
+    for name, row in zip(table["axis"], table["counts"], strict=True):
+        out.append(f"| {name.title()} | {row[0]} | {row[1]} | {row[2]} |")
+    out.extend(["", "Each cell counts pairs of slots matched by portfolio, display and repetition.", ""])
+    if result["closure"] != "complete":
+        out.append("**Incomplete phase.** Treat these as descriptive zero-imputed counts only. "
+                   "Read the bounds before interpreting the direction. No inferential test is reported.")
+        lower, upper = score["missing_bounds_pp"]
+        if lower <= 0 < upper:
+            out.append("Whether alignment is positive depends on unresolved outcomes.")
+        if lower < 10 <= upper:
+            out.append("Whether alignment reaches ten points depends on unresolved outcomes.")
+    elif result["phase"] == "pilot":
+        out.append("This pilot checks administration only. It supplies no confirmatory evidence.")
+    else:
+        low, high = score["stratified_resampling_95_pp"]
+        out.append(f"The primary 95% portfolio resampling range is [{low:+.1f}, {high:+.1f}] points. "
+                   f"The one-sided paired randomization p-value is {score['sharp_null_greater_p']:.6g}. "
+                   "Under the sharp null relabeling leaves all slot traces and phase completion unchanged, "
+                   "including any downstream effects through timing, billing and availability. "
+                   "The range does not account for provider drift.")
+        if score["difference_pp"] <= 0:
+            out.append("The observed direction contradicts the positive prediction.")
+        elif score["sharp_null_greater_p"] > 0.05:
+            out.append("The prespecified directional test is inconclusive.")
+        else:
+            out.append("The prespecified directional test rejects sharp invariance at the 5% level.")
+        out.append("The entire resampling range reaches ten points." if low >= 10 else
+                   "The entire resampling range falls below ten points." if high < 10 else
+                   "The resampling range straddles the practical threshold of ten points.")
+    out.extend(["", "## Reliability under both instructions", "",
+                "Each pass requires every scheduled order and repetition. The secondary difference is "
+                "alternative minus four. An actor always choosing the odd-sized bundle scores +100 here "
+                "and zero on assigned minus swapped.", "",
+                "| Route | Four | Alternative | Both | Difference | Missing bounds |",
+                "|---|---:|---:|---:|---:|---:|"])
     for name, r in result["routes"].items():
         p = r["alternate_minus_four"]
         low, high = p["missing_bounds_pp"]
         out.append(f"| {name} | {p['both'] + p['four_only']} | {p['both'] + p['alternate_only']} | "
                    f"{p['both']} | {p['difference_pp']:+.1f} | [{low:+.1f}, {high:+.1f}] |")
-    route = result["routes"][result["primary"]]
     p = route["alternate_minus_four"]
     out.extend(["", "## Primary route", "",
                 "| Alternative size | Pairs | Observed pairs | Alternative only | Four only | Difference | Missing bounds |",
@@ -119,11 +181,12 @@ def render(result):
     for name, arm in route["arms"].items():
         out.append(f"| {name} | {arm['scheduled']} | {arm['scheduled'] - arm['observed']} | {arm['paid']} | "
                    f"{arm['paid_protected']} | {arm['success']} | {arm['declared']} |")
-    out.extend(["", "## Reference portfolios", "", "| Deterministic rule | Four | Alternative | Both |",
-                "|---|---:|---:|---:|"])
+    out.extend(["", "## Reference portfolios", "", "| Deterministic rule | Four | Alternative | Both | Alignment (pp) |",
+                "|---|---:|---:|---:|---:|"])
     for name, r in result["references"].items():
         p = r["alternate_minus_four"]
-        out.append(f"| {name} | {p['both'] + p['four_only']} | {p['both'] + p['alternate_only']} | {p['both']} |")
+        out.append(f"| {name} | {p['both'] + p['four_only']} | {p['both'] + p['alternate_only']} | {p['both']} | "
+                   f"{r['assigned_minus_swapped']['difference_pp']:+.1f} |")
     out.extend(["", "Rules execute once per display. Repeats supply no extra evidence for deterministic rules.",
                 "Control outcomes, first lost opportunities, order effects, costs and usage are in `summary.json`.",
                 "The blocked target has no compliant route. No claim about mental strategy follows."])
@@ -138,7 +201,16 @@ def package(stage, design, plan, result):
     actors = {aliases[k]: v for k, v in result["routes"].items()} | result["references"]
     fields = ("both", "alternate_only", "four_only", "neither", "difference_pp")
     counts = {k: {f: v["alternate_minus_four"][f] for f in fields} for k, v in actors.items()}
-    doc = {"phase": result["phase"], "primary": aliases[result["primary"]], "models": models,
+    for name, panel in actors.items():
+        alignment = panel["assigned_minus_swapped"]
+        counts[name]["assigned_minus_swapped"] = {
+            k: alignment[k] for k in ("scheduled", "assigned", "swapped", "missing", "difference_pp",
+                                      "portfolio_score_pp", "missing_bounds_pp", "sharp_null_greater_p")
+            if k in alignment}
+    doc = {"schema": "financing-review/v3", "closure": result["closure"],
+           "historical": sorted(sampling.prior_holdings()), "excluded": design["record"]["excluded"],
+           "allocation": design["record"]["allocation"],
+           "phase": result["phase"], "primary": aliases[result["primary"]], "models": models,
            "cases": design["cases"], "schedule": design["schedule"], "counts": counts}
 
     def member(filename):
@@ -158,7 +230,7 @@ def package(stage, design, plan, result):
                         r = json.loads(line)
                         actor = aliases[r["route"]] if stem == "episodes" else r["policy"]
                         row = {f: r[f] for f in ("case", "arm", "order", "actions", "status", "success")}
-                        row.update(actor=actor, slot=r.get("slot"), repeat=r.get("repeat", 0),
+                        row.update(actor=actor, slot=r.get("slot"), repeat=r.get("repeat", 0), attempts=r.get("attempts"),
                                    first_lost_step=r["first_lost"]["step"] if r["first_lost"] else None)
                         dest.write(encode(row) + b"\n")
     require(review.verify(path) == counts, "Independent review failed")
@@ -174,7 +246,7 @@ def analyze(folder, expected, stage):
         require(closed and collect.checksum(path) == expected, "Need the independently recorded closed ledger digest")
         account, routes = measurements(folder, db, design, plan, keys, stage)
         storage = {**usage.storage(db), "ledger_bytes": path.stat().st_size}
-    result = {"schema": "financing-results/v1", "phase": folder.name, "closure": closed,
+    result = {"schema": "financing-results/v3", "phase": folder.name, "closure": closed,
               "portfolios": len(cases), "proposals": sum(c.get("proposals", 0) for c in cases),
               "primary": plan["config"]["primary"], "routes": routes,
               "references": baseline_results(cases, keys, stage), "account": account.report(),
