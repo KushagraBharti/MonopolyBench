@@ -14,7 +14,7 @@ from monopoly_arena import financing
 
 from . import ledger
 from .design import MAX_STEPS, display
-from .funding import HISTORICAL_USD, check_routes, interpret, money, require, unique_object
+from .funding import HISTORICAL_USD, check_routes, interpret, money, price_limit, require, unique_object
 from .game import Position
 from .prepare import ROOT, checksum, digest, encode, private_root, publish, reviewed_pilot, verify
 
@@ -34,8 +34,13 @@ class Account:
         self.held += result.held
         self.statuses[result.status] += 1
 
-    def report(self):
+    def report(self, plan):
+        ceiling = money(plan["ceiling_usd"])
+        exposure = money(plan["prior_usd"]) + self.charges + self.held
         return {"attempts": self.attempted, "verified_usd": str(self.charges), "held_usd": str(self.held),
+                "prior_usd": plan["prior_usd"], "cumulative_ceiling_usd": plan["ceiling_usd"],
+                "charges_plus_holds_usd": str(exposure),
+                "remaining_usd": str(ceiling - exposure) if not self.held else None,
                 "status": dict(self.statuses), "billing_complete": not self.held}
 
 
@@ -113,7 +118,8 @@ def starting_cost(folder, config, accepted, opening=None):
     require(folder.name in ("pilot", "confirm"), "Unknown phase")
     if folder.name == "pilot":
         require(accepted is None, "A pilot cannot inherit a confirmation")
-        previous = money(opening) if opening is not None else HISTORICAL_USD
+        require(type(opening) in (str, int, Decimal), "Reconcile all earlier study costs and unresolved holds first")
+        previous = money(opening)
         require(previous >= HISTORICAL_USD, "Cannot discard previous expenditure")
         return previous, set()
     require(accepted, "Review and accept the sealed pilot report before confirmation")
@@ -134,8 +140,7 @@ def freeze(folder, config, ceiling, accepted=None, opening=None):
     check_routes(config)
     design, design_sha = verify(folder)
     require(design["record"]["accepted_pilot"] == accepted, "Pilot approval does not match the draw")
-    if folder.name == "pilot" and design["record"]["parents"]:
-        require(opening is not None, "Reconcile all earlier study costs and unresolved holds first")
+    require(type(ceiling) in (str, int, Decimal), "Use an exact cumulative ceiling")
     if folder.name == "confirm":
         require(opening is None, "Confirmation inherits its pilot's spending")
     prior, _ = starting_cost(folder, config, accepted, opening)
@@ -143,7 +148,7 @@ def freeze(folder, config, ceiling, accepted=None, opening=None):
             "Cumulative ceiling cannot cover one full reservation on each route in turn")
     destination = folder / "collection"
     destination.mkdir(mode=0o700, exist_ok=False)
-    plan = {"schema": "financing-collection/v2", "design_sha256": design_sha, "config": config, "prior_usd": str(prior),
+    plan = {"schema": "financing-collection/v3", "design_sha256": design_sha, "config": config, "prior_usd": str(prior),
             "ceiling_usd": str(ceiling), "pilot_sha256": accepted, "httpx": httpx.__version__,
             "frozen_utc": ledger.utc()}
     identity = publish(destination / "plan.json", plan)
@@ -154,9 +159,9 @@ def freeze(folder, config, ceiling, accepted=None, opening=None):
 def load(folder):
     design, design_sha = verify(folder)
     raw = (folder / "collection/plan.json").read_bytes()
-    plan = json.loads(raw, object_pairs_hook=unique_object)
+    plan = json.loads(raw, object_pairs_hook=unique_object, parse_float=price_limit)
     check_routes(plan["config"])
-    require(plan["schema"] == "financing-collection/v2"
+    require(plan["schema"] == "financing-collection/v3"
             and raw == encode(plan) + b"\n" and plan["design_sha256"] == design_sha
             and plan["pilot_sha256"] == design["record"]["accepted_pilot"]
             and plan["httpx"] == httpx.__version__, "Plan, environment or design mismatch")
@@ -173,7 +178,8 @@ def operate(folder, mode, *, approved=None, ceiling=None, limit=None):
     path = folder / "collection/ledger.sqlite"
     require(mode in ("status", "send", "close"), "Unknown operation")
     if mode == "send":
-        require(identity == approved and money(ceiling) == money(plan["ceiling_usd"]),
+        require(identity == approved and type(ceiling) in (str, int, Decimal)
+                and money(ceiling) == money(plan["ceiling_usd"]),
                 "Approval must match the exact plan and cumulative USD ceiling")
         require(limit is None or limit > 0, "Request limit must be positive")
     with ledger.locked(path, identity, writer=mode != "status") as db:
@@ -188,8 +194,7 @@ def operate(folder, mode, *, approved=None, ceiling=None, limit=None):
                 db.execute("INSERT INTO closure VALUES (1, ?, ?, ?)",
                            (closed, ledger.utc(), account.replay.hexdigest()))
         result = {"plan_sha256": identity, "closure": closed, "state": closed or reason,
-                  "prior_usd": plan["prior_usd"], "cumulative_ceiling_usd": plan["ceiling_usd"],
-                  **account.report()}
+                  **account.report(plan)}
         if closed:
             result["ledger_sha256"] = checksum(path)
         return result
@@ -212,7 +217,7 @@ def main():
             cmd.add_argument("--max-requests", type=int, help="Pause after this many new model requests")
     args = cli.parse_args()
     if args.action == "freeze":
-        config = json.loads(args.routes.read_bytes(), object_pairs_hook=unique_object)
+        config = json.loads(args.routes.read_bytes(), object_pairs_hook=unique_object, parse_float=price_limit)
         print("Plan SHA-256", freeze(args.folder, config, args.ceiling_usd, args.accept_pilot, args.prior_usd))
     elif args.action == "send":
         print(json.dumps(operate(args.folder, "send", approved=args.approve_plan,

@@ -1,6 +1,6 @@
 """OpenRouter route, price and billing checks. Grades play no role in spending."""
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 import json
 import re
 
@@ -8,6 +8,8 @@ from monopoly_arena.financing import OUTPUT_CAP, parse_choice
 
 # Earlier reconciled expenditure rounded up to the next cent. No approval carries over.
 HISTORICAL_USD = Decimal("8.37")
+UNIT = Decimal("1e-18")
+MAX_AMOUNT = Decimal("100000000")
 FIELDS = {"name", "model", "endpoint", "provider", "byok", "prompt", "completion", "reserve_usd"}
 SLUG = r"[a-zA-Z0-9][a-zA-Z0-9_.-]*"
 
@@ -26,16 +28,39 @@ def unique_object(pairs):
 def decode(raw):
     def reject(value):
         raise ValueError(f"Nonfinite number {value}")
-    return json.loads(raw, object_pairs_hook=unique_object, parse_float=Decimal, parse_constant=reject)
+    try:
+        return json.loads(raw, object_pairs_hook=unique_object, parse_float=Decimal, parse_constant=reject)
+    except InvalidOperation:
+        raise ValueError("Unrepresentable JSON number") from None
 
 
-def money(value):
+def price_limit(text):
+    """Provider prices go on the wire as JSON numbers. Never silently round a ceiling."""
+    value = float(text)
+    require(money(value) == money(text), "Price limit would be rounded in the request")
+    return value
+
+
+def money(value, *, hold=False):
+    """Bound individual prices and receipts. Retain up to 18 decimal places."""
+    if isinstance(value, str):
+        require(re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value),
+                "Invalid dollar amount")
     try:
         result = Decimal(str(value))
     except InvalidOperation:
         raise ValueError("Invalid dollar amount") from None
-    require(result.is_finite() and 0 <= result <= 100_000_000 and result.as_tuple().exponent >= -18,
-            "Invalid dollar amount")
+    require(result.is_finite() and result >= 0, "Invalid dollar amount")
+    if result > MAX_AMOUNT:
+        # A hold is a floor pending manual reconciliation, never an upper bound.
+        require(hold, "Dollar amount outside the accounting range")
+        return MAX_AMOUNT
+    if result.as_tuple().exponent < -18:
+        rounded = result.quantize(UNIT, rounding=ROUND_CEILING)
+        require(hold or rounded == result, "Dollar amount exceeds supported precision")
+        result = rounded.normalize()
+    if not result and result.as_tuple().exponent > 0:
+        return Decimal(0)
     return result
 
 
@@ -52,7 +77,8 @@ def check_routes(config):
         names.add(r["name"])
         models.add(r["model"])
         require(all(type(r[k]) in (int, float) and money(r[k]) > 0 for k in ("prompt", "completion"))
-                and money(r["reserve_usd"]) > 0, "Missing price or reserve")
+                and type(r["reserve_usd"]) in (str, int) and money(r["reserve_usd"]) > 0,
+                "Supply numeric token prices and an exact string or integer for the dollar reserve")
     require(config["primary"] in names, "Select one primary route")
 
 
@@ -110,7 +136,7 @@ def unresolved(usage, reserve):
     amounts = [Decimal(0)]
     for raw in (usage.get("cost"), upstream):
         try:
-            amounts.append(money(raw))
+            amounts.append(money(raw, hold=True))
         except ValueError:
             pass
     observed = max(amounts) if usage.get("is_byok") is False else sum(amounts)

@@ -14,7 +14,7 @@ from monopoly_arena import financing
 
 from analysis.financing.test_trial import fixture_folder
 from analysis.financing.trial import collect, ledger, prepare, references, report, review, usage
-from analysis.financing.trial.funding import check_endpoint, interpret
+from analysis.financing.trial.funding import check_endpoint, check_routes, interpret, price_limit
 from analysis.financing.trial.statistics import aggregate, paired_score, randomization_tail
 
 SOL = json.loads((prepare.HERE / "routes.example.json").read_bytes())["routes"][0]
@@ -54,7 +54,7 @@ def operator(reply, ceiling="20"):
         return httpx.Client(transport=httpx.MockTransport(handle), base_url=financing.API + "/")
 
     with fixture_folder() as (folder, _), patch.object(financing, "client", side_effect=fake):
-        identity = collect.freeze(folder, CONFIG, ceiling)
+        identity = collect.freeze(folder, CONFIG, ceiling, opening="8.37")
 
         def send(**kw):
             return collect.operate(folder, "send", approved=identity, ceiling=ceiling, **kw)
@@ -86,6 +86,8 @@ class Collection(unittest.TestCase):
             self.assertEqual(result["closure"], "missing_receipt")
             self.assertEqual(result["verified_usd"], "0.02")
             self.assertEqual(result["held_usd"], "7.20")
+            self.assertEqual(result["charges_plus_holds_usd"], "15.59")
+            self.assertIsNone(result["remaining_usd"])
             self.assertEqual(send(), result)
             self.assertEqual(len(posts), 3)
             path = folder / "collection/ledger.sqlite"
@@ -104,12 +106,24 @@ class Collection(unittest.TestCase):
         self.assertEqual(parse(dict(answer(3), usage={"is_byok": False, "cost": 0})).status, "route_mismatch")
         self.assertEqual(parse(dict(answer(3), provider="Other")).held, Decimal("7.20"))
         self.assertEqual(parse(dict(answer(3), usage={"is_byok": True, "cost": 0})).status, "unverified")
-        self.assertEqual(parse(dict(answer(3), usage={"is_byok": True, "cost": 0,
-                         "cost_details": {"upstream_inference_cost": "7.21"}})).status, "over_reserve")
+        for amount in ("7.21", "7.2100000000000000000"):
+            receipt = answer(3)
+            receipt["usage"]["cost_details"]["upstream_inference_cost"] = amount
+            self.assertEqual(parse(receipt).status, "over_reserve")
+        receipt["usage"]["cost_details"]["upstream_inference_cost"] = "7.2100000000000000001"
+        self.assertEqual(parse(receipt).held, Decimal("7.210000000000000001"))
+        self.assertEqual(interpret(SOL, [], 200, b'{"bad":1e999999999999999999999}', None, set()).status,
+                         "unverified")
+        with self.assertRaisesRegex(ValueError, "rounded"):
+            price_limit("0.10000000000000001")
+        with self.assertRaisesRegex(ValueError, "reserve"):
+            check_routes(dict(CONFIG, routes=[dict(SOL, reserve_usd=7.20)]))
+        with fixture_folder() as (folder, _), self.assertRaisesRegex(ValueError, "Reconcile"):
+            collect.freeze(folder, CONFIG, "100")
         self.assertEqual(interpret(dict(SOL, byok=False), [], 200, prepare.encode(dict(
             answer(4), usage={"is_byok": False, "cost": 0, "cost_details": {"upstream_inference_cost": 2}})),
             None, set()).charge, 0)
-        for value in (True, -1, "NaN", "Infinity", None):
+        for value in (True, -1, "NaN", "Infinity", "1_0.00", "", None):
             data = answer(4)
             data["usage"]["cost_details"]["upstream_inference_cost"] = value
             self.assertEqual(parse(data).held, Decimal("7.20"))

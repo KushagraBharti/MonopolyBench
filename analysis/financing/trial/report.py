@@ -2,6 +2,7 @@
 import argparse
 from collections import defaultdict
 from contextlib import contextmanager
+from decimal import Decimal
 import gzip
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from ..portfolios import BOARD
 from . import collect, design as sampling, ledger, review, usage
-from .funding import money, require
+from .funding import require
 from .grading import adjudicate
 from .oracle import witnesses
 from .prepare import encode, private_root, publish
@@ -70,8 +71,8 @@ def measurements(folder, db, design, plan, keys, stage):
                                                          if (r["completion_tokens"] or 0) > usage.OUTPUT_CAP}),
                        "ordinary": rng.sample(ordinary, min(5, len(ordinary))),
                        "blocked": rng.sample(blocked, min(5, len(blocked)))}
-    require(sum(money(r["usage"]["verified_usd"]) for r in routes.values()) == account.charges
-            and sum(money(r["usage"]["held_usd"]) for r in routes.values()) == account.held
+    require(sum(Decimal(r["usage"]["verified_usd"]) for r in routes.values()) == account.charges
+            and sum(Decimal(r["usage"]["held_usd"]) for r in routes.values()) == account.held
             and sum(r["usage"]["attempts"] for r in routes.values()) == account.attempted,
             "Per-route spending does not reconcile")
     publish(stage / "review_queue.json", queue)
@@ -249,7 +250,7 @@ def analyze(folder, expected, stage):
     result = {"schema": "financing-results/v3", "phase": folder.name, "closure": closed,
               "portfolios": len(cases), "proposals": sum(c.get("proposals", 0) for c in cases),
               "primary": plan["config"]["primary"], "routes": routes,
-              "references": baseline_results(cases, keys, stage), "account": account.report(),
+              "references": baseline_results(cases, keys, stage), "account": account.report(plan),
               "storage": storage, "replay_sha256": account.replay.hexdigest()}
     publish(stage / "summary.json", result)
     (stage / "report.md").write_bytes(render(result).encode())
