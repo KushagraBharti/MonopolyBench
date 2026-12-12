@@ -1,718 +1,132 @@
-import { useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
-import type { Event } from '@/net/contracts';
-import { useGameStore } from '@/state/store';
-import { cn } from '@/components/ui/cn';
-import { getPlayerColor } from '@/domain/monopoly/colors';
-import { formatCardTitle, formatMoney, formatSpaceLabel } from '@/domain/monopoly/formatters';
-import { SPACE_INDEX_BY_KEY } from '@/domain/monopoly/constants';
-import { ThoughtsPanel } from '@/components/panels/ThoughtsPanel';
-import { LabLogo } from '@/components/LabLogo';
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useGameStore } from '@/state/store'
+import { buildActivity, type ActivityItem } from '@/domain/activity'
+import { getPlayerColor, getPlayerIndex } from '@/domain/monopoly/colors'
+import { formatCardTitle } from '@/domain/monopoly/cardData'
+import { formatSpaceLabel } from '@/domain/monopoly/formatters'
+import { SPACE_INDEX_BY_KEY } from '@/domain/monopoly/constants'
+import { ThoughtsPanel } from '@/components/panels/ThoughtsPanel'
+import { cn } from '@/components/ui/cn'
 
-/**
- * Seat identity for message bubbles. Public messages do not record which model answered
- * (a configured fallback may have), so bubbles name the seat, not a model.
- */
-export type ChatSeat = { label: string; model: string; title: string };
+type PlayerNames = Map<string, Readonly<{ name: string; model_display_name?: string }>>
 
-type FeedSystemTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
-
-type FeedItem =
-  | { kind: 'system'; id: string; text: string; tone?: FeedSystemTone }
-  | { kind: 'group'; id: string; title: string; summary: string; lines: string[]; tone?: FeedSystemTone }
-  | {
-      kind: 'chat';
-      id: string;
-      playerId: string;
-      playerLabel: string;
-      modelLabel?: string;
-      message: string;
-      decisionId?: string;
-    };
-
-type TurnBlock = {
-  id: string;
-  turnIndex: number | null;
-  playerId?: string | null;
-  items: FeedItem[];
-};
-
-type RawTurnBlock = {
-  id: string;
-  turnIndex: number | null;
-  events: Event[];
-};
-
-const SKIP_TYPES = new Set(['LLM_DECISION_REQUESTED']);
-
-const toneClasses: Record<FeedSystemTone, string> = {
-  neutral: 'border-black',
-  info: 'border-neo-blue',
-  success: 'border-neo-green',
-  warning: 'border-neo-yellow',
-  danger: 'border-neo-pink',
-};
-
-const toneTextClasses: Record<FeedSystemTone, string> = {
-  neutral: 'text-gray-600',
-  info: 'text-neo-blue',
-  success: 'text-neo-green',
-  warning: 'text-neo-yellow',
-  danger: 'text-neo-pink',
-};
-
-const isAuctionUpdate = (
-  event: Event
-): event is Extract<Event, { type: 'AUCTION_BID_PLACED' | 'AUCTION_PLAYER_DROPPED' }> =>
-  event.type === 'AUCTION_BID_PLACED' || event.type === 'AUCTION_PLAYER_DROPPED';
-
-const isCardEffect = (
-  event: Event
-): event is Extract<Event, { type: 'PLAYER_MOVED' | 'CASH_CHANGED' | 'SENT_TO_JAIL' }> =>
-  event.type === 'PLAYER_MOVED' || event.type === 'CASH_CHANGED' || event.type === 'SENT_TO_JAIL';
-
-const isCashChanged = (event: Event): event is Extract<Event, { type: 'CASH_CHANGED' }> =>
-  event.type === 'CASH_CHANGED';
-
-const resolveSpaceLabel = (spaceKey: string): string => {
-  const normalized = spaceKey.toUpperCase();
-  const index = SPACE_INDEX_BY_KEY[normalized];
-  if (index !== undefined) {
-    return formatSpaceLabel(index);
-  }
-  return spaceKey.replace(/_/g, ' ');
-};
-
-const formatPlayer = (playerId: string | null | undefined, playerNames: Map<string, string>): string => {
-  if (!playerId) return 'Unknown';
-  return playerNames.get(playerId) ?? playerId;
-};
-
-const summarizeTradeBundle = (bundle: { cash?: number; properties?: string[]; get_out_of_jail_cards?: number }) => {
-  const parts: string[] = [];
-  if (bundle.cash && bundle.cash !== 0) {
-    parts.push(formatMoney(bundle.cash));
-  }
-  if (bundle.properties && bundle.properties.length > 0) {
-    parts.push(`${bundle.properties.length} prop${bundle.properties.length === 1 ? '' : 's'}`);
-  }
-  if (bundle.get_out_of_jail_cards && bundle.get_out_of_jail_cards > 0) {
-    parts.push(`${bundle.get_out_of_jail_cards} card${bundle.get_out_of_jail_cards === 1 ? '' : 's'}`);
-  }
-  return parts.length ? parts.join(' + ') : 'none';
-};
-
-const extractPayloadPlayerId = (payload: Record<string, unknown> | null | undefined) => {
-  if (!payload) return null;
-  const playerId = payload.player_id;
-  if (typeof playerId === 'string') return playerId;
-  const fromPlayerId = payload.from_player_id;
-  if (typeof fromPlayerId === 'string') return fromPlayerId;
-  const bidderPlayerId = payload.bidder_player_id;
-  if (typeof bidderPlayerId === 'string') return bidderPlayerId;
-  const initiatorPlayerId = payload.initiator_player_id;
-  if (typeof initiatorPlayerId === 'string') return initiatorPlayerId;
-  return null;
-};
-
-const extractTurnPlayerId = (events: Event[]): string | null => {
-  for (const event of events) {
-    const payload = event.payload as Record<string, unknown> | null | undefined;
-    const payloadPlayerId = extractPayloadPlayerId(payload);
-    if (payloadPlayerId) return payloadPlayerId;
-    if (event.actor?.player_id) return event.actor.player_id;
-  }
-  return null;
-};
-
-const formatSystemEvent = (
-  event: Event,
-  playerNames: Map<string, string>
-): { text: string; tone?: FeedSystemTone } | null => {
-  switch (event.type) {
-    case 'GAME_STARTED':
-      return { text: 'Game started.', tone: 'info' };
-    case 'TURN_STARTED':
-      return { text: `Turn ${event.turn_index} started.`, tone: 'info' };
-    case 'TURN_ENDED':
-      return { text: `Turn ${event.turn_index} ended.`, tone: 'neutral' };
-    case 'DICE_ROLLED': {
-      const total = event.payload.d1 + event.payload.d2;
-      const doubleTag = event.payload.is_double ? ' (double)' : '';
-      return { text: `Rolled ${event.payload.d1} + ${event.payload.d2} = ${total}${doubleTag}`, tone: 'neutral' };
-    }
-    case 'PLAYER_MOVED':
-      return {
-        text: `Moved ${formatSpaceLabel(event.payload.from)} -> ${formatSpaceLabel(event.payload.to)}`,
-        tone: 'info',
-      };
-    case 'PROPERTY_PURCHASED': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return {
-        text: `${player} bought ${formatSpaceLabel(event.payload.space_index)} for ${formatMoney(event.payload.price)}`,
-        tone: 'success',
-      };
-    }
-    case 'RENT_PAID': {
-      const from = formatPlayer(event.payload.from_player_id, playerNames);
-      const to = formatPlayer(event.payload.to_player_id, playerNames);
-      return {
-        text: `${from} paid ${formatMoney(event.payload.amount)} to ${to} for ${formatSpaceLabel(event.payload.space_index)}`,
-        tone: 'danger',
-      };
-    }
-    case 'PROPERTY_TRANSFERRED': {
-      const from = event.payload.from_player_id
-        ? formatPlayer(event.payload.from_player_id, playerNames)
-        : 'Bank';
-      const to = event.payload.to_player_id ? formatPlayer(event.payload.to_player_id, playerNames) : 'Bank';
-      return {
-        text: `${formatSpaceLabel(event.payload.space_index)} transferred from ${from} to ${to}`,
-        tone: 'info',
-      };
-    }
-    case 'SENT_TO_JAIL': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return { text: `${player} sent to jail (${event.payload.reason})`, tone: 'warning' };
-    }
-    case 'PROPERTY_MORTGAGED': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return {
-        text: `${player} mortgaged ${formatSpaceLabel(event.payload.space_index)} for ${formatMoney(event.payload.amount)}`,
-        tone: 'warning',
-      };
-    }
-    case 'PROPERTY_UNMORTGAGED': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return {
-        text: `${player} unmortgaged ${formatSpaceLabel(event.payload.space_index)} for ${formatMoney(event.payload.amount)}`,
-        tone: 'success',
-      };
-    }
-    case 'HOUSE_BUILT': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return {
-        text: `${player} built ${event.payload.count} house(s) on ${formatSpaceLabel(event.payload.space_index)}`,
-        tone: 'success',
-      };
-    }
-    case 'HOTEL_BUILT': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return {
-        text: `${player} built ${event.payload.count} hotel(s) on ${formatSpaceLabel(event.payload.space_index)}`,
-        tone: 'success',
-      };
-    }
-    case 'HOUSE_SOLD': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return {
-        text: `${player} sold ${event.payload.count} house(s) on ${formatSpaceLabel(event.payload.space_index)}`,
-        tone: 'warning',
-      };
-    }
-    case 'HOTEL_SOLD': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      return {
-        text: `${player} sold ${event.payload.count} hotel(s) on ${formatSpaceLabel(event.payload.space_index)}`,
-        tone: 'warning',
-      };
-    }
-    case 'AUCTION_STARTED': {
-      const propertyLabel = resolveSpaceLabel(event.payload.property_space);
-      const initiator = formatPlayer(event.payload.initiator_player_id, playerNames);
-      return { text: `Auction started for ${propertyLabel} (by ${initiator})`, tone: 'info' };
-    }
-    case 'AUCTION_ENDED': {
-      const propertyLabel = resolveSpaceLabel(event.payload.property_space);
-      if (event.payload.reason === 'SOLD' && event.payload.winner_player_id) {
-        const winner = formatPlayer(event.payload.winner_player_id, playerNames);
-        const price = event.payload.winning_bid ?? 0;
-        return { text: `${propertyLabel} sold to ${winner} for ${formatMoney(price)}`, tone: 'success' };
-      }
-      return { text: `Auction ended for ${propertyLabel} (${event.payload.reason})`, tone: 'neutral' };
-    }
-    case 'TRADE_PROPOSED': {
-      const initiator = formatPlayer(event.payload.initiator_player_id, playerNames);
-      const counterparty = formatPlayer(event.payload.counterparty_player_id, playerNames);
-      const offer = summarizeTradeBundle(event.payload.offer);
-      const request = summarizeTradeBundle(event.payload.request);
-      return { text: `Trade proposed: ${initiator} -> ${counterparty} (${offer} for ${request})`, tone: 'info' };
-    }
-    case 'TRADE_COUNTERED': {
-      const actor = event.actor.player_id ?? event.payload.initiator_player_id;
-      const actorLabel = formatPlayer(actor, playerNames);
-      const counterparty =
-        actor === event.payload.initiator_player_id
-          ? event.payload.counterparty_player_id
-          : event.payload.initiator_player_id;
-      const counterpartyLabel = formatPlayer(counterparty, playerNames);
-      return { text: `Trade countered: ${actorLabel} -> ${counterpartyLabel}`, tone: 'info' };
-    }
-    case 'TRADE_ACCEPTED': {
-      const actor = event.actor.player_id ?? event.payload.counterparty_player_id;
-      const actorLabel = formatPlayer(actor, playerNames);
-      const counterparty =
-        actor === event.payload.initiator_player_id
-          ? event.payload.counterparty_player_id
-          : event.payload.initiator_player_id;
-      const counterpartyLabel = formatPlayer(counterparty, playerNames);
-      return { text: `Trade accepted: ${actorLabel} -> ${counterpartyLabel}`, tone: 'success' };
-    }
-    case 'TRADE_REJECTED': {
-      const actor = event.actor.player_id ?? event.payload.counterparty_player_id;
-      const actorLabel = formatPlayer(actor, playerNames);
-      const counterparty =
-        actor === event.payload.initiator_player_id
-          ? event.payload.counterparty_player_id
-          : event.payload.initiator_player_id;
-      const counterpartyLabel = formatPlayer(counterparty, playerNames);
-      return { text: `Trade rejected: ${actorLabel} -> ${counterpartyLabel}`, tone: 'warning' };
-    }
-    case 'TRADE_EXPIRED': {
-      const initiator = formatPlayer(event.payload.initiator_player_id, playerNames);
-      const counterparty = formatPlayer(event.payload.counterparty_player_id, playerNames);
-      return { text: `Trade expired: ${initiator} -> ${counterparty}`, tone: 'neutral' };
-    }
-    case 'GAME_ENDED': {
-      const winner = formatPlayer(event.payload.winner_player_id, playerNames);
-      return { text: `Game ended - ${winner} wins (${event.payload.reason})`, tone: 'success' };
-    }
-    case 'CASH_CHANGED': {
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      const reason = event.payload.reason ? ` (${event.payload.reason})` : '';
-      return { text: `${player} cash ${formatMoney(event.payload.delta, true)}${reason}`, tone: 'neutral' };
-    }
-    case 'LLM_DECISION_RESPONSE': {
-      if (event.payload.valid) return null;
-      const player = formatPlayer(event.payload.player_id, playerNames);
-      const error = event.payload.error ?? 'invalid action';
-      return { text: `${player} invalid action (${error})`, tone: 'danger' };
-    }
-    default:
-      return null;
-  }
-};
-
-const buildTurnBlocks = (events: Event[], playerNames: Map<string, string>): TurnBlock[] => {
-  const chronological = [...events].reverse();
-  const blocks: RawTurnBlock[] = [];
-  let current: RawTurnBlock | null = null;
-
-  const ensurePrelude = () => {
-    if (!current) {
-      current = { id: 'prelude', turnIndex: null, events: [] };
-      blocks.push(current);
-    }
-  };
-
-  for (const event of chronological) {
-    if (event.type === 'TURN_STARTED') {
-      current = {
-        id: `turn-${event.turn_index}-${event.event_id}`,
-        turnIndex: event.turn_index,
-        events: [event],
-      };
-      blocks.push(current);
-      continue;
-    }
-
-    if (!current) {
-      ensurePrelude();
-    }
-
-    current?.events.push(event);
-  }
-
-  return blocks.map((block) => {
-    const rawEvents = block.events;
-    const playerId = block.turnIndex === null ? null : extractTurnPlayerId(rawEvents);
-    const items: FeedItem[] = [];
-
-    const addSystem = (event: Event, text: string, tone?: FeedSystemTone) => {
-      items.push({ kind: 'system', id: event.event_id, text, tone });
-    };
-
-    let i = 0;
-    while (i < rawEvents.length) {
-      const event = rawEvents[i];
-
-      if (event.type === 'TURN_STARTED') {
-        const playerLabel = playerId ? formatPlayer(playerId, playerNames) : 'Unknown player';
-        addSystem(event, `Turn ${event.turn_index} started - ${playerLabel}`, 'info');
-        i += 1;
-        continue;
-      }
-
-      if (event.type === 'TURN_ENDED') {
-        const playerLabel = playerId ? formatPlayer(playerId, playerNames) : 'Unknown player';
-        addSystem(event, `Turn ${event.turn_index} ended - ${playerLabel}`, 'neutral');
-        i += 1;
-        continue;
-      }
-
-      if (event.type === 'LLM_PUBLIC_MESSAGE') {
-        items.push({
-          kind: 'chat',
-          id: event.event_id,
-          playerId: event.payload.player_id,
-          playerLabel: formatPlayer(event.payload.player_id, playerNames),
-          modelLabel: undefined,
-          message: event.payload.message,
-          decisionId: event.payload.decision_id ?? undefined,
-        });
-        i += 1;
-        continue;
-      }
-
-      if (event.type === 'LLM_PRIVATE_THOUGHT') {
-        i += 1;
-        continue;
-      }
-
-      if (event.type === 'CARD_DRAWN') {
-        const deckLabel = event.payload.deck_type === 'CHANCE' ? 'Chance' : 'Community Chest';
-        const cardTitle = formatCardTitle(event.payload.card_id);
-        const detailLines: string[] = [`${deckLabel} card: ${cardTitle}`];
-        const effectParts: string[] = [];
-        let moveTo: number | null = null;
-        let cashDelta = 0;
-        let sentToJail = false;
-
-        let j = i + 1;
-        while (j < rawEvents.length) {
-          const next = rawEvents[j];
-          if (!isCardEffect(next)) break;
-          if (next.type === 'PLAYER_MOVED') {
-            moveTo = next.payload.to;
-            detailLines.push(`Moved ${formatSpaceLabel(next.payload.from)} -> ${formatSpaceLabel(next.payload.to)}`);
-          } else if (next.type === 'CASH_CHANGED') {
-            cashDelta += next.payload.delta;
-            detailLines.push(`Cash ${formatMoney(next.payload.delta, true)} (${next.payload.reason})`);
-          } else if (next.type === 'SENT_TO_JAIL') {
-            sentToJail = true;
-            detailLines.push(`Sent to jail (${next.payload.reason})`);
-          }
-          j += 1;
-        }
-
-        if (moveTo !== null) {
-          effectParts.push(`Moved to ${formatSpaceLabel(moveTo)}`);
-        }
-        if (cashDelta !== 0) {
-          effectParts.push(formatMoney(cashDelta, true));
-        }
-        if (sentToJail) {
-          effectParts.push('Sent to jail');
-        }
-        const effectSummary = effectParts.length ? ` - ${effectParts.join(', ')}` : '';
-        items.push({
-          kind: 'group',
-          id: event.event_id,
-          title: `${deckLabel} card`,
-          summary: `Card: ${cardTitle}${effectSummary}`,
-          lines: detailLines,
-          tone: 'info',
-        });
-        i = j;
-        continue;
-      }
-
-      if (isAuctionUpdate(event)) {
-        const detailLines: string[] = [];
-        let lastBid: { amount: number; playerId: string } | null = null;
-        let propertyLabel: string | null = null;
-        let j = i;
-        while (j < rawEvents.length) {
-          const next = rawEvents[j];
-          if (!isAuctionUpdate(next)) break;
-          if (!propertyLabel) {
-            propertyLabel = resolveSpaceLabel(next.payload.property_space);
-          }
-          if (next.type === 'AUCTION_BID_PLACED') {
-            const bidder = formatPlayer(next.payload.bidder_player_id, playerNames);
-            detailLines.push(`${bidder} bid ${formatMoney(next.payload.bid_amount)}`);
-            lastBid = { amount: next.payload.bid_amount, playerId: next.payload.bidder_player_id };
-          }
-          if (next.type === 'AUCTION_PLAYER_DROPPED') {
-            const bidder = formatPlayer(next.payload.player_id, playerNames);
-            detailLines.push(`${bidder} dropped out`);
-          }
-          j += 1;
-        }
-        const summaryParts = [`Auction updates (${detailLines.length})`];
-        if (propertyLabel) summaryParts.push(propertyLabel);
-        if (lastBid) {
-          const bidder = formatPlayer(lastBid.playerId, playerNames);
-          summaryParts.push(`High bid ${formatMoney(lastBid.amount)} by ${bidder}`);
-        }
-        items.push({
-          kind: 'group',
-          id: event.event_id,
-          title: 'Auction updates',
-          summary: summaryParts.join(' - '),
-          lines: detailLines,
-          tone: 'info',
-        });
-        i = j;
-        continue;
-      }
-
-      if (event.type === 'CASH_CHANGED') {
-        const playerId = event.payload.player_id;
-        const detailLines: string[] = [];
-        let total = 0;
-        const reasons: string[] = [];
-        let j = i;
-        while (j < rawEvents.length) {
-          const next = rawEvents[j];
-          if (!isCashChanged(next)) break;
-          if (next.payload.player_id !== playerId) break;
-          total += next.payload.delta;
-          reasons.push(next.payload.reason);
-          detailLines.push(`${formatMoney(next.payload.delta, true)} (${next.payload.reason})`);
-          j += 1;
-        }
-        const playerLabel = formatPlayer(playerId, playerNames);
-        const uniqueReasons = Array.from(new Set(reasons));
-        const reasonText = uniqueReasons.length ? ` (${uniqueReasons.join(', ')})` : '';
-        items.push({
-          kind: 'group',
-          id: event.event_id,
-          title: 'Cash updates',
-          summary: `${playerLabel} cash ${formatMoney(total, true)}${reasonText}`,
-          lines: detailLines,
-          tone: total >= 0 ? 'success' : 'danger',
-        });
-        i = j;
-        continue;
-      }
-
-      if (!SKIP_TYPES.has(event.type)) {
-        const systemLine = formatSystemEvent(event, playerNames);
-        if (systemLine) {
-          items.push({ kind: 'system', id: event.event_id, text: systemLine.text, tone: systemLine.tone });
-        }
-      }
-      i += 1;
-    }
-
-    return {
-      id: block.id,
-      turnIndex: block.turnIndex,
-      playerId,
-      items,
-    };
-  });
-};
-
-const LlmBubble = ({
-  playerId,
-  playerLabel,
-  modelLabel,
-  seat,
-  message,
-  onInspect,
-}: {
-  playerId: string;
-  playerLabel: string;
-  modelLabel?: string;
-  seat?: ChatSeat;
-  message: string;
-  onInspect: () => void;
-}) => {
-  return (
-    <div className="flex flex-col items-start gap-1.5">
-      <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase">
-        <span
-          className="inline-flex items-center gap-1 px-2 py-0.5 border-[1.5px] border-black/60 rounded-[2px]"
-          style={{ backgroundColor: getPlayerColor(playerId), color: 'white' }}
-          title={seat?.title}
-        >
-          {seat ? <span className="inline-grid place-items-center w-3.5 h-3.5 rounded-full bg-white [&>*]:w-2.5 [&>*]:h-2.5"><LabLogo model={seat.model} decorative /></span> : null}
-          {seat ? seat.label : playerLabel}
-        </span>
-        {!seat && modelLabel && <span className="text-gray-400 font-mono text-[9px] normal-case">{modelLabel}</span>}
-        <button
-          type="button"
-          onClick={onInspect}
-          aria-label={seat ? `Inspect the decision behind this ${seat.label} message, including which model answered` : undefined}
-          className="text-[8px] font-bold uppercase text-gray-400 hover:text-neo-blue transition-colors px-1"
-        >
-          Inspect
-        </button>
-      </div>
-      <div className="max-w-[92%] border-[1.5px] border-black/30 p-2.5 text-[12px] rounded-[3px] bg-white text-black leading-relaxed">
-        <div className="whitespace-pre-wrap">{message}</div>
-      </div>
+function Message({ id, player, players, text, decisionId }: {
+  id: string
+  player: string
+  players: PlayerNames
+  text: string
+  decisionId?: string
+}) {
+  const inspect = useGameStore(state => state.setInspectorFocus)
+  if (!text.trim()) return null
+  const seat = players.get(player)
+  return <div className="flex flex-col items-start gap-1.5">
+    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold uppercase">
+      <span className="px-2 py-0.5 border-[1.5px] border-black/60 rounded-[2px] text-white" style={{ backgroundColor: getPlayerColor(player) }}>
+        {seat?.name ?? player}
+      </span>
+      {seat?.model_display_name && <span className="text-gray-600 font-mono text-[9px] normal-case" title="Configured participant. Inspect the decision to see which model answered.">{seat.model_display_name}</span>}
+      <button type="button" onClick={() => inspect({ decisionId, eventId: id })}
+        className="text-[10px] font-bold uppercase text-neo-blue hover:underline px-1">Inspect</button>
     </div>
-  );
-};
-
-const SystemCard = ({ text, tone }: { text: string; tone?: FeedSystemTone }) => (
-  <div className="flex justify-center">
-    <div
-      className={cn(
-        'px-3 py-1 text-[10px] font-bold uppercase border-[1.5px] rounded-[2px] bg-neo-bg/60',
-        tone ? toneClasses[tone] : 'border-black/20'
-      )}
-    >
+    <div className="max-w-[92%] border-[1.5px] border-black/30 p-2.5 text-[12px] rounded-[3px] bg-white whitespace-pre-wrap break-words leading-relaxed">
       {text}
     </div>
   </div>
-);
+}
 
-const GroupCard = ({
-  title,
-  summary,
-  lines,
-  tone,
-}: {
-  title: string;
-  summary: string;
-  lines: string[];
-  tone?: FeedSystemTone;
-}) => (
-  <details className="border-[1.5px] border-black/25 bg-white rounded-[3px]">
-    <summary className="cursor-pointer list-none px-3 py-1.5 flex items-center justify-between gap-2">
-      <div className="text-[9px] font-bold uppercase text-gray-400">{title}</div>
-      <div className="text-[11px] font-medium text-gray-800 flex-1">{summary}</div>
-      <span className={cn('text-[8px] font-bold uppercase', tone ? toneTextClasses[tone] : 'text-gray-400')}>
-        Details
-      </span>
-    </summary>
-    <div className="border-t border-black/8 px-3 py-2 text-[11px] text-gray-600 space-y-0.5">
-      {lines.map((line, index) => (
-        <div key={`${title}-line-${index}`}>{line}</div>
-      ))}
+function Note({ text, tone = 'plain', lines }: { text: string; tone?: 'plain' | 'key' | 'warn'; lines?: string[] }) {
+  const border = tone === 'key' ? 'border-neo-green' : tone === 'warn' ? 'border-neo-pink' : 'border-black/25'
+  if (lines?.length) return <details className={cn('border-[1.5px] rounded-[3px]', border)}>
+    <summary className="cursor-pointer px-3 py-1.5 text-[11px] font-medium text-gray-800">{text}</summary>
+    <div className="border-t border-black/10 px-3 py-2 text-[11px] text-gray-600 space-y-0.5">
+      {lines.map((line, index) => <p key={index}>{line}</p>)}
     </div>
   </details>
-);
+  return <div className={cn('mx-auto w-fit px-3 py-1 text-[10px] font-bold uppercase border-[1.5px] rounded-[2px] bg-neo-bg/60', border)}>{text}</div>
+}
 
-export const ChatFeed = ({ title = 'Game Feed', seats }: { title?: string; seats?: Record<string, ChatSeat> } = {}) => {
-  const events = useGameStore((state) => state.events);
-  const players = useGameStore((state) => state.runStatus.players ?? []);
-  const setInspectorOpen = useGameStore((state) => state.setInspectorOpen);
-  const setInspectorFocus = useGameStore((state) => state.setInspectorFocus);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [showThoughts, setShowThoughts] = useState(false);
-  const [autoScroll, setAutoScroll] = useState(true);
+function FeedRow({ item, players }: { item: ActivityItem; players: PlayerNames }) {
+  switch (item.kind) {
+    case 'decision':
+      return <>
+        {item.response && !item.response.valid && <Note tone="warn" text={`${players.get(item.playerId ?? '')?.name ?? item.playerId} invalid action (${item.response.error ?? 'invalid action'})`} />}
+        {item.messages.map(message => <Message key={message.eventId} id={message.eventId} player={item.playerId ?? ''} players={players} text={message.text} decisionId={item.decisionId} />)}
+      </>
+    case 'chat':
+      return <Message id={item.id} player={item.playerId} players={players} text={item.text} />
+    case 'roll':
+      return <Note text={`${item.d1} + ${item.d2} · ${item.text}`} lines={item.details} />
+    case 'group':
+      return <Note text={item.summary} lines={item.lines.length > 1 ? item.lines : undefined} />
+    case 'action':
+      return <Note text={item.text} tone={item.tone} lines={item.details} />
+    case 'note':
+      return <Note text={item.text} />
+    case 'unknown':
+      return <Note text={item.label} />
+  }
+}
 
-  const playerNames = useMemo(() => {
-    const map = new Map<string, string>();
-    players.forEach((player) => {
-      map.set(player.player_id, player.name);
-    });
-    return map;
-  }, [players]);
+export function ChatFeed() {
+  const events = useGameStore(state => state.events)
+  const participants = useGameStore(state => state.runStatus.players)
+  const snapshotPlayers = useGameStore(state => state.snapshot?.players)
+  const container = useRef<HTMLDivElement>(null)
+  const [showThoughts, setShowThoughts] = useState(false)
+  const [autoScroll, setAutoScroll] = useState(true)
 
-  const modelByPlayerId = useMemo(() => {
-    const map = new Map<string, string>();
-    players.forEach((player) => {
-      map.set(player.player_id, player.model_display_name);
-    });
-    return map;
-  }, [players]);
+  const players = useMemo<PlayerNames>(() => {
+    const configured = new Map((participants ?? []).map(p => [p.player_id, p]))
+    const seats = snapshotPlayers?.length ? snapshotPlayers : participants ?? []
+    return new Map(seats.slice().sort((a, b) => getPlayerIndex(a.player_id) - getPlayerIndex(b.player_id))
+      .map(p => [p.player_id, configured.get(p.player_id) ?? p]))
+  }, [participants, snapshotPlayers])
 
-  const turnBlocks = useMemo(() => buildTurnBlocks(events, playerNames), [events, playerNames]);
+  const turns = useMemo(() => buildActivity(events, {
+    player: id => players.get(id)?.name ?? (id || 'Unknown player'),
+    space: formatSpaceLabel,
+    spaceKey: key => {
+      const index = SPACE_INDEX_BY_KEY[key.toUpperCase()]
+      return index === undefined ? key.replace(/_/g, ' ') : formatSpaceLabel(index)
+    },
+    card: formatCardTitle,
+  }, events[0]?.run_id), [events, players])
 
   useEffect(() => {
-    if (autoScroll && containerRef.current) {
-      containerRef.current.scrollTop = containerRef.current.scrollHeight;
-    }
-  }, [autoScroll, turnBlocks]);
+    if (autoScroll && container.current) container.current.scrollTop = container.current.scrollHeight
+  }, [autoScroll, events, showThoughts])
 
-  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
-    const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
-    const nearBottom = scrollHeight - scrollTop - clientHeight < 40;
-    setAutoScroll(nearBottom);
-  };
-
-  return (
-    <div className="relative flex flex-col h-full bg-white font-sans">
-      <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-black/10 bg-white">
-        <span className="text-[9px] font-bold uppercase tracking-wider text-gray-500">{title}</span>
-        <label className="flex items-center gap-1.5 text-[9px] font-bold uppercase text-gray-400 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={showThoughts}
-            onChange={(event) => setShowThoughts(event.target.checked)}
-            className="accent-black w-3.5 h-3.5"
-          />
-          Private thoughts
-        </label>
-      </div>
-      {!autoScroll && (
-        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-30">
-          <button
-            type="button"
-            onClick={() => setAutoScroll(true)}
-            className="brutal-btn bg-neo-yellow text-[9px] py-1 px-3 shadow-neo-sm rounded-[2px]"
-          >
-            RESUME LIVE
-          </button>
-        </div>
-      )}
-      <div
-        ref={containerRef}
-        className="flex-1 overflow-y-auto px-3 py-2 brutal-scroll space-y-5"
-        onScroll={handleScroll}
-      >
-        {turnBlocks.length === 0 && (
-          <div className="flex flex-col items-center justify-center pt-12 text-gray-300">
-            <span className="text-2xl mb-2 opacity-40">~</span>
-            <span className="text-[10px] font-bold uppercase tracking-wide">Waiting for messages</span>
-          </div>
-        )}
-
-        {turnBlocks.map((block) => {
-          const playerLabel = block.playerId ? formatPlayer(block.playerId, playerNames) : 'System';
-          return (
-            <div key={block.id} className="space-y-2">
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] font-bold uppercase text-gray-400 bg-neo-bg/60 px-1.5 py-0.5 rounded-[2px] border border-black/10 tabular-nums">
-                  {block.turnIndex !== null ? `T${block.turnIndex}` : 'Setup'}
-                </span>
-                <span className="text-[10px] font-bold uppercase text-gray-500">{playerLabel}</span>
-                <div className="h-px flex-1 bg-black/6" />
-              </div>
-
-              <div className="space-y-2 pl-1">
-                {block.items.map((item) => {
-                  if (item.kind === 'system') {
-                    return <SystemCard key={item.id} text={item.text} tone={item.tone} />;
-                  }
-                  if (item.kind === 'group') {
-                    return (
-                      <GroupCard
-                        key={item.id}
-                        title={item.title}
-                        summary={item.summary}
-                        lines={item.lines}
-                        tone={item.tone}
-                      />
-                    );
-                  }
-                  return (
-                    <LlmBubble
-                      key={item.id}
-                      playerId={item.playerId}
-                      playerLabel={item.playerLabel}
-                      modelLabel={modelByPlayerId.get(item.playerId)}
-                      seat={seats?.[item.playerId]}
-                      message={item.message}
-                      onInspect={() => {
-                        setInspectorFocus({ decisionId: item.decisionId, eventId: item.id });
-                        setInspectorOpen(true);
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
-
-        {showThoughts && players.length > 0 && <ThoughtsPanel />}
-      </div>
+  return <div className="relative flex flex-col h-full bg-white font-sans">
+    <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-black/10">
+      <span className="text-[10px] font-bold uppercase tracking-wider text-gray-600">Game Feed</span>
+      <label className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-gray-600 cursor-pointer select-none">
+        <input type="checkbox" checked={showThoughts} onChange={event => setShowThoughts(event.target.checked)} className="accent-black w-3.5 h-3.5" />
+        Private thoughts
+      </label>
     </div>
-  );
-};
+    {!autoScroll && <button type="button" onClick={() => setAutoScroll(true)}
+      className="absolute top-12 left-1/2 -translate-x-1/2 z-30 brutal-btn bg-neo-yellow text-[9px] py-1 px-3 shadow-neo-sm rounded-[2px]">
+      Resume live
+    </button>}
+    <div ref={container} className="flex-1 overflow-y-auto px-3 py-2 brutal-scroll space-y-5"
+      onScroll={event => {
+        const { scrollTop, scrollHeight, clientHeight } = event.currentTarget
+        setAutoScroll(scrollHeight - scrollTop - clientHeight < 40)
+      }}>
+      {!turns.length && <p className="pt-12 text-center text-[10px] font-bold uppercase tracking-wide text-gray-500">Waiting for messages</p>}
+      {turns.map(turn => <section key={turn.id} className="space-y-2">
+        <h3 className="flex items-center gap-2 text-[10px] font-bold uppercase text-gray-600">
+          <span className="bg-neo-bg px-1.5 py-0.5 rounded-[2px] border border-black/10 tabular-nums">
+            {turn.setup ? 'Setup' : `Turn ${turn.turnIndex}${turn.continued ? ' · continued' : ''}`}
+          </span>
+          {turn.playerId && (players.get(turn.playerId)?.name ?? turn.playerId)}
+          <span className="h-px flex-1 bg-black/10" />
+        </h3>
+        {turn.items.map(item => <FeedRow key={item.id} item={item} players={players} />)}
+        {turn.ended && <Note text={`Turn ${turn.turnIndex} ended`} />}
+      </section>)}
+      {showThoughts && players.size > 0 && <ThoughtsPanel players={players} turns={turns} />}
+    </div>
+  </div>
+}

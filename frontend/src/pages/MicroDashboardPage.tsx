@@ -397,10 +397,7 @@ export const MicroDashboardPage = () => {
 
   return (
     <div className="h-screen overflow-y-auto bg-[#f6f4ef] text-black brutal-scroll">
-      <div
-        className="fixed inset-0 pointer-events-none opacity-70"
-        style={{ backgroundImage: 'url(/background.png)', backgroundSize: 'cover', backgroundPosition: 'center' }}
-      />
+      <div className="bench-backdrop fixed opacity-70" />
       <div className="relative mx-auto flex min-h-screen w-full max-w-[96rem] flex-col px-3 py-3 sm:px-5 lg:px-7">
         <header className="flex flex-col gap-3 rounded-[8px] border-2 border-black bg-white/95 px-4 py-3 shadow-neo md:flex-row md:items-center md:justify-between">
           <div>

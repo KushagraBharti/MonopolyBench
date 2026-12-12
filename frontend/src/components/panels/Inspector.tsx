@@ -154,7 +154,7 @@ export const Inspector = ({ showLauncher = true, jobId }: { showLauncher?: boole
   }
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[3px] p-2 md:p-4 animate-fade-in-up">
+    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[3px] p-2 md:p-4">
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="inspector-title" tabIndex={-1} className="w-full max-w-[98vw] md:max-w-[92vw] h-[92vh] md:h-[94vh] flex flex-col bg-neo-bg border-2 border-black/90 shadow-[10px_10px_0px_0px_rgba(0,0,0,0.85)] rounded-[3px] relative overflow-hidden">
 
         {/* Header Bar */}

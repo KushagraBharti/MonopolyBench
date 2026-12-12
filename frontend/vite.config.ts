@@ -8,7 +8,6 @@ import tailwindcss from '@tailwindcss/vite'
 const currentDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(currentDir, '..')
 const contractsPath = path.resolve(repoRoot, 'contracts', 'ts')
-const contractsDataPath = path.resolve(repoRoot, 'contracts', 'data')
 const srcPath = path.resolve(currentDir, 'src')
 
 export default defineConfig(({ mode }) => ({
@@ -19,7 +18,6 @@ export default defineConfig(({ mode }) => ({
     alias: {
       '@': srcPath,
       '@contracts': contractsPath,
-      '@contracts-data': contractsDataPath,
     },
   },
   server: {

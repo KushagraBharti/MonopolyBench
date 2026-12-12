@@ -298,13 +298,7 @@ export const MicroSuitePage = () => {
 
   return (
     <div className="min-h-screen bg-neo-bg text-black">
-      <div className="absolute inset-0 pointer-events-none opacity-80"
-        style={{
-          backgroundImage: 'url(/background.png)',
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-        }}
-      />
+      <div className="bench-backdrop opacity-80" />
       <div className="relative grid min-h-screen grid-cols-1 xl:grid-cols-[22rem_minmax(0,1fr)_22rem] 2xl:grid-cols-[24rem_minmax(0,1fr)_23rem]">
         <aside className="min-w-0 border-b-2 border-black bg-white/95 backdrop-blur flex flex-col xl:h-screen xl:border-b-0 xl:border-r-2">
           <header className="px-4 py-3 border-b-2 border-black bg-neo-bg/70">

@@ -39,9 +39,6 @@ export const LiveBenchPage = () => {
     return 'IDLE';
   }, [runStatus.running, runStatus.paused, runStatus.runId, snapshot?.phase]);
 
-  const showAuction = Boolean(snapshot?.auction);
-  const showTrade = Boolean(snapshot?.trade);
-
   useEffect(() => {
     const client = new WsClient(getWsUrl(), {
       onHello: (payload) => setRunStatus({ runId: payload.run_id }),
@@ -174,10 +171,10 @@ export const LiveBenchPage = () => {
             <div className="mb-2">
               <PlayerStackPanel />
             </div>
-            {(showAuction || showTrade) && (
+            {(snapshot?.auction || snapshot?.trade) && (
               <div className="flex flex-col gap-2 mt-2">
-                <AuctionPanel visible={showAuction} />
-                <TradeInspectorPanel visible={showTrade} />
+                {snapshot.auction && <AuctionPanel auction={snapshot.auction} players={snapshot.players} />}
+                {snapshot.trade && <TradeInspectorPanel trade={snapshot.trade} players={snapshot.players} />}
               </div>
             )}
           </div>
@@ -185,13 +182,7 @@ export const LiveBenchPage = () => {
       </aside>
 
       <main className="relative flex min-h-[32rem] min-w-0 flex-1 items-center justify-start overflow-x-auto overflow-y-hidden bg-neo-bg p-3 brutal-scroll lg:h-full lg:justify-center lg:overflow-hidden lg:p-4">
-        <div className="absolute inset-0 pointer-events-none"
-          style={{
-            backgroundImage: 'url(/background.png)',
-            backgroundSize: 'cover',
-            backgroundPosition: 'center',
-          }}
-        />
+        <div className="bench-backdrop" />
 
         <Board
           spaces={snapshot?.board ?? []}
@@ -248,9 +239,7 @@ const getHighlightIndices = (event: Event): number[] => {
       return indices;
     }
     case 'PROPERTY_PURCHASED':
-      return [event.payload.space_index];
     case 'PROPERTY_TRANSFERRED':
-      return [event.payload.space_index];
     case 'RENT_PAID':
       return [event.payload.space_index];
     case 'SENT_TO_JAIL':

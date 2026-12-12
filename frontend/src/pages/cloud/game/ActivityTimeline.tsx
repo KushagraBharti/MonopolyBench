@@ -5,12 +5,12 @@ import { hasFinalAction } from '@/domain/decisionOutcome'
 import { LabLogo } from '@/components/LabLogo'
 import { getGroupColor } from '@/domain/monopoly/colors'
 import { BOARD_TILES_BY_INDEX, SPACE_INDEX_BY_KEY, getSpaceName } from '@/domain/monopoly/constants'
-import { formatCardTitle } from '@/domain/monopoly/formatters'
+import { formatCardTitle } from '@/domain/monopoly/cardData'
 import type { Seat } from './gameModel'
 import {
   buildActivity, describeDecision, filterActivity, humanize, latestSeq, waitingDecisionId,
   type ActivityFilter, type ActivityItem, type ActivityNames, type ActivityTurn, type AttemptView,
-} from './activityModel'
+} from '@/domain/activity'
 import './activity.css'
 
 type Props = {

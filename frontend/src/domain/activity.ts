@@ -5,7 +5,7 @@
  */
 import type { Event } from '@/net/contracts'
 import type { DecisionAttempt, DecisionBundle } from '@/net/decisions'
-import { hasFinalAction } from '../../../domain/decisionOutcome.ts'
+import { hasFinalAction } from './decisionOutcome.ts'
 
 /** Names supplied by the page so this module needs no board data at runtime. */
 export type ActivityNames = {
@@ -56,7 +56,7 @@ export type ActivityTurn = {
   items: ActivityItem[]
 }
 
-export type Raw = { type: string; event_id: string; seq: number; run_id: string; turn_index: number; actor?: { player_id?: string | null } | null; payload: Record<string, unknown> }
+type Raw = { type: string; event_id: string; seq: number; run_id: string; turn_index: number; actor?: { player_id?: string | null } | null; payload: Record<string, unknown> }
 
 const str = (v: unknown): string | null => typeof v === 'string' && v ? v : null
 const num = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) ? v : null
@@ -76,7 +76,7 @@ export function formatMoney(amount: number, signed = false): string {
  * Chronological, de-duplicated events for one run. The cloud store already rejects stale
  * commits; this only guards the projection: same event_id or seq is kept once, foreign runs drop.
  */
-export function orderEvents(events: readonly Event[], runId?: string | null): Event[] {
+function orderEvents(events: readonly Event[], runId?: string | null): Event[] {
   const byId = new Set<string>()
   const bySeq = new Set<number>()
   const out: Event[] = []
@@ -97,12 +97,12 @@ export function latestSeq(events: readonly Event[]): number {
   return max
 }
 
-const tradeBundle = (bundle: unknown, names: ActivityNames): string => {
+export const formatTradeBundle = (bundle: unknown, spaceKey: ActivityNames['spaceKey']): string => {
   const b = (bundle ?? {}) as { cash?: unknown; properties?: unknown; get_out_of_jail_cards?: unknown }
   const parts: string[] = []
   const cash = num(b.cash)
   if (cash) parts.push(formatMoney(cash))
-  if (Array.isArray(b.properties)) for (const p of b.properties) if (typeof p === 'string') parts.push(names.spaceKey(p))
+  if (Array.isArray(b.properties)) for (const p of b.properties) if (typeof p === 'string') parts.push(spaceKey(p))
   const cards = num(b.get_out_of_jail_cards)
   if (cards) parts.push(`${cards} Get Out of Jail Free card${cards === 1 ? '' : 's'}`)
   return parts.length ? parts.join(', ') : 'nothing'
@@ -133,7 +133,7 @@ function involved(e: Raw): Set<string> {
 }
 
 /** Cash events folded into a neighbouring action of the same turn: cash index -> action index. */
-export function foldCash(list: readonly Raw[]): Map<number, number> {
+function foldCash(list: readonly Raw[]): Map<number, number> {
   const folded = new Map<number, number>()
   list.forEach((e, i) => {
     const reasons = CASH_FOR[e.type]
@@ -249,8 +249,9 @@ export function buildActivity(events: readonly Event[], names: ActivityNames, ru
         return
       }
       case 'PLAYER_MOVED': {
-        const rolled = list[index - 1]?.type === 'DICE_ROLLED' ? owners.get(index - 1) : undefined
-        if (rolled && rolled.kind === 'roll') { absorb(rolled, e); return }
+        const previous = list[index - 1]
+        const rolled = previous?.turn_index === e.turn_index ? owners.get(index - 1) : undefined
+        if (rolled?.kind === 'roll') { absorb(rolled, e); return }
         const to = num(p.to)
         const text = `Moved to ${to === null ? 'another space' : names.space(to)}${p.passed_go === true ? ', passing GO' : ''}`
         const held = absorber as { item: ActionItem; kind: string } | null
@@ -339,8 +340,10 @@ export function buildActivity(events: readonly Event[], names: ActivityNames, ru
           : e.type === 'TRADE_COUNTERED' ? `${names.player(who)} countered with a new offer to ${names.player(other)}`
           : `${names.player(who)} ${verb} ${names.player(other)}’s offer`
         const item = action(text, e.type === 'TRADE_ACCEPTED' ? 'key' : 'plain', who)
-        if (offerer !== null && receiver !== null) item.details.push(`${names.player(offerer)} gives: ${tradeBundle(p.offer, names)}`, `${names.player(receiver)} gives: ${tradeBundle(p.request, names)}`)
-        else item.details.push(`Offer: ${tradeBundle(p.offer, names)}`, `Request: ${tradeBundle(p.request, names)}`)
+        const offer = formatTradeBundle(p.offer, names.spaceKey)
+        const request = formatTradeBundle(p.request, names.spaceKey)
+        if (offerer !== null && receiver !== null) item.details.push(`${names.player(offerer)} gives: ${offer}`, `${names.player(receiver)} gives: ${request}`)
+        else item.details.push(`Offer: ${offer}`, `Request: ${request}`)
         if (e.type === 'TRADE_ACCEPTED') absorber = { item, kind: 'trade' }
         return
       }
@@ -434,7 +437,7 @@ export function buildActivity(events: readonly Event[], names: ActivityNames, ru
 }
 
 /** True when an item has something for the given filter. Private thoughts never count as chat. */
-export function itemMatches(item: ActivityItem, filter: ActivityFilter): boolean {
+function itemMatches(item: ActivityItem, filter: ActivityFilter): boolean {
   if (filter === 'all') return true
   const chat = item.kind === 'chat' ? Boolean(item.text.trim()) : item.kind === 'decision' && item.messages.some(message => message.text.trim())
   if (filter === 'chat') return chat
@@ -491,22 +494,22 @@ export function providerReasoning(response: unknown): ProviderReasoning {
 }
 
 /** Per-attempt response identity. Sequence metadata describes the whole resolver outcome. */
-export function returnedModel(attempt: DecisionAttempt | undefined): string | null {
+function returnedModel(attempt: DecisionAttempt | undefined): string | null {
   return str((attempt?.response as Record<string, unknown> | null | undefined)?.model)
 }
 
-export const CONDITION_TEXT: Record<string, string> = {
+const CONDITION_TEXT: Record<string, string> = {
   standard: 'Standard request',
   same_model_without_private_thought: 'Recovery request to the same model, without asking for a private thought',
   fallback_without_private_thought: 'Recovery request to the configured fallback model, without asking for a private thought',
 }
 
-export function conditionText(condition: string | null | undefined): string {
+function conditionText(condition: string | null | undefined): string {
   if (!condition) return 'Request type not recorded'
   return CONDITION_TEXT[condition] ?? humanize(condition)
 }
 
-export function attemptLabel(index: number): string {
+function attemptLabel(index: number): string {
   return index <= 0 ? 'First attempt' : `Retry ${index}`
 }
 
