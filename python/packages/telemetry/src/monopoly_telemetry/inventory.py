@@ -1,17 +1,27 @@
 """Portable storage_manifest_v1 integrity contract."""
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from .writer_jsonl import atomic_write
 
 
 def safe_path(name: str) -> str:
-    path = PurePosixPath(name)
-    if not name or path.is_absolute() or any(p in {".", ".."} for p in name.split("/")) or "\\" in name or ":" in name or "\x00" in name:
+    if any(part in {"", ".", ".."} for part in name.split("/")) or "\\" in name or ":" in name or "\x00" in name:
         raise ValueError(f"Unsafe inventory path: {name}")
     return name
+
+
+def file_fingerprint(path: Path) -> dict[str, Any]:
+    """Measure and hash the same bytes, including journals larger than memory."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(256 * 1024):
+            size += len(chunk)
+            digest.update(chunk)
+    return {"bytes": size, "sha256": digest.hexdigest()}
 
 
 def tree_hash(files: list[dict[str, Any]]) -> str:
@@ -29,7 +39,7 @@ def inventory(root: Path) -> dict[str, Any]:
         if not path.is_file() or path == root / "storage_manifest.json":
             continue
         name = safe_path(path.relative_to(root).as_posix())
-        files.append({"path": name, "bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "role": name.split("/")[0]})
+        files.append({"path": name, **file_fingerprint(path), "role": name.partition("/")[0]})
     return {"schema_version": "v1", "manifest_version": "storage_manifest_v1", "files": files, "tree_sha256": tree_hash(files)}
 
 

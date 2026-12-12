@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .inventory import file_fingerprint
 from .writer_jsonl import append_jsonl, atomic_write
 
 
@@ -384,10 +385,8 @@ def _artifact_entry(label: str, run_dir: Path, path: Path) -> dict[str, Any]:
         "relative_path": _relative_path(run_dir, path),
         "exists": path.exists(),
     }
-    if path.exists() and path.is_file():
-        data = path.read_bytes()
-        entry["bytes"] = len(data)
-        entry["sha256"] = hashlib.sha256(data).hexdigest()
+    if entry["exists"] and path.is_file():
+        entry.update(file_fingerprint(path))
     return entry
 
 
