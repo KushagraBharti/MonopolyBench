@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import secrets
 import os
-from typing import Any
+from typing import Any, Literal
 from fastapi import FastAPI, WebSocket, HTTPException, Query
 from fastapi import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -366,8 +366,15 @@ def campaign_artifact(campaign_id: str, artifact_name: str) -> dict:
 
 
 @app.get("/micro/scenarios")
-def micro_scenarios() -> dict:
-    return {"scenarios": list_micro_scenario_summaries()}
+def micro_scenarios(view: Literal["full", "cards"] = "full") -> dict:
+    scenarios = list_micro_scenario_summaries()
+    if view == "full":
+        return {"scenarios": scenarios}
+    for row in scenarios:
+        metadata = row.get("research_metadata")
+        if metadata is not None:
+            row["research_metadata"] = {key: metadata[key] for key in ("target_capability", "expected_failure_modes")}
+    return {"scenarios": scenarios, "suite_ids": [suite["suite_id"] for suite in list_micro_suites()]}
 
 
 @app.get("/micro/suites")

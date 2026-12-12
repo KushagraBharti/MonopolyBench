@@ -83,11 +83,17 @@ def _tool_call_result(name: str, args: dict[str, object]) -> OpenRouterResult:
 
 def test_catalog_routes_and_missing_scenario(client):
     payload = client.get("/micro/scenarios").json()
+    cards = client.get("/micro/scenarios?view=cards").json()
+    schema_validator("micro_scenario.schema.json").evolve(schema={"$ref": "micro_scenario.schema.json#/$defs/catalog"}).validate(cards)
+    assert cards["suite_ids"] == [suite["suite_id"] for suite in client.get("/micro/suites").json()["suites"]]
+    for full, card in zip(payload["scenarios"], cards["scenarios"], strict=True):
+        metadata = full.pop("research_metadata")
+        assert card.pop("research_metadata") == {k: metadata[k] for k in ("target_capability", "expected_failure_modes")}
+        assert full == card
     assert {VERMONT, "jail-cash-poor-danger-roll-15"} <= {item["scenario_id"] for item in payload["scenarios"]}
     scenario = client.get("/micro/scenarios/trade-propose-water-works-for-new-york-01").json()
     assert scenario["category"] == "TRADE_PROPOSE"
     assert scenario["decision_point"]["decision_type"] == "TRADE_PROPOSE_DECISION"
-    assert client.get("/micro/suites").json()["suites"][0]["suite_id"] == "micro-v1"
     assert client.post("/micro/run", json={"scenario_id": "does-not-exist"}).status_code == 404
 
 

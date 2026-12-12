@@ -81,6 +81,19 @@ export interface MicroScenario {
   notes?: Record<string, unknown>;
 }
 
+export type MicroScenarioCard = Pick<MicroScenario,
+  "scenario_id" | "suite_id" | "category" | "difficulty" | "title" | "description" | "tags" | "focal_player_id"
+> & {
+  decision_type: DecisionPoint["decision_type"];
+  scoring_mode: MicroEvaluation["scoring_mode"];
+  research_metadata: Pick<MicroResearchMetadata, "target_capability" | "expected_failure_modes"> | null;
+};
+
+export interface MicroCatalog {
+  scenarios: MicroScenarioCard[];
+  suite_ids: string[];
+}
+
 export interface MicroSuite {
   schema_version: "v1";
   suite_id: string;

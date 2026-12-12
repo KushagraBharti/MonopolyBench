@@ -162,6 +162,7 @@ const ajv = await loadSchemas();
 let failed = false;
 
 const jsonExamples = [
+  { file: "micro_catalog.example.json", schema: "micro_scenario.schema.json#/$defs/catalog" },
   { file: "micro_result.example.json", schema: "micro_result.schema.json" },
   { file: "micro_leaderboard.example.json", schema: "micro_result.schema.json#/$defs/leaderboard" },
   { file: "state.example.json", schema: "state.schema.json" },

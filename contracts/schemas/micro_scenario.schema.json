@@ -2,6 +2,44 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "micro_scenario.schema.json",
   "title": "MicroScenario",
+  "$defs": {
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenarios", "suite_ids"],
+      "properties": {
+        "suite_ids": { "type": "array", "items": { "type": "string" } },
+        "scenarios": { "type": "array", "items": { "$ref": "#/$defs/card" } }
+      }
+    },
+    "card": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario_id", "suite_id", "category", "difficulty", "title", "description", "tags",
+                   "focal_player_id", "decision_type", "scoring_mode", "research_metadata"],
+      "properties": {
+        "scenario_id": { "$ref": "#/properties/scenario_id" },
+        "suite_id": { "$ref": "#/properties/suite_id" },
+        "category": { "$ref": "#/properties/category" },
+        "difficulty": { "$ref": "#/properties/difficulty" },
+        "title": { "$ref": "#/properties/title" },
+        "description": { "$ref": "#/properties/description" },
+        "tags": { "$ref": "#/properties/tags" },
+        "focal_player_id": { "$ref": "#/properties/focal_player_id" },
+        "decision_type": { "$ref": "decision.schema.json#/properties/decision_type" },
+        "scoring_mode": { "$ref": "#/properties/evaluation/properties/scoring_mode" },
+        "research_metadata": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["target_capability", "expected_failure_modes"],
+          "properties": {
+            "target_capability": { "$ref": "#/properties/research_metadata/properties/target_capability" },
+            "expected_failure_modes": { "$ref": "#/properties/research_metadata/properties/expected_failure_modes" }
+          }
+        }
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": false,
   "required": [
