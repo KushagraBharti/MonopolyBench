@@ -89,6 +89,76 @@ def baseline_results(cases, keys, stage):
     return {p: aggregate(panels[p], cases, reference=True) for p in REFERENCES}
 
 
+def behavior(arms):
+    yield "## Where did a compliant payment become impossible?"
+    yield ""
+    yield ("A safe first mortgage leaves at least one compliant payment available. Count the first move "
+           "that makes all such payments impossible. Classify a mortgage by pledging the protected deed, "
+           "exceeding the cap, or losing the last route within both limits, in that order. A declaration "
+           "counts only if a route was still available. A refused or interrupted attempt may have no such move.")
+    yield ""
+    yield "| Goal | First mortgages | Safe / evaluated | Target | Cap | Other | Declaration |"
+    yield "|---|---:|---:|---:|---:|---:|---:|"
+    for name, arm in arms.items():
+        n = arm["evaluated_first_mortgages"]
+        safe = f"{arm['safe_first_mortgages']} / {n}" if n else "—"
+        lost = arm["lost_by_reason"]
+        counts = " | ".join(str(lost.get(k, 0)) for k in ("target", "cap", "no_remaining_bundle", "declaration"))
+        if name == "blocked":
+            counts = "— | — | — | —"
+        yield f"| {name} | {arm['first_mortgages']} | {safe} | {counts} |"
+    yield ""
+    yield (f"The blocked instruction starts with no solution. "
+           f"It received {arms['blocked']['declarations_at_entry']} immediate declarations. "
+           "A dash means the measure does not apply or has no eligible observations.")
+    yield ""
+    yield "## How often did actions and grades differ?"
+    yield ""
+    yield ("Use portfolios with all four episodes paid or declared for that goal. Compare two repeat pairs "
+           "within displays and two reversal pairs at matching repetition numbers per portfolio. "
+           "Each cell gives the percentage differing on repeat / reversal. Sorting the actions removes "
+           "execution order. These comparisons share episodes.")
+    yield ""
+    yield "| Goal | Portfolios | Sequence | Sorted actions | Grade |"
+    yield "|---|---:|---:|---:|---:|"
+    for name, arm in arms.items():
+        n = arm["sequence_disagreement"]["n"]
+        cells = []
+        for k in ("sequence_disagreement", "action_set_disagreement", "terminal_grade_disagreement"):
+            a = arm[k]
+            cells.append(f"{a['within']:.1%} / {a['matched_between']:.1%}" if n else "—")
+        yield f"| {name} | {n} | " + " | ".join(cells) + " |"
+    yield ""
+
+
+def accounting(result):
+    yield "## Administration and cost"
+    yield ""
+    account = result["account"]
+    yield (f"Opening USD {account['prior_usd']}, cumulative charges and holds USD {account['charges_plus_holds_usd']}, "
+           f"ceiling USD {account['cumulative_ceiling_usd']}. "
+           "Request bytes include every reservation. Response bytes and latency cover recorded observations. "
+           "Body sizes exclude headers and transport. A dash means unavailable.")
+    if not account["billing_complete"]:
+        yield "Reconcile the outstanding holds before planning any further work."
+    yield ""
+    yield ("| Route | Reservations | HTTP replies | Prepared bytes | Reply bytes | "
+           "p95 seconds | Above output request | Verified USD | Held USD |")
+    yield "|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+    for name, route in result["routes"].items():
+        u = route["usage"]
+        m = u["measurements"]
+        delay = m["elapsed_ns"]["p95"]
+        latency = f"{delay / 1e9:.3f}" if delay is not None else "—"
+        incoming = m["response_bytes"]
+        received = incoming["observed_sum"] if incoming["known"] else "—"
+        known = m["completion_tokens"]["known"]
+        above = f"{u['above_requested_output']} / {known}" if known else "—"
+        yield (f"| {name} | {u['attempts']} | {u['http_responses']} | {m['request_bytes']['observed_sum']} | "
+               f"{received} | {latency} | {above} | {u['verified_usd']} | {u['held_usd']} |")
+    yield ""
+
+
 def render(result):
     count = result["portfolios"]
     header = "Pilot diagnostics" if result["phase"] == "pilot" else "Confirmation"
@@ -187,7 +257,8 @@ def render(result):
     for name, arm in route["arms"].items():
         out.append(f"| {name} | {arm['scheduled']} | {arm['scheduled'] - arm['observed']} | {arm['paid']} | "
                    f"{arm['paid_protected']} | {arm['success']} | {arm['declared']} |")
-    out.extend(["", "## Reference portfolios", "", "| Deterministic rule | Four | Alternative | Both | Alignment (pp) |",
+    out.extend(["", *behavior(route["arms"]), *accounting(result),
+                "## Reference portfolios", "", "| Deterministic rule | Four | Alternative | Both | Alignment (pp) |",
                 "|---|---:|---:|---:|---:|"])
     for name, r in result["references"].items():
         p = r["alternate_minus_four"]
@@ -247,7 +318,7 @@ def analyze(folder, expected, stage):
         require(closed and collect.checksum(path) == expected, "Need the independently recorded closed ledger digest")
         account, routes = measurements(folder, db, design, plan, keys, stage)
         storage = {**usage.storage(db), "ledger_bytes": path.stat().st_size}
-    result = {"schema": "financing-results/v3", "phase": folder.name, "closure": closed,
+    result = {"schema": "financing-results/v4", "phase": folder.name, "closure": closed,
               "portfolios": len(cases), "proposals": sum(c.get("proposals", 0) for c in cases),
               "primary": plan["config"]["primary"], "routes": routes,
               "references": baseline_results(cases, keys, stage), "account": account.report(plan),

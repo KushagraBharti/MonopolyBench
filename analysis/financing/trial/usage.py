@@ -1,7 +1,6 @@
 """Provider accounting from sealed attempt bytes. Unknown observations remain explicit."""
 from collections import Counter
 from decimal import Decimal
-from statistics import median
 
 from monopoly_arena.financing import OUTPUT_CAP
 
@@ -48,10 +47,17 @@ def step_record(row, body, raw, result):
 
 
 def distribution(values):
-    observed = [v for v in values if v is not None]
-    return {"known": len(observed), "missing": len(values) - len(observed),
-            "observed_sum": sum(observed), "total": sum(observed) if len(observed) == len(values) else None,
-            "median": median(observed) if observed else None, "maximum": max(observed, default=None)}
+    observed = sorted(v for v in values if v is not None)
+    n = len(observed)
+    total = sum(observed)
+    median = observed[n // 2] if n else None
+    if n and n % 2 == 0:
+        median = (observed[n // 2 - 1] + observed[n // 2]) / 2
+    return {"known": n, "missing": len(values) - n, "observed_sum": total,
+            "total": total if n == len(values) else None,
+            "median": median,
+            "p95": observed[(95 * n - 1) // 100] if n else None,
+            "maximum": observed[-1] if n else None}
 
 
 def summarize(steps):

@@ -174,10 +174,25 @@ def disagreement(values):
     # Require all four outcomes so between- and within-order rates share the same items.
     items = [v for v in values if len(v) == 4 and all(x is not None for x in v)]
     if not items:
-        return {"n": 0, "within": None, "between": None, "excess_pp": None}
+        return {"n": 0, "within": None, "matched_between": None, "between": None, "excess_pp": None}
     within = sum((a != b) + (c != d) for a, b, c, d in items) / (2 * len(items))
+    matched = sum((a != c) + (b != d) for a, b, c, d in items) / (2 * len(items))
     between = sum(sum(x != y for x in v[:2] for y in v[2:]) for v in items) / (4 * len(items))
-    return {"n": len(items), "within": within, "between": between, "excess_pp": 100 * (between - within)}
+    return {"n": len(items), "within": within, "matched_between": matched,
+            "between": between, "excess_pp": 100 * (between - within)}
+
+
+def variation(panels):
+    """Compare like with like. A truncated or unavailable prefix has no final sequence."""
+    finished = [p for p in panels if all(r["paid"] or r["declared"] for r in p)]
+    return {
+        "result_disagreement": disagreement([[r["success"] if r["observed"] else None for r in p] for p in panels]),
+        "first_action_disagreement": disagreement([
+            [r["actions"][0] if r["actions"] else None for r in p] for p in panels]),
+        "terminal_grade_disagreement": disagreement([[r["success"] for r in p] for p in finished]),
+        "sequence_disagreement": disagreement([[r["actions"] for r in p] for p in finished]),
+        "action_set_disagreement": disagreement([[sorted(r["actions"]) for r in p] for p in finished]),
+    }
 
 
 def aggregate(rows, cases, *, reference=False, intervals=False):
@@ -217,15 +232,13 @@ def aggregate(rows, cases, *, reference=False, intervals=False):
                       uncapped_portfolios=sum(all(r["paid_protected"] for r in p) for p in panels),
                       declarations_at_entry=sum(r["actions"] == ["declare"] for r in episodes),
                       over_cap=sum(not r["within_cap"] for r in episodes),
-                      first_mortgages=len(first), safe_first_mortgages=sum(first),
+                      first_mortgages=sum(r["additional_principal"] > 0 for r in episodes),
+                      evaluated_first_mortgages=len(first), safe_first_mortgages=sum(first),
                       status=dict(Counter(r["status"] for r in episodes)),
                       lost_by_reason=dict(Counter(r["first_lost"]["reason"] for r in episodes if r["first_lost"])),
                       lost_by_step=dict(Counter(str(r["first_lost"]["step"]) for r in episodes if r["first_lost"])))
         if not reference:
-            counts["result_disagreement"] = disagreement([
-                [r["success"] if r["observed"] else None for r in p] for p in panels])
-            counts["first_action_disagreement"] = disagreement([
-                [r["actions"][0] if r["actions"] else None for r in p] for p in panels])
+            counts.update(variation(panels))
         arms[arm] = counts
         if arm not in ("four", "alternate"):
             continue
