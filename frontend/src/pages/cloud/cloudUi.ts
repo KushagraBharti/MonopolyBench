@@ -9,9 +9,15 @@ export async function retryEligibleGames(): Promise<string> {
   const skipped = result.skipped ?? []
   const waiting = result.waiting_for_worker ?? []
   return [
-    skipped.length ? `${skipped.length} games stayed paused. ${[...new Set(skipped.flatMap(job => job.reasons))].join(' ')}` : '',
-    waiting.length ? `${waiting.length} games are finishing an in-flight request. Retry after their workers stop.` : '',
-  ].filter(Boolean).join(' ')
+    skipped.length ? `${skipped.length} ${skipped.length === 1 ? 'game' : 'games'} stayed paused. ${[...new Set(skipped.flatMap(job => job.reasons))].join(' ')}` : '',
+    waiting.length ? `${waiting.length} ${waiting.length === 1 ? 'game is' : 'games are'} finishing a request. Retry after the workers stop.` : '',
+  ].filter(Boolean).join(' ') || 'Retry request accepted.'
+}
+
+/** Preserve the typed query when switching status, archive or package group. */
+export function filterHref(path: string, search: string) {
+  if (!search) return path
+  return path + (path.includes('?') ? '&' : '?') + new URLSearchParams({ search })
 }
 
 /** Polls a cloud endpoint. `replace` accepts a mutation response and discards older in-flight polls. */
@@ -134,9 +140,21 @@ export function campaignStatus(campaign: Pick<CloudCampaign, 'status' | 'readine
   return [capitalize(campaign.status), 'idle']
 }
 
+export function campaignActivity(counts: ReturnType<typeof cellCounts>) {
+  return [
+    counts.playing && `${counts.playing} playing`,
+    counts.recovering && `${counts.recovering} recovering`,
+    counts.finalizing && `${counts.finalizing} wrapping up`,
+    counts.waiting && `${counts.waiting} waiting for a slot`,
+    counts.paused && `${counts.paused} paused`,
+    counts.stopped && `${counts.stopped} stopped (failed or cancelled)`,
+    counts.notStarted && `${counts.notStarted} not started`,
+  ].filter(Boolean).join(' · ')
+}
+
 /** Finished means completed. Stopped means failed or cancelled. Waiting means a game exists but hasn't got a slot yet. */
 export function cellCounts(cells: Tile[]) {
-  const counts = { total: cells.length, finished: 0, playing: 0, paused: 0, waiting: 0, notStarted: 0, stopped: 0, active: 0 }
+  const counts = { total: cells.length, finished: 0, playing: 0, recovering: 0, finalizing: 0, paused: 0, waiting: 0, notStarted: 0, stopped: 0, active: 0 }
   for (const cell of cells) {
     const status = cellJobStatus(cell)
     if (status === 'completed') counts.finished += 1
@@ -144,9 +162,11 @@ export function cellCounts(cells: Tile[]) {
     else if (status === 'queued') counts.waiting += 1
     else if (status === 'failed' || status === 'cancelled') counts.stopped += 1
     else if (status === 'paused') counts.paused += 1
+    else if (status === 'recovering') counts.recovering += 1
+    else if (status === 'finalizing') counts.finalizing += 1
     else counts.playing += 1
   }
-  counts.active = counts.waiting + counts.playing + counts.paused
+  counts.active = counts.waiting + counts.playing + counts.paused + counts.recovering + counts.finalizing
   return counts
 }
 
@@ -191,9 +211,12 @@ export const EFFORTS = ['low', 'medium', 'high'] as const
 export type Effort = typeof EFFORTS[number]
 
 export function recordedCost(cost: CloudJob['cost']) {
-  const value = cost.known_total
-  const label = `$${value > 0 && value < 0.01 ? value : value.toFixed(2)}`
-  return label + (cost.unknown_calls || cost.missing_calls ? ' (incomplete)' : '')
+  if (!Number.isFinite(cost?.known_total)) return 'Unavailable'
+  const missing = cost.unknown_calls + cost.missing_calls
+  const label = cost.known_total > 0 && cost.known_total < 0.01
+    ? budgetLabel(cost.known_total) : `$${cost.known_total.toFixed(2)}`
+  if (!missing) return label
+  return `${label} known, incomplete for ${missing} of ${cost.calls} calls`
 }
 
 /** One-line summary of a game's settings: effort, turn limit and spend pause. */
@@ -216,15 +239,16 @@ export function jobHome(job: Pick<CloudJob, 'kind' | 'campaign_id'>): { href: st
 
 /** Server times are Unix seconds. */
 export function when(seconds: number | null | undefined) {
-  if (seconds == null) return '—'
+  if (seconds == null || !Number.isFinite(seconds)) return 'Time unavailable'
   return new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
 export function fileSize(bytes: number) {
+  if (!Number.isFinite(bytes)) return 'Size unavailable'
   if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-  return `${(bytes / 1024 ** 3).toFixed(2)} GB`
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`
 }
 
 export type ExportGroup = 'single' | 'smoke' | 'campaign'

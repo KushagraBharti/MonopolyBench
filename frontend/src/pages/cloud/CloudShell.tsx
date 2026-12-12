@@ -4,7 +4,7 @@ import { getSeatColor } from '@/domain/monopoly/colors'
 import { parseBudget } from '@/domain/spend'
 import { cloudRequest } from '@/net/jobs'
 import type { CampaignTile } from '@contracts/cloud'
-import { cellStatus, errorText, modelInfo, type Tone } from './cloudUi'
+import { cellStatus, errorText, modelInfo, retryEligibleGames, type Tone } from './cloudUi'
 import '../cloud.css'
 
 export type Section = 'dashboard' | 'games' | 'campaigns' | 'tests' | 'exports'
@@ -27,6 +27,7 @@ export function Shell({ children, section }: { children: ReactNode; section?: Se
   const { pathname } = window.location
   const current = section ?? sectionFor(pathname)
   const [menuOpen, setMenuOpen] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
   const [loggingOut, setLoggingOut] = useState(false)
   const [logoutError, setLogoutError] = useState('')
 
@@ -44,10 +45,15 @@ export function Shell({ children, section }: { children: ReactNode; section?: Se
 
   return <div className="cloud-shell">
     <a className="cb-skip" href="#cloud-main">Skip to content</a>
-    <aside>
+    <aside onKeyDown={event => {
+      if (event.key === 'Escape' && menuOpen) {
+        setMenuOpen(false)
+        toggle.current?.focus()
+      }
+    }}>
       <div className="cb-side-top">
         <a className="cloud-brand" href="/"><span className="cb-brand-mark" aria-hidden="true" />MonopolyBench</a>
-        <button type="button" className="cb-btn cb-btn-ghost cb-menu-toggle" aria-expanded={menuOpen} aria-controls="cloud-menu" onClick={() => setMenuOpen(open => !open)}>{menuOpen ? 'Close menu' : 'Menu'}</button>
+        <button ref={toggle} type="button" className="cb-btn cb-btn-ghost cb-menu-toggle" aria-expanded={menuOpen} aria-controls="cloud-menu" onClick={() => setMenuOpen(open => !open)}>{menuOpen ? 'Close menu' : 'Menu'}</button>
       </div>
       <div className="cb-side-menu" id="cloud-menu" data-open={menuOpen || undefined}>
         <nav aria-label="Main">
@@ -57,7 +63,7 @@ export function Shell({ children, section }: { children: ReactNode; section?: Se
         {logoutError && <p className="cb-error" role="alert">Couldn’t log out. {logoutError}</p>}
       </div>
     </aside>
-    <main id="cloud-main">{children}</main>
+    <main id="cloud-main" tabIndex={-1}>{children}</main>
   </div>
 }
 
@@ -102,6 +108,34 @@ export function Notice({ tone = 'warn', title, children, role }: { tone?: Tone; 
   </section>
 }
 
+/** Keep the retry receipt visible when a refreshed status clears the hold. */
+export function AccountHold({ active, onDone }: { active: boolean; onDone: () => void }) {
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  async function retry() {
+    setBusy(true)
+    setMessage('')
+    setError('')
+    try {
+      setMessage(await retryEligibleGames())
+      onDone()
+    } catch (e) {
+      setError(errorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <>
+    {active ? <Notice tone="bad" title="Model requests are paused" role="alert">
+      <p>OpenRouter stopped accepting requests. Check your key and credits, then retry eligible games. Games held by you, their campaign or another safety check stay paused.</p>
+      <button className="cb-btn cb-btn-secondary" disabled={busy} onClick={retry}>{busy ? 'Retrying…' : 'Retry eligible games'}</button>
+    </Notice> : null}
+    {message && <p role="status">{message}</p>}
+    {error && <p className="cb-error" role="alert">{error}</p>}
+  </>
+}
+
 /** Runs the paid model connection check (preflight). Always asks first. */
 export function CheckConnections({ onDone, label = 'Check model connections' }: { onDone?: (passed: boolean) => void; label?: string }) {
   const [busy, setBusy] = useState(false)
@@ -109,7 +143,7 @@ export function CheckConnections({ onDone, label = 'Check model connections' }: 
   const lock = useRef(false)
   async function run() {
     if (lock.current) return
-    if (!window.confirm('This sends one short request to each model through OpenRouter. It is paid from your existing provider funding (your OpenRouter balance, or your own provider account for any connected keys). It can take a few minutes. Continue?')) return
+    if (!window.confirm('This sends short model requests through OpenRouter. Retries can add charges. Your OpenRouter balance or connected provider accounts pay for these requests. The check can take a few minutes. Continue?')) return
     lock.current = true; setBusy(true); setResult('')
     try {
       const report = await cloudRequest<{ passed?: boolean }>('/preflight/run', {})
@@ -139,8 +173,8 @@ export function BudgetField({ value, onChange, scope = 'game' }: { value: string
   return <div className="cb-field">
     <label htmlFor={`${id}-budget`}>Pause at recorded spend <span className="cb-optional">(optional)</span></label>
     <p className="cb-hint" id={`${id}-budget-hint`}>{scope === 'campaign' ? 'Share this threshold across the whole campaign.' : 'Apply this threshold to each game.'} Further requests pause when recorded spend reaches this US dollar amount. An unreported charge also pauses execution and can prevent resuming permanently if it cannot be reconciled. Leave empty for no spend pause.</p>
-    <div className="cb-money"><span aria-hidden="true">$</span><input id={`${id}-budget`} className="cb-input cb-input-short" inputMode="decimal" autoComplete="off" placeholder="None" value={value} aria-invalid={Boolean(problem) || undefined} aria-describedby={`${id}-budget-hint ${id}-budget-note`} onChange={e => onChange(e.target.value)} /></div>
-    {problem ? <p className="cb-error" role="alert">{problem}</p> : null}
+    <div className="cb-money"><span aria-hidden="true">$</span><input id={`${id}-budget`} className="cb-input cb-input-short" inputMode="decimal" autoComplete="off" placeholder="None" value={value} aria-invalid={Boolean(problem) || undefined} aria-errormessage={problem ? `${id}-budget-error` : undefined} aria-describedby={`${id}-budget-hint ${id}-budget-note`} onChange={e => onChange(e.target.value)} /></div>
+    {problem ? <p id={`${id}-budget-error`} className="cb-error" role="alert">{problem}</p> : null}
     <BudgetNote id={`${id}-budget-note`} />
   </div>
 }

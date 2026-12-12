@@ -39,10 +39,14 @@ export function NewGamePage({ mode = 'single' }: { mode?: Mode }) {
     setError('')
   }
 
-  function review(e: FormEvent) {
+  function review(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const problem = formProblem(mode, form)
-    if (problem) return setError(problem)
+    if (problem) {
+      setError(problem)
+      e.currentTarget.querySelector<HTMLInputElement>('input:invalid, input[aria-invalid="true"]')?.focus()
+      return
+    }
     const request: GamePrepareRequest = {
       models: form.seats,
       effort: form.effort,
@@ -118,12 +122,12 @@ export function NewGamePage({ mode = 'single' }: { mode?: Mode }) {
       </div>
       {!form.fullGame ? <div className="cb-inline-field">
         <label htmlFor={`${ids}-turn-count`}>Turns</label>
-        <input id={`${ids}-turn-count`} className="cb-input cb-input-short" type="number" inputMode="numeric" min={1} max={MAX_SINGLE_TURNS} value={Number.isFinite(form.turns) ? form.turns : ''} onChange={e => update({ turns: e.target.valueAsNumber })} />
+        <input id={`${ids}-turn-count`} className="cb-input cb-input-short" required type="number" inputMode="numeric" min={1} max={MAX_SINGLE_TURNS} value={Number.isFinite(form.turns) ? form.turns : ''} onChange={e => update({ turns: e.target.valueAsNumber })} />
         <span className="cb-hint">1 to {MAX_SINGLE_TURNS.toLocaleString()}.</span>
       </div> : null}
     </fieldset> : <div className="cb-field-row">
-      <label className="cb-field">Turn limit<input className="cb-input cb-input-short" type="number" inputMode="numeric" min={5} max={10} value={Number.isFinite(form.turns) ? form.turns : ''} onChange={e => update({ turns: e.target.valueAsNumber })} /><small className="cb-hint">5 to 10</small></label>
-      <label className="cb-field">Games<input className="cb-input cb-input-short" type="number" inputMode="numeric" min={1} max={20} value={Number.isFinite(form.count) ? form.count : ''} onChange={e => update({ count: e.target.valueAsNumber })} /><small className="cb-hint">1 to 20</small></label>
+      <label className="cb-field">Turn limit<input className="cb-input cb-input-short" required type="number" inputMode="numeric" min={5} max={10} value={Number.isFinite(form.turns) ? form.turns : ''} onChange={e => update({ turns: e.target.valueAsNumber })} /><small className="cb-hint">5 to 10</small></label>
+      <label className="cb-field">Games<input className="cb-input cb-input-short" required type="number" inputMode="numeric" min={1} max={20} value={Number.isFinite(form.count) ? form.count : ''} onChange={e => update({ count: e.target.valueAsNumber })} /><small className="cb-hint">1 to 20</small></label>
     </div>}
 
     <BudgetField value={form.budget} onChange={budget => update({ budget })} />

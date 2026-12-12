@@ -5,6 +5,7 @@
  * tiles for campaign progress, and a title-deed card for the campaign summary.
  */
 .cloud-shell, .cloud-login {
+  font-variant-numeric: tabular-nums;
   --ink: #0a0a0a;
   --paper: #f4f3f0;
   --card: #ffffff;
@@ -62,7 +63,7 @@
 /* Shared text */
 .cb-page-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 24px; }
 .cb-page-head p { color: var(--muted); max-width: 60ch; margin-top: 6px; }
-.cb-page-head > div:first-child { display: grid; gap: 8px; justify-items: start; }
+.cb-page-head > div:first-child { display: grid; min-width: 0; overflow-wrap: anywhere; gap: 8px; justify-items: start; }
 .cb-back { display: inline-block; font-size: 14px; font-weight: 600; margin-bottom: 10px; }
 .cb-back::before { content: "‹ "; }
 .cb-hint, .cb-meta { color: var(--muted); font-size: 14px; }
@@ -105,7 +106,7 @@
 .cb-token img, .cb-token svg { width: 60%; height: 60%; }
 .cb-seats { display: flex; flex-wrap: wrap; gap: 4px; }
 .cb-seats[data-labelled] { gap: 6px 12px; margin: 8px 0; }
-.cb-seats[data-labelled] li { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
+.cb-seats[data-labelled] li { min-width: 0; overflow-wrap: anywhere; display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
 .cb-tiles { display: flex; flex-wrap: wrap; gap: 4px; margin: 10px 0; }
 .cb-tiles li { width: 16px; height: 16px; border: 2px solid var(--ink); background: var(--tone-idle); }
 .cb-tiles li[data-tone=done] { background: var(--ink); }
@@ -125,12 +126,27 @@
 .cb-disclosure-small .cb-facts { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
 
 /* Tables */
-.cb-table-wrap { overflow-x: auto; }
+.cb-table-wrap { overflow-x: auto; container-type: inline-size; }
+.cb-table .cb-seats { flex-wrap: nowrap; }
+.cb-run-ids td:nth-child(3) code { white-space: nowrap; }
 .cb-table { width: 100%; border-collapse: collapse; background: var(--card); border: 2px solid var(--ink); font-size: 14px; }
 .cb-table caption { text-align: left; font-weight: 700; padding: 10px 0; }
 .cb-table th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 8px 12px; border-bottom: 2px solid var(--ink); }
 .cb-table td { padding: 10px 12px; border-top: 1px solid var(--rule); vertical-align: middle; }
 .cb-table-compact td { padding: 6px 12px; }
+/* Give each long run identifier its own line while keeping related values aligned. */
+@container (max-width: 34rem) {
+  .cb-run-ids, .cb-order, .cb-snapshots { display: block; }
+  :is(.cb-run-ids, .cb-order, .cb-snapshots) :is(thead, tbody, caption) { display: block; }
+  :is(.cb-run-ids, .cb-order, .cb-snapshots) caption { padding-inline: 8px; border-bottom: 1px solid var(--rule); }
+  :is(.cb-run-ids, .cb-order, .cb-snapshots) tr { display: grid; grid-template-columns: 18% 18% 36% 28%; align-items: center; }
+  .cb-snapshots tr { grid-template-columns: 4.25rem 1fr 6rem; }
+  .cb-order tr { grid-template-columns: 20% 20% 60%; }
+  :is(.cb-run-ids, .cb-order, .cb-snapshots) tr > * { padding: 5px 6px; border: 0; }
+  :is(.cb-run-ids, .cb-order, .cb-snapshots) tbody tr { border-top: 1px solid var(--rule); }
+  :is(.cb-run-ids, .cb-order, .cb-snapshots) tr > :nth-child(4) { grid-area: 2 / 1 / 3 / -1; padding-top: 0; color: var(--muted); }
+  .cb-snapshots tr > :nth-child(4) { grid-column-end: 3; }
+}
 
 /* Games list */
 .cb-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin: 20px 0 8px; }
@@ -142,8 +158,9 @@
 .cb-search { width: min(320px, 100%); }
 .cb-search .cb-input { margin-top: 0; padding-block: 7px; }
 .cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 22px; margin: 20px 0; }
+.cb-card, .cb-row-main, .cb-empty, .cb-error, .cloud-login form { overflow-wrap: anywhere; }
 .cb-card { background: var(--card); border: 2px solid var(--ink); border-radius: 6px; box-shadow: 4px 4px 0 var(--ink); padding: 16px; }
-.cb-card > header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.cb-card > header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .cb-card h2 { font-size: 17px; font-weight: 800; line-height: 1.25; margin-top: 4px; overflow-wrap: anywhere; }
 .cb-card h2 a { text-decoration: none; }
 .cb-card h2 a:hover { text-decoration: underline; }
@@ -198,6 +215,8 @@
 .cb-roster li { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 2px solid var(--ink); border-radius: 4px; background: var(--card); }
 .cb-roster li > span { display: grid; line-height: 1.25; }
 .cb-roster small { color: var(--muted); font-size: 12px; }
+.cb-review > .cb-section:first-child { margin-top: 0; }
+.cb-rotation-key { display: none; }
 .cb-rotation { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 14px; background: var(--card); border: 2px solid var(--ink); font-size: 13px; }
 .cb-rotation caption { text-align: left; font-weight: 700; font-size: 14px; padding-bottom: 8px; }
 .cb-rotation th { padding: 8px 10px; font-size: 12px; font-weight: 600; color: var(--muted); text-align: left; border-bottom: 2px solid var(--ink); }
@@ -250,21 +269,27 @@
 .cb-cell .cloud-actions { margin-bottom: 0; }
 .cb-confirm-danger { background: #fff0f2; }
 /* Login */
-.cloud-login { display: grid; place-items: center; min-height: 100vh; background: var(--felt); color: var(--ink); font-family: Inter, system-ui, sans-serif; }
+.cloud-login { display: grid; place-items: center; min-height: 100vh; min-height: 100dvh; background: var(--felt); color: var(--ink); font-family: Inter, system-ui, sans-serif; }
 .cloud-login form { display: grid; gap: 12px; padding: 36px; border: 2px solid var(--ink); background: var(--card); box-shadow: 6px 6px 0 var(--ink); width: min(380px, 90vw); }
 .cloud-login h1 { font-size: 28px; font-weight: 800; }
 .cloud-login label { display: grid; gap: 6px; font-weight: 600; }
+.cloud-login input, .cloud-login label { min-width: 0; }
 .cloud-login input { padding: 10px 12px; border: 2px solid var(--ink); border-radius: 4px; font: inherit; }
 .cloud-login [role=alert] { color: #a1001c; }
 
 @media (max-width: 1023px) {
-  .cb-wizard-grid { grid-template-columns: 1fr; gap: 32px; }
+  .cloud-shell { grid-template-columns: 208px minmax(0, 1fr); }
+  .cloud-shell > aside { padding-inline: 12px; }
+  .cloud-brand { font-size: 17px; gap: 8px; }
+  .cloud-shell main { padding-inline: 24px; }
+  .cb-wizard-grid { grid-template-columns: minmax(0, 1fr); gap: 32px; }
   .cb-deed { position: static; max-width: 420px; }
 }
 @media (max-width: 760px) {
-  .cloud-shell { grid-template-columns: 1fr; }
+  .cloud-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .cloud-shell > aside { position: static; height: auto; gap: 0; padding: 12px 16px; border-right: 0; border-bottom: 2px solid var(--ink); }
   .cloud-shell .cb-menu-toggle { display: inline-flex; }
+  .cloud-brand { font-size: 19px; gap: 10px; }
   .cb-side-menu { display: none; gap: 12px; padding-top: 12px; }
   .cb-side-menu[data-open] { display: flex; }
   .cb-logout { margin-top: 0; }
@@ -273,6 +298,7 @@
   .cb-control { grid-template-columns: 1fr; padding: 18px; }
   .cb-control-actions { padding-left: 0; border-left: 0; padding-top: 18px; border-top: 2px solid var(--rule); }
   .cb-roster, .cb-seat-picks { grid-template-columns: 1fr; }
+  .cb-rotation-key { display: block; margin-top: 12px; font-size: 13px; }
   .cb-rotation th, .cb-rotation td { padding-inline: 4px; text-align: center; white-space: nowrap; }
   .cb-rotation td .cb-token { margin-right: 0; }
   .cb-rotation td > span:not(.cb-token) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -295,7 +321,7 @@
 .cb-total:hover { background: var(--felt); }
 .cb-total:focus-visible { z-index: 1; }
 .cb-total strong { font-size: 26px; font-weight: 800; line-height: 1.1; }
-.cb-total span { font-weight: 700; font-size: 14px; line-height: 1.2; }
+.cb-total span { min-width: 0; overflow-wrap: anywhere; font-weight: 700; font-size: 14px; line-height: 1.2; }
 .cb-activity { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0 0 8px; font-size: 14px; color: var(--muted); }
 .cb-activity strong { color: var(--ink); font-weight: 800; }
 .cb-dash { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; margin-top: 20px; align-items: start; }
@@ -310,6 +336,7 @@
 .cb-rows > li:first-child { border-top: 0; }
 .cb-rows .cb-row-main { flex: 1 1 200px; display: grid; gap: 2px; min-width: 0; }
 .cb-rows .cb-row-main > a, .cb-rows .cb-row-main > strong { font-weight: 700; overflow-wrap: anywhere; }
+[aria-labelledby="recent-exports"] .cb-row-main { flex-basis: 100%; }
 .cb-rows .cb-tiles { margin: 2px 0; }
 .cb-rows .cb-tiles li { width: 12px; height: 12px; }
 .cb-rows .cb-btn { min-height: 34px; padding: 4px 12px; font-size: 14px; box-shadow: 2px 2px 0 var(--ink); }
@@ -333,7 +360,26 @@
   .cb-total:last-child { border-radius: 0 0 4px; }
 }
 @media (max-width: 480px) {
+  .cb-activity { display: grid; grid-template-columns: 1fr auto; }
+  .cb-actions .cb-btn, .cb-quick .cb-btn { text-align: center; }
+  .cb-campaign-head .cb-export-bar .cb-actions { margin-top: 0; }
+  .cb-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-block: 18px 24px; }
+  .cb-steps li { flex-direction: column; text-align: center; font-size: 14px; }
+  .cloud-login form { padding: 24px; }
   .cb-quick .cb-btn { padding-inline: 10px; }
   .cb-rows .cb-row-main { flex-basis: 100%; }
   .cb-panel { padding: 12px; }
+}
+
+@media (max-width: 360px) {
+  .cloud-shell > aside { padding-inline: 10px; }
+  .cloud-shell .cb-menu-toggle, .cb-rows .cb-btn { padding-inline: 6px; }
+  .cb-segmented a { padding-inline: 2px; }
+  .cb-export-list { padding-inline: 10px; }
+}
+@media (pointer: coarse) {
+  .cb-rows .cb-btn, .cb-segmented a, .cloud-shell .cb-menu-toggle { min-height: 44px; }
+  .cb-segmented a { display: grid; place-items: center; }
+  .cb-input { font-size: 16px; }
+  .cb-btn, .cloud-shell > aside nav a { min-height: 44px; }
 }

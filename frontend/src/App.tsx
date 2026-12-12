@@ -1,10 +1,6 @@
 import { LiveBenchPage } from '@/pages/LiveBenchPage'
 import { GamesPage, LoginPage, GamePage, TestsPage } from '@/pages/CloudPages'
-import { CampaignsRoute } from '@/pages/cloud/CampaignPages'
-import { CreateCampaignPage } from '@/pages/cloud/CreateCampaignPage'
-import { NewGamePage } from '@/pages/cloud/NewGamePage'
 import { DashboardPage } from '@/pages/cloud/DashboardPage'
-import { ExportsPage } from '@/pages/cloud/ExportsPage'
 import { readOnlyCloud } from '@/net/ws'
 
 const missingPage = <main className="p-6">
@@ -32,13 +28,24 @@ export async function resolvePage() {
       return <DashboardPage />
     }
     if (path === '/games' || (path === '/live' && readOnlyCloud)) return <GamesPage />
-    if (path === '/games/new') return <NewGamePage />
+    if (path === '/games/new' || path === '/tests/new') {
+      const { NewGamePage } = await import('@/pages/cloud/NewGamePage')
+      return <NewGamePage mode={path === '/tests/new' ? 'smoke' : 'single'} />
+    }
     if (/^\/games\/[^/]+$/.test(path)) return <GamePage />
     if (path === '/tests') return <TestsPage />
-    if (path === '/tests/new') return <NewGamePage mode="smoke" />
-    if (path === '/exports') return <ExportsPage />
-    if (path === '/campaigns/new') return <CreateCampaignPage />
-    if (path === '/campaigns' || /^\/campaigns\/[^/]+$/.test(path)) return <CampaignsRoute />
+    if (path === '/exports') {
+      const { ExportsPage } = await import('@/pages/cloud/ExportsPage')
+      return <ExportsPage />
+    }
+    if (path === '/campaigns/new') {
+      const { CreateCampaignPage } = await import('@/pages/cloud/CreateCampaignPage')
+      return <CreateCampaignPage />
+    }
+    if (path === '/campaigns' || /^\/campaigns\/[^/]+$/.test(path)) {
+      const { CampaignsRoute } = await import('@/pages/cloud/CampaignPages')
+      return <CampaignsRoute />
+    }
   }
   if (path.startsWith('/runs/') && (path.endsWith('/replay') || path.endsWith('/review'))) {
     const { ReplayReviewPage } = await import('@/pages/ReplayReviewPage')

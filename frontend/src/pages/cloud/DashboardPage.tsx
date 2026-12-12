@@ -1,13 +1,12 @@
 import { useEffect, useState } from 'react'
 import { CLOUD_API } from '@/net/jobs'
 import type { CampaignCard, DashboardCards } from '@contracts/cloud'
-import { CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
-import { campaignName, campaignStatus, cellCounts, errorText, exportDownload, exportKindLabel, exportName, exportSource, fileSize, jobStatus, jobTitle, retryEligibleGames, usePoll, when } from './cloudUi'
+import { AccountHold, CheckConnections, Facts, GameTiles, Notice, SeatTokens, Shell, StatusPill, WorkspaceChanged } from './CloudShell'
+import { campaignActivity, campaignName, campaignStatus, cellCounts, exportDownload, exportKindLabel, exportName, exportSource, fileSize, jobStatus, jobTitle, usePoll, when } from './cloudUi'
 
 /** Workspace overview. Counts come from the server over every saved row; the lists are the latest few. */
 export function DashboardPage() {
   const { data, error, refresh } = usePoll<DashboardCards>('/dashboard?view=cards')
-  const [actionError, setActionError] = useState('')
   const [now, setNow] = useState(() => Date.now() / 1000)
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now() / 1000), 30000)
@@ -30,9 +29,8 @@ export function DashboardPage() {
       {error ? <p className="cb-error" role="alert">{error}</p> : null}
       {!data && !error ? <p className="cb-meta" role="status">Loading…</p> : null}
       {status?.demo ? <Notice tone="idle" title="Demo mode"><p>Games use local mock models. Nothing is charged and nothing counts toward research.</p></Notice> : null}
-      {status?.account_stop ? <Notice tone="bad" title="Model requests are paused" role="alert"><p>OpenRouter stopped accepting requests. Check your key and credits, then retry eligible games. Games held by you, their campaign or another safety check stay paused.</p><button className="cb-btn cb-btn-secondary" onClick={() => void retryEligibleGames().then(message => { setActionError(message); refresh() }).catch(e => setActionError(errorText(e)))}>Retry eligible games</button></Notice> : null}
+      <AccountHold active={Boolean(status?.account_stop)} onDone={refresh} />
       {status && (!status.preflight?.passed || checkExpired) ? <Notice tone="warn" title="Model connections need a check"><p>A passing check on the current code within six hours is required to save or start campaigns.</p><CheckConnections onDone={() => refresh()} /></Notice> : null}
-      {actionError ? <p className="cb-error" role="alert">{actionError}</p> : null}
 
       {data ? <>
         <section aria-label="Totals" className="cb-totals">
@@ -97,7 +95,8 @@ function RecentJob({ job }: { job: DashboardCards['recent_jobs'][number] }) {
   return <li>
     <span className="cb-row-main">
       <a href={`/games/${job.job_id}`}>{jobTitle(job)}</a>
-      <span className="cb-meta">{[job.campaign_name, turn != null ? `Turn\u00a0${turn}` : null, when(job.created_at)].filter(Boolean).join(' · ')}</span>
+      {job.campaign_name && <span className="cb-meta">{job.campaign_name}</span>}
+      <span className="cb-meta">{[turn != null ? `Turn\u00a0${turn}` : null, when(job.created_at)].filter(Boolean).join(' · ')}</span>
     </span>
     <SeatTokens models={job.models} />
     <StatusPill label={label} tone={tone} />
@@ -113,7 +112,8 @@ function RecentCampaign({ campaign }: { campaign: CampaignCard }) {
     <span className="cb-row-main">
       <a href={`/campaigns/${encodeURIComponent(campaign.campaign_id)}`}>{campaignName(campaign)}</a>
       <GameTiles cells={cells} />
-      <span className="cb-meta">{counts.finished} of {counts.total} games finished{counts.playing ? ` · ${counts.playing} playing` : ''}{counts.paused ? ` · ${counts.paused} paused` : ''}</span>
+      <span className="cb-meta">{counts.finished} of {counts.total} games finished</span>
+      {counts.finished < counts.total ? <span className="cb-meta">{campaignActivity(counts)}</span> : null}
     </span>
     <StatusPill label={label} tone={tone} />
   </li>

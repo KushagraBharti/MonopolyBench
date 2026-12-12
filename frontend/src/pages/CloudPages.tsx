@@ -3,8 +3,8 @@ import { CLOUD_API, cloudRequest, type CloudJob, type CloudCampaign, type CloudS
 import type { JobCards } from '@contracts/cloud'
 import { JobControls } from './cloud/JobControls'
 import { BoardThumbnail } from '@/components/board/BoardThumbnail'
-import { Facts, Notice, SeatTokens, Shell, StatusPill } from './cloud/CloudShell'
-import { campaignName, downloadWait, duration, errorText, jobStatus, jobTitle, modelInfo, playerModels, recordedCost, retryEligibleGames, settingsLine, usePoll, waitingText } from './cloud/cloudUi'
+import { AccountHold, Facts, Notice, SeatTokens, Shell, StatusPill } from './cloud/CloudShell'
+import { campaignName, downloadWait, duration, errorText, filterHref, jobStatus, jobTitle, modelInfo, playerModels, recordedCost, settingsLine, usePoll, waitingText } from './cloud/cloudUi'
 import './cloud.css'
 
 export function LoginPage() {
@@ -12,11 +12,27 @@ export function LoginPage() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   async function submit(e: FormEvent) {
-    e.preventDefault(); setBusy(true); setError('')
+    e.preventDefault()
+    if (busy) return
+    setBusy(true)
+    setError('')
     try { await cloudRequest('/auth/login', { password }); window.location.assign('/') }
     catch (e) { setError(errorText(e)); setBusy(false) }
   }
-  return <main className="cloud-login"><form onSubmit={submit}><span className="cb-brand-mark" aria-hidden="true" /><h1>MonopolyBench</h1><p>Sign in to your cloud workspace.</p><label>Password<input autoFocus type="password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)} /></label><button className="cb-btn cb-btn-primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button><p role="alert">{error}</p></form></main>
+  return <main className="cloud-login">
+    <form onSubmit={submit}>
+      <span className="cb-brand-mark" aria-hidden="true" />
+      <h1>MonopolyBench</h1>
+      <p>Sign in to your cloud workspace.</p>
+      <label>Password
+        <input autoFocus type="password" autoComplete="current-password" required value={password}
+          readOnly={busy} aria-invalid={Boolean(error)} aria-describedby="login-error"
+          onChange={e => { setPassword(e.target.value); setError('') }} />
+      </label>
+      <button className="cb-btn cb-btn-primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+      <p id="login-error" role="alert">{error}</p>
+    </form>
+  </main>
 }
 
 
@@ -27,15 +43,15 @@ function JobCard({ job, campaignNames, onChanged }: { job: CloudJob; campaignNam
   return <article className="cb-card cb-job">
     <header><StatusPill label={label} tone={tone} />{turn != null ? <span className="cb-meta">Turn {turn}</span> : null}</header>
     <a className="cb-job-board" href={`/games/${job.job_id}`} tabIndex={-1} aria-hidden="true">
-      {job.snapshot ? <BoardThumbnail snapshot={job.snapshot} active={job.status === 'running' || job.status === 'paused'} playerModels={playerModels(job.config)} /> : <div className="cloud-placeholder">{waitingText(job.status)}</div>}
+      {job.snapshot ? <BoardThumbnail snapshot={job.snapshot} active={job.status === 'running' || job.status === 'paused'} playerModels={playerModels(job.config)} /> : <div className="cloud-placeholder">{waitingText(job.status, job.snapshot_kind)}</div>}
     </a>
     <h2><a href={`/games/${job.job_id}`}>{jobTitle(job)}</a></h2>
     {job.campaign_id ? <p className="cb-meta"><a href={`/campaigns/${encodeURIComponent(job.campaign_id)}`}>{campaignNames.get(job.campaign_id) ?? 'Open campaign'}</a></p> : null}
     <SeatTokens models={job.config.players.map(p => p.openrouter_model_id)} labelled />
     <p className="cb-meta">{settingsLine(job.config)}</p>
     <p className="cb-meta">
-      {job.elapsed_seconds !== null ? `${duration(job.elapsed_seconds)} elapsed.` : 'Not started yet.'}
-      {job.progress_age_seconds !== null && job.status === 'running' ? ` Last move ${duration(job.progress_age_seconds)} ago.` : ''}
+      {job.elapsed_seconds != null ? `${duration(job.elapsed_seconds)} elapsed.` : 'Not started yet.'}
+      {job.progress_age_seconds != null && job.status === 'running' ? ` Last move ${duration(job.progress_age_seconds)} ago.` : ''}
     </p>
     {job.slow ? <p className="cb-flag" data-tone="warn">Slow: no move in over 5 minutes.</p> : null}
     {(turn ?? 0) > 300 ? <p className="cb-flag" data-tone="idle">Long game: over 300 turns.</p> : null}
@@ -86,7 +102,7 @@ const LIST_COPY: Record<ListKind, { base: string; title: string; archivedTitle: 
 /** Standalone games (kind single) or model tests (kind smoke). Never mixes in campaign games. */
 export function JobListPage({ kind }: { kind: ListKind }) {
   const copy = LIST_COPY[kind]
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(() => new URLSearchParams(window.location.search).get('search') ?? '')
   const [cursor, setCursor] = useState(0)
   const params = new URLSearchParams(window.location.search)
   const archived = params.get('archived') === 'true'
@@ -105,7 +121,6 @@ export function JobListPage({ kind }: { kind: ListKind }) {
   const { data: campaigns } = usePoll<Pick<CloudCampaign, 'campaign_id' | 'display_name'>[]>(
     data?.jobs.some(job => job.campaign_id) ? '/campaigns?summary=true' : null)
   const campaignNames = new Map((campaigns ?? []).map(c => [c.campaign_id, campaignName(c)]))
-  const [actionError, setActionError] = useState('')
   return <Shell section={kind === 'smoke' ? 'tests' : 'games'}>
     <div className="cb-page">
       <header className="cb-page-head">
@@ -113,20 +128,23 @@ export function JobListPage({ kind }: { kind: ListKind }) {
         {!archived ? <a className="cb-btn cb-btn-primary" href={copy.newHref}>{copy.newLabel}</a> : null}
       </header>
       {status?.demo ? <Notice tone="idle" title="Demo mode" role="status"><p>Games use local mock models. Nothing is charged and nothing counts toward research.</p></Notice> : null}
-      {status?.account_stop ? <Notice tone="bad" title="Model requests are paused" role="alert"><p>OpenRouter stopped accepting requests. Check your key and credits, then retry eligible games. Games held by you, their campaign or another safety check stay paused.</p><button className="cb-btn cb-btn-secondary" onClick={() => void retryEligibleGames().then(message => { setActionError(message); refresh(); refreshStatus() }).catch(e => setActionError(errorText(e)))}>Retry eligible games</button></Notice> : null}
+      <AccountHold active={Boolean(status?.account_stop)} onDone={() => { refresh(); refreshStatus() }} />
       <div className="cb-toolbar">
         {!archived ? <nav className="cb-segmented" aria-label={`Filter ${copy.title.toLowerCase()}`}>
-          {FILTERS.map(f => <a key={f.label} href={f.status ? `${copy.base}?status=${f.status}` : copy.base} aria-current={activeFilter === f.status ? 'page' : undefined}>{f.label}</a>)}
-          <a href={`${copy.base}?archived=true`}>Archived</a>
-        </nav> : <a className="cb-back" href={copy.base}>All {copy.title.toLowerCase()}</a>}
+          {FILTERS.map(f => <a key={f.label} href={filterHref(f.status ? `${copy.base}?status=${f.status}` : copy.base, search)} aria-current={activeFilter === f.status ? 'page' : undefined}>{f.label}</a>)}
+          <a href={filterHref(`${copy.base}?archived=true`, search)}>Archived</a>
+        </nav> : <a className="cb-back" href={filterHref(copy.base, search)}>All {copy.title.toLowerCase()}</a>}
         <label className="cb-search"><span className="cb-sr">Search {copy.title.toLowerCase()}</span><input className="cb-input" type="search" value={search} onChange={e => { setSearch(e.target.value); setCursor(0) }} placeholder={copy.search} /></label>
       </div>
-      {error || actionError ? <p className="cb-error" role="alert">{error || actionError}</p> : null}
+      {error ? <p className="cb-error" role="alert">{error}</p> : null}
       {!data && !error ? <p className="cb-meta" role="status">Loading…</p> : null}
+      {data && data.jobs.length > 0 ? <p className="cb-meta" role="status">
+        Showing {cursor + 1} to {cursor + data.jobs.length}{data.next_cursor != null ? ' · More available' : ''}
+      </p> : null}
       <div className="cloud-grid">{data?.jobs.map(job => <JobCard key={job.job_id} job={job} campaignNames={campaignNames} onChanged={refresh} />)}</div>
-      {data?.jobs.length === 0 ? <div className="cb-empty">
+      {data?.jobs.length === 0 ? <div className="cb-empty" role="status">
         <h2>{search ? `No ${copy.noun}s match “${search}”` : archived ? `No archived ${copy.noun}s` : activeFilter ? `No ${copy.noun}s with this status` : copy.empty}</h2>
-        {!search && !archived && !activeFilter ? <><p>{copy.emptyText}</p><a className="cb-btn cb-btn-primary" href={copy.newHref}>{copy.newLabel}</a></> : null}
+        {!search && !archived && !activeFilter ? <p>{copy.emptyText}</p> : null}
       </div> : null}
       {cursor > 0 || data?.next_cursor != null ? <div className="cb-actions"><button className="cb-btn cb-btn-ghost" disabled={cursor === 0} onClick={() => setCursor(Math.max(0, cursor - 50))}>Previous</button><button className="cb-btn cb-btn-ghost" disabled={data?.next_cursor == null} onClick={() => setCursor(data?.next_cursor ?? 0)}>Next</button></div> : null}
       <details className="cb-disclosure cb-disclosure-small" onToggle={e => setShowWorkspace(e.currentTarget.open)}>
