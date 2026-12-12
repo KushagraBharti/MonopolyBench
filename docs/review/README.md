@@ -16,6 +16,8 @@ python/.venv/bin/python -B -m analysis.financing.trial.prepare plan
 MB_TEST_MODE=1 python/.venv/bin/python -B -m unittest discover -s analysis/financing -v
 ```
 
+For a future closed collection, [verify and export the review queue once](trace_profile.md). The software fixture compares every expanded file before and after compression.
+
 ## What changed
 
 We tested the measurement itself. A protected-deed task asks for payment, keeping a named deed clear and respecting a borrowing cap. After any required sale, test one or two deeds to pledge, then zero, one or two to omit. When neither works, declare. A complete portfolio requires both targets in both display orders. See the [local freeze](protocol.md) at `06d9d97ed`, [comparison with published work and implementations](prior_work.md), [counts and intervals](summary.json) and [profiling runs](timings.jsonl).
