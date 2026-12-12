@@ -353,7 +353,8 @@ def test_write_trace_failure_artifacts_from_logs(tmp_path) -> None:
 
     files.replay_steps_path.touch()
     manual = {"origin": "manual", "queue_item_id": "human-1", "reason_for_review": "check counter"}
-    files.review_queue_path.write_text(json.dumps(manual) + '\n{"origin":"trace_analyzer_v2"}\n')
+    prior = {"origin": "trace_analyzer_v2", "queue_item_id": "review-trace-v2-000002"}
+    files.review_queue_path.write_text(json.dumps(manual) + "\n" + json.dumps(prior) + "\n")
     result = write_trace_failure_artifacts(files)
     findings = read_jsonl_strict(files.trace_findings_path) + read_jsonl_strict(files.failure_findings_path)
     assert len({f["finding_id"] for f in findings}) == len(findings)

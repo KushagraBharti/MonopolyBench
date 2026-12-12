@@ -261,35 +261,36 @@ def runs_snapshot(request: Request, run_id: str, snapshot_name: str) -> Response
     return view_response(request, _found(snapshot, "Snapshot"))
 
 
+def _reviews(run_id: str, kind: Literal["queue", "labels", "summary"], payload: dict[str, Any] | None = None) -> dict:
+    try:
+        return _found(run_manager.saved.reviews(run_id, kind, payload), "Run")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @reads.get("/runs/{run_id}/review/queue")
 def runs_review_queue(run_id: str) -> dict:
-    return _found(run_manager.saved.reviews(run_id, "queue"), "Run")
+    return _reviews(run_id, "queue")
 
 
 @app.post("/runs/{run_id}/review/queue")
 def runs_review_queue_create(run_id: str, body: ReviewQueueItemRequest) -> dict:
-    try:
-        return _found(run_manager.saved.reviews(run_id, "queue", body.model_dump()), "Run")
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _reviews(run_id, "queue", body.model_dump())
 
 
 @reads.get("/runs/{run_id}/review/labels")
 def runs_review_labels(run_id: str) -> dict:
-    return _found(run_manager.saved.reviews(run_id, "labels"), "Run")
+    return _reviews(run_id, "labels")
 
 
 @app.post("/runs/{run_id}/review/labels")
 def runs_review_label_create(run_id: str, body: ReviewLabelRequest) -> dict:
-    try:
-        return _found(run_manager.saved.reviews(run_id, "labels", body.model_dump()), "Run")
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _reviews(run_id, "labels", body.model_dump())
 
 
 @reads.get("/runs/{run_id}/review/summary")
 def runs_review_summary(run_id: str) -> dict:
-    return _found(run_manager.saved.reviews(run_id, "summary"), "Run")
+    return _reviews(run_id, "summary")
 
 
 @reads.get("/batches")
