@@ -149,7 +149,8 @@ def test_estimated_cost_uses_reported_counts_before_heuristics(tmp_path):
     calls = tmp_path / "calls"
     calls.mkdir()
     (tmp_path / "pricing_start.json").write_text(json.dumps({"response_json": {"data": [
-        {"id": "test/model", "pricing": {"prompt": "0.000001", "completion": None}}, "not-an-entry"]}}))
+        {"id": "test/model", "pricing": {"prompt": "0.000001", "completion": None}},
+        {"id": ["invalid"]}, {"id": "other", "pricing": "N/A"}, "not-an-entry"]}}))
     usages = [
         {"prompt_tokens": 100, "completion_tokens": None},
         {"prompt_tokens": 0},
@@ -172,3 +173,11 @@ def test_estimated_cost_uses_reported_counts_before_heuristics(tmp_path):
     )
     assert report["estimated_unaccounted_cost"] == pytest.approx(900 * 0.000001)
     assert report["known_total"] == 0 and report["missing_calls"] == len(records)
+
+    (calls / "other.intent.json").write_text(json.dumps({"payload": {"model": "other"}}))
+    report = execution_cost_report(tmp_path, [
+        {"call_id": "other", "cost_status": "unknown"},
+        {"call_id": "0", "cost_status": "known", "total_cost": 0.12},
+    ])
+    assert report["known_total"] == 0.12 and report["unknown_calls"] == 1
+    assert all(row["estimated_cost"] is None for row in report["call_details"])

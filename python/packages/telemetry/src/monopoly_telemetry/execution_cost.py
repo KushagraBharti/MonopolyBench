@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-import json
 import math
 from pathlib import Path
 import sqlite3
 from typing import Any
+
+from .run_files import read_json_object
+
+
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def first_number(*values: Any) -> int | float | None:
@@ -46,9 +51,7 @@ def call_cost(
     raw: dict[str, Any] | None = None,
     generation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    usage = usage if isinstance(usage, dict) else {}
-    raw = raw or {}
-    generation = generation or {}
+    usage, raw, generation = _object(usage), _object(raw), _object(generation)
     charge = reported_amount(usage.get("cost"), raw.get("cost"), raw.get("total_cost"),
                              generation.get("total_cost"), generation.get("usage"))
     details = usage.get("cost_details")
@@ -100,36 +103,53 @@ def execution_cost(calls: Iterable[dict[str, Any] | sqlite3.Row]) -> dict[str, A
             "missing_calls": missing, "unknown_calls": unknown}
 
 
+def _catalog(directory: Path) -> dict[str, dict[str, Any]]:
+    pricing = read_json_object(directory / "pricing_start.json")
+    models = _object(pricing.get("response_json")).get("data")
+    if not isinstance(models, list):
+        return {}
+    return {entry["id"]: entry["pricing"] for entry in models
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+            and isinstance(entry.get("pricing"), dict)}
+
+
 def execution_cost_report(directory: Path, calls: list[dict[str, Any]]) -> dict[str, Any]:
-    """Separate token-price estimates from actual charges, including unknown calls."""
-    pricing_file = directory / "pricing_start.json"
-    pricing = json.loads(pricing_file.read_text()) if pricing_file.exists() else {}
-    catalog = (pricing.get("response_json") or {}).get("data", [])
-    prices = {entry["id"]: entry.get("pricing") or {} for entry in (catalog if isinstance(catalog, list) else [])
-              if isinstance(entry, dict) and "id" in entry}
+    """Estimate only unsettled charges. The ledger already owns the actual bill."""
+    prices = None
     rows = []
     for call in calls:
-        intent_path = directory / "calls" / f"{call['call_id']}.intent.json"
-        response_path = directory / "calls" / f"{call['call_id']}.response.json"
-        intent = json.loads(intent_path.read_text()) if intent_path.exists() else {}
-        response = json.loads(response_path.read_text()) if response_path.exists() else {}
-        payload = intent.get("payload", {})
-        usage = (response.get("response_json") or {}).get("usage")
-        usage = usage if isinstance(usage, dict) else {}
-        price = prices.get(payload.get("model"), {})
+        row = {**call, "estimated_cost": None, "estimated_input_tokens": None, "estimate_source": None}
+        rows.append(row)
+        if call.get("cost_status") == "known" and reported_amount(call.get("total_cost")) is not None:
+            continue
+        if prices is None:
+            prices = _catalog(directory)
+        if not prices:
+            continue
+        intent = read_json_object(directory / "calls" / f"{call['call_id']}.intent.json")
+        model = _object(intent.get("payload")).get("model")
+        price = prices.get(model, {}) if isinstance(model, str) else {}
         prompt_price = _price(price.get("prompt"))
-        estimated = None
-        estimated_tokens = None
-        source = None
-        if prompt_price is not None and (call.get("cost_status") != "known" or reported_amount(call.get("total_cost")) is None):
-            # Character heuristic is deliberately labeled, never used as actual cost. Missing
-            # or null token counts leave that part out of the estimate instead of failing export.
-            reported_input = token_count(usage.get("prompt_tokens"))
-            estimated_tokens = reported_input if reported_input is not None else (len(intent.get("payload_raw", ""))+3)//4
-            output = token_count(usage.get("completion_tokens")) or 0
-            estimated = estimated_tokens * prompt_price + output * (_price(price.get("completion")) or 0.0)
-            source = "reported_tokens_start_catalog" if reported_input is not None else "characters_div_four_input_only_start_catalog"
-        rows.append({**call, "estimated_cost": estimated, "estimated_input_tokens": estimated_tokens, "estimate_source": source})
+        if prompt_price is None:
+            continue
+
+        response = read_json_object(directory / "calls" / f"{call['call_id']}.response.json")
+        usage = _object(_object(response.get("response_json")).get("usage"))
+        inputs = token_count(usage.get("prompt_tokens"))
+        source = "reported_tokens_start_catalog"
+        if inputs is None:
+            raw = intent.get("payload_raw")
+            if not isinstance(raw, str) or not raw:
+                continue
+            inputs = (len(raw) + 3) // 4
+            source = "characters_div_four_input_only_start_catalog"
+        output = token_count(usage.get("completion_tokens")) or 0
+        try:
+            estimate = reported_amount(inputs * prompt_price + output * (_price(price.get("completion")) or 0.0))
+        except OverflowError:
+            continue
+        if estimate is not None:
+            row.update(estimated_cost=estimate, estimated_input_tokens=inputs, estimate_source=source)
     return {**execution_cost(calls), "call_details": rows,
             "estimated_unaccounted_cost": sum(row["estimated_cost"] for row in rows if row["estimated_cost"] is not None)}
 
@@ -148,6 +168,6 @@ def _price(value: Any) -> float | None:
         return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) and number >= 0 else None
