@@ -10,10 +10,10 @@ import statistics
 from tempfile import TemporaryDirectory
 
 from .board import Holdings, load_board_spec, normalize_space_key
-from .research_logs import ResearchLogs, Row, episodes, read_document, read_logs, trades, write_csv
+from .research_logs import ResearchLogs, Row, episodes, read_document, read_logs, status_label, trades, write_csv
 from .summary import DEFAULT_STARTING_CASH
 
-EXPANDED_METRICS_VERSION = "expanded_game_metrics_v2"
+EXPANDED_METRICS_VERSION = "expanded_game_metrics_v3"
 
 
 def analyze_saved_game(saved_game_dir: Path, output_dir: Path | None = None) -> Row:
@@ -57,7 +57,7 @@ def write_metrics(logs: ResearchLogs, summary: Row, output: Path, *, source: str
     prices = {normalize_space_key(s["name"]): s["price"] for s in board["spaces"] if s["price"] is not None}
     trades = list(_trades(logs.events))
     auctions = list(_auctions(logs.events, prices))
-    mortgages, acquisitions = _deeds(logs.events, board)
+    mortgages, acquisitions, holdings = _deeds(logs.events, board)
     sales = [(a["property_space"], a["player_id"], a["amount"]) for a in acquisitions if a["method"] == "AUCTION"]
     awards = [(a["property_space"], a["winner_player_id"], a["winning_bid"]) for a in auctions
               if a["winner_player_id"] is not None]
@@ -94,6 +94,9 @@ def write_metrics(logs: ResearchLogs, summary: Row, output: Path, *, source: str
     result = {
         "schema_version": EXPANDED_METRICS_VERSION, "run_id": logs.run_id, "source_run_dir": source,
         "observation": "terminal" if logs.events[-1]["type"] == "GAME_ENDED" else "partial",
+        "source_status": logs.source_status,
+        "closing_deeds": [{"space_index": d.index, "owner_id": d.owner_id, "mortgaged": d.mortgaged,
+                           "houses": d.houses, "hotel": d.hotel} for d in holdings.deeds.values()],
         "source_sha256": logs.hashes,
         "board_canonical_sha256": sha256(json.dumps(board, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "counts": {
@@ -113,7 +116,7 @@ def write_metrics(logs: ResearchLogs, summary: Row, output: Path, *, source: str
     for name, doc in (("summary", result), ("semantic_metric_status", LIMITS)):
         (output / f"{name}.json").write_text(json.dumps(doc, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     (output / "metric_definitions.md").write_text(DEFINITIONS, encoding="utf-8")
-    (output / "expanded_metrics_report.md").write_text(_metrics_report(logs.run_id, rows), encoding="utf-8")
+    (output / "expanded_metrics_report.md").write_text(_metrics_report(logs, rows), encoding="utf-8")
     return result
 
 
@@ -245,7 +248,7 @@ def _auction_stats(player: str, auctions: list[Row]) -> Row:
     }
 
 
-def _deeds(events: list[Row], board: Row) -> tuple[list[Row], list[Row]]:
+def _deeds(events: list[Row], board: Row) -> tuple[list[Row], list[Row], Holdings]:
     """Follow each lien across the same deed until a payoff, return to bank or end."""
     holdings = Holdings(board)
     loans: list[Row] = []
@@ -258,6 +261,16 @@ def _deeds(events: list[Row], board: Row) -> tuple[list[Row], list[Row]]:
         reason = p.get("reason")
         index = p.get("space_index")
         eid = event["event_id"]
+        if kind in {"PROPERTY_PURCHASED", "PROPERTY_TRANSFERRED", "PROPERTY_MORTGAGED", "PROPERTY_UNMORTGAGED",
+                    "HOUSE_BUILT", "HOTEL_BUILT", "HOUSE_SOLD", "HOTEL_SOLD"}:
+            if type(index) is not int or index not in holdings.deeds:
+                raise ValueError(f"{eid}: missing or unknown deed")
+            if kind != "PROPERTY_TRANSFERRED" and not isinstance(who, str):
+                raise ValueError(f"{eid}: missing participant")
+            if kind.startswith(("HOUSE_", "HOTEL_")) and (
+                holdings.deeds[index].owner_id != who or type(p.get("count")) is not int or p["count"] <= 0
+            ):
+                raise ValueError(f"{eid}: construction count or owner differs")
         if pending:
             if (kind != "CASH_CHANGED" or reason not in {"buy_property", "auction_bid"}
                     or who != pending["player_id"] or p["delta"] != -pending["amount"]):
@@ -281,10 +294,12 @@ def _deeds(events: list[Row], board: Row) -> tuple[list[Row], list[Row]]:
             price = p.get("price")
             method: str | None
             if kind == "PROPERTY_TRANSFERRED":
-                if p["from_player_id"] != previous or p.get("mortgaged", index in open_by_space) != (index in open_by_space):
+                if (previous is None or p["from_player_id"] != previous or recipient == previous
+                        or not isinstance(recipient, str)
+                        or p.get("mortgaged", index in open_by_space) is not (index in open_by_space)):
                     raise ValueError(f"{eid}: inconsistent trade transfer")
                 method = "TRADE"
-            elif type(price) is not int or price < 0 or (previous is not None) != (price == 0):
+            elif type(price) is not int or price < 0 or (previous is not None) != (price == 0) or previous == recipient:
                 raise ValueError(f"{eid}: inconsistent sale or creditor transfer")
             else:
                 method = "CREDITOR" if price == 0 else None
@@ -330,7 +345,7 @@ def _deeds(events: list[Row], board: Row) -> tuple[list[Row], list[Row]]:
         holdings.observe(kind, p)
     if pending:
         raise ValueError(f"{pending['event_id']}: missing purchase debit")
-    return loans, acquisitions
+    return loans, acquisitions, holdings
 
 
 def _loan_stats(player: str, loans: list[Row]) -> Row:
@@ -548,7 +563,10 @@ LIMITS: Row = {
     },
 }
 
-DEFINITIONS = """# Expanded game metrics v2
+DEFINITIONS = """# Expanded game metrics v3
+
+The source status separates the end event, recorded replay verdict and completion marker. No replay runs here.
+Closing deeds project ownership, liens and construction through the last recorded event, even in partial games.
 
 Counts use events and unique resolved decisions with matching applied actions. A null rate has no denominator.
 
@@ -579,9 +597,11 @@ Counts use events and unique resolved decisions with matching applied actions. A
 """
 
 
-def _metrics_report(run_id: str, rows: list[Row]) -> str:
+def _metrics_report(logs: ResearchLogs, rows: list[Row]) -> str:
     lines = [
-        f"# Expanded game metrics for `{run_id}`", "",
+        f"# Expanded game metrics for `{logs.run_id}`", "",
+        "Terminal game" if logs.source_status["terminal_game"] else "Partial observation", "",
+        status_label(logs.source_status), "",
         "| Player | Trades proposed | Accepted | Auction wins | Same-owner mortgage cycles | Cash max drawdown | Rent net |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]

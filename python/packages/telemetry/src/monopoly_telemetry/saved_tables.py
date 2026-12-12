@@ -8,7 +8,7 @@ import statistics
 
 from .analysis import TRACE_ANALYZER_VERSION, trace_tables
 from .board import Holdings, load_board_spec
-from .execution_cost import first_number, token_count
+from .execution_cost import reported_amount, token_count
 from .research_logs import ResearchLogs, Row, read_document, read_rows
 from .usage import cost_totals
 
@@ -45,8 +45,8 @@ def _usage(run: Path, logs: ResearchLogs, hashes: dict[str, str]) -> list[Row]:
         participant = (d or {}).get("openrouter_model_id") or u.get("participant_model_id") or u.get("openrouter_model_id")
         if u.get("participant_model_id") and participant != u["participant_model_id"]:
             raise ValueError(f"{key}: participant and decision differ")
-        cost = first_number(u.get("cost"))
-        if u.get("cost_status") in {"unknown", "missing"} or (cost is not None and cost < 0):
+        cost = reported_amount(u.get("cost"))
+        if u.get("cost_status") in {"unknown", "missing"}:
             cost = None
         row = {k: v for k, v in u.items() if k != "raw_usage"}
         row.update(call_index=i, participant_model_id=participant, linked_attempt=linked, cost=cost,
@@ -129,7 +129,7 @@ def _usage_tables(calls: list[Row], roster: dict[str, Row], decisions: list[Row]
     return tables
 
 
-def _state_tables(run: Path, summary: Row, hashes: dict[str, str]) -> Tables:
+def _state_tables(run: Path, summary: Row, hashes: dict[str, str], closing: list[Row]) -> Tables:
     board = load_board_spec()
     holdings = Holdings(board)
     players = summary["players"]
@@ -143,7 +143,11 @@ def _state_tables(run: Path, summary: Row, hashes: dict[str, str]) -> Tables:
             files.append((int(match[1]), int(match[2] or 0), path))
     canonical: set[int] = set()
     terminal = False
+    supply = None
+    final_deeds = {d["space_index"]: d for d in closing}
     for turn, variant, path in sorted(files):
+        if terminal:
+            raise ValueError(f"{path.name}: snapshot after game end")
         relative = "state/" + path.name
         snapshot = read_document(run, relative, hashes)
         if snapshot["run_id"] != summary["run_id"] or snapshot["turn_index"] != turn:
@@ -162,20 +166,26 @@ def _state_tables(run: Path, summary: Row, hashes: dict[str, str]) -> Tables:
                 "snapshot_file": path.name, "canonical": not variant, "terminal": ended}
         bank.append({**meta, "houses_remaining": snapshot["bank"]["houses_remaining"],
                      "hotels_remaining": snapshot["bank"]["hotels_remaining"]})
-        if [s["index"] for s in snapshot["board"]] != [s["index"] for s in board["spaces"]]:
+        if len(snapshot["board"]) != len(board["spaces"]):
             raise ValueError(f"{relative}: board does not cover the contract")
-        for space in snapshot["board"]:
+        for space, spec in zip(snapshot["board"], board["spaces"], strict=True):
             index, owner = space["index"], space["owner_id"]
+            if type(index) is not int or any(space[k] != spec[k] for k in ("index", "price", "name", "group", "kind")):
+                raise ValueError(f"{relative}: board contract differs at {index}")
+            if (type(space["mortgaged"]) is not bool or type(space["hotel"]) is not bool
+                    or type(space["houses"]) is not int or not 0 <= space["houses"] <= 4
+                    or (space["hotel"] and space["houses"])
+                    or (owner is None and (space["mortgaged"] or space["houses"] or space["hotel"]))):
+                raise ValueError(f"{relative}: invalid asset at {index}")
             if index not in holdings.deeds:
                 if owner is not None:
                     raise ValueError(f"{relative}: owner of non-deed")
                 continue
             deed = holdings.deeds[index]
-            if (space["price"] != deed.price or (owner is not None and owner not in players)
-                    or type(space["mortgaged"]) is not bool or type(space["hotel"]) is not bool
-                    or type(space["houses"]) is not int or not 0 <= space["houses"] <= 4
-                    or (space["hotel"] and space["houses"])):
-                raise ValueError(f"{relative}: invalid asset at {index}")
+            if owner is not None and owner not in players:
+                raise ValueError(f"{relative}: invalid asset owner at {index}")
+            if ended and any(space[k] != final_deeds[index][k] for k in ("owner_id", "mortgaged", "houses", "hotel")):
+                raise ValueError(f"{relative}: event ledger disagrees with deed {index}")
             deed.owner_id, deed.houses = owner, space["houses"]
             deed.hotel, deed.mortgaged = space["hotel"], space["mortgaged"]
             if owner is not None:
@@ -183,6 +193,14 @@ def _state_tables(run: Path, summary: Row, hashes: dict[str, str]) -> Tables:
                                    "space_kind": deed.kind, "space_group": deed.group, "price": deed.price,
                                    "owner_id": owner, "mortgaged": deed.mortgaged, "houses": deed.houses,
                                    "hotel": deed.hotel})
+        inventory = bank[-1]
+        if any(type(inventory[k]) is not int or inventory[k] < 0 for k in ("houses_remaining", "hotels_remaining")):
+            raise ValueError(f"{relative}: invalid bank inventory")
+        stock = (inventory["houses_remaining"] + sum(d.houses for d in holdings.deeds.values()),
+                 inventory["hotels_remaining"] + sum(d.hotel for d in holdings.deeds.values()))
+        if supply is not None and supply != stock:
+            raise ValueError(f"{relative}: building inventory changed")
+        supply = stock
         if sorted(p["player_id"] for p in snapshot["players"]) != sorted(players):
             raise ValueError(f"{relative}: incorrect player roster")
         for p in snapshot["players"]:
@@ -193,6 +211,14 @@ def _state_tables(run: Path, summary: Row, hashes: dict[str, str]) -> Tables:
             loans = sum(d.mortgage_liability for d in owned)
             if type(p["cash"]) is not int or (ended and players[pid]["cash"] != p["cash"]):
                 raise ValueError(f"{relative}: inconsistent cash")
+            if ended:
+                totals = {"net_worth_estimate": p["cash"] + price + buildings - loans,
+                          "property_value_estimate": price, "building_value_estimate": buildings,
+                          "mortgage_liability_estimate": loans}
+                if ("bankrupt" in p and p["bankrupt"] is not players[pid].get("bankrupt")) or any(
+                    players[pid].get(k, v) != v for k, v in totals.items()
+                ):
+                    raise ValueError(f"{relative}: terminal balances differ from summary")
             states.append({**meta, **{k: p.get(k) for k in ("player_id", "cash", "position", "in_jail", "jail_turns",
                                                              "doubles_count", "bankrupt")},
                            "property_value": price, "building_value": buildings, "mortgage_liability": loans,
@@ -226,7 +252,8 @@ def _action(action: Row) -> Row:
     return {k: action[k] for k in ("decision_id", "action", "args", "public_message") if k in action}
 
 
-def saved_tables(run: Path, logs: ResearchLogs, summary: Row, hashes: dict[str, str], name: str) -> Tables:
+def saved_tables(run: Path, logs: ResearchLogs, summary: Row, hashes: dict[str, str], name: str,
+                 closing: list[Row]) -> Tables:
     last = logs.events[-1]
     if (last["type"] != "GAME_ENDED" or last["payload"].get("reason") != summary["reason"]
             or last["turn_index"] != summary["turn_count"]):
@@ -256,10 +283,11 @@ def saved_tables(run: Path, logs: ResearchLogs, summary: Row, hashes: dict[str, 
                 "action": _action(a["action"])} for a in logs.actions]
     calls = _usage(run, logs, hashes)
     turns = Counter(e["turn_index"] for e in events)
-    state = _state_tables(run, summary, hashes)
+    state = _state_tables(run, summary, hashes, closing)
     stats, usage = summary.get("decision_stats") or {}, summary.get("token_usage") or {}
     summary_row = {
         "saved_game": name, "run_id": logs.run_id, "winner_player_id": summary.get("winner_player_id"),
+        **logs.source_status,
         "turn_count": summary["turn_count"], "end_reason": summary["reason"],
         "total_decisions": len(decisions), "decision_starts": logs.starts, "decision_rows": len(decisions),
         "invalid_attempts": sum(bool(errors) for d in decisions for errors in d["validation_errors"]),

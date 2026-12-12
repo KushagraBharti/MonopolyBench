@@ -35,6 +35,8 @@ Use a different destination for each command. The standardizer already includes 
 "$PY" -B scripts/analyze_negotiation_tactics.py "saved_games/$GAME" --output-dir output/negotiation
 ```
 
+The v3 game reports record whether the journal ended, whether a completion marker exists and what the original replay reports say. The negotiation export separates these groups on every table. Use `manifest.json` → `group_fields` with the participant ID when joining model estimates. A failed or missing recorded replay needs separate investigation. Do not infer success from a finished export.
+
 ## What still requires review
 
 Treat candidate language tags, cash swings and queue samples as leads. Cite event and decision IDs, identify the actual speaker and counterparty, verify claims against information available then, and distinguish a broken commitment from an infeasible action or an ambiguous statement. Private text alone cannot establish intent. Preserve independent reviewer labels and adjudications separately.

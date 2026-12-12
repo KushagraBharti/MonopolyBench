@@ -160,9 +160,29 @@ def _check_archive(saved: Path, out: Path) -> None:
     with pytest.raises(FileExistsError):
         module.export_archive(saved, out, plots=False)
     assert original.read_bytes() == before and (saved / "notes.txt").read_text() == "unrelated"
+    terminal = next((saved / "run/state").glob("*_snapshot_*.json"))
+    original_state = terminal.read_bytes()
+    state = json.loads(original_state)
+    # The two brown deeds have the same list price and mortgage principal.
+    state["board"][3].update(owner_id="A", mortgaged=True)
+    state["board"][1].update(owner_id=None, mortgaged=False)
+    terminal.write_text(json.dumps(state))
+    bad = out.with_name("bad-ledger")
+    with pytest.raises(ValueError, match="event ledger disagrees"):
+        module.export_archive(saved, bad, plots=False)
+    state = json.loads(original_state)
+    state["bank"]["houses_remaining"] -= 1
+    terminal.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="building inventory"):
+        module.export_archive(saved, bad, plots=False)
+    terminal.write_bytes(original_state)
+    marker = saved / "run/completion.json"
+    marker.write_text('{"run_id":"test-run","finalized":true,"complete":true,"replay_status":"passed"}')
+    with pytest.raises(ValueError, match="Completion marker"):
+        module.export_archive(saved, bad, plots=False)
+    marker.unlink()
     calls = saved / "run/usage_attempts.jsonl"
     calls.write_bytes(calls.read_bytes().replace(b"unused", b"c1"))
-    bad = out.with_name("bad-ledger")
     with pytest.raises(ValueError, match="repeated usage call"):
         module.export_archive(saved, bad, plots=False)
     assert not bad.exists()

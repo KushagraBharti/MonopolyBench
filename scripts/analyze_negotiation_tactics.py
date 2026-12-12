@@ -15,14 +15,14 @@ from tempfile import TemporaryDirectory
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAVED_GAMES_ROOT = REPO_ROOT / "saved_games"
 DEFAULT_BOARD_PATH = REPO_ROOT / "contracts" / "data" / "board.json"
-ANALYZER_VERSION = "negotiation-tactics-v2"
+ANALYZER_VERSION = "negotiation-tactics-v3"
 TELEMETRY_SRC = REPO_ROOT / "python" / "packages" / "telemetry" / "src"
 if str(TELEMETRY_SRC) not in sys.path:
     sys.path.insert(0, str(TELEMETRY_SRC))
 
 from monopoly_telemetry.board import normalize_space_key  # noqa: E402
 from monopoly_telemetry.research_logs import (  # noqa: E402
-    Bundle, ResearchLogs, Row, read_document, read_logs, terms, trades, write_csv,
+    SOURCE_FIELDS, Bundle, ResearchLogs, Row, read_document, read_logs, terms, trades, write_csv,
 )
 
 ACTIONS = {"TRADE_PROPOSED": "propose_trade", "TRADE_COUNTERED": "counter_trade",
@@ -144,7 +144,7 @@ def _offer(logs: ResearchLogs, event: Row, opening: Row, previous: Row | None, m
     value = requested - offered
     prior = previous["net_ask_face_value"] if previous else None
     return {
-        "schema_version": "v2", "run_id": logs.run_id, "episode_id": opening["event_id"],
+        "schema_version": "v3", "run_id": logs.run_id, "episode_id": opening["event_id"],
         "offer_id": event["event_id"], "offer_index": payload["exchange_index"], "event_id": event["event_id"],
         "seq": event["seq"], "turn_index": event["turn_index"], "event_type": event["type"],
         "exchange_index": payload["exchange_index"], "decision_id": d["decision_id"], "source_line": d["source_line"],
@@ -201,7 +201,7 @@ def _extract(logs: ResearchLogs, prices: dict[str, int], card: int) -> tuple[lis
             else:
                 _decision(logs, terminal)
         episodes.append({
-            "schema_version": "v2", "run_id": logs.run_id, "episode_id": first["event_id"],
+            "schema_version": "v3", "run_id": logs.run_id, "episode_id": first["event_id"],
             "initiator_player_id": first["offerer_player_id"], "counterparty_player_id": first["counterparty_player_id"],
             "start_seq": first["seq"], "start_turn_index": first["turn_index"],
             "terminal_event_id": terminal["event_id"] if terminal else None,
@@ -272,7 +272,7 @@ def _aggregate(group: Row, rows: list[Row]) -> tuple[list[Row], Row]:
             counts[key] += 1
             tagged[key].add(episode)
     n, total = len(opportunities["structural"]), counts.total()
-    common = {"schema_version": "v2", **group, "offer_count": len(rows), "episode_count": n}
+    common = {"schema_version": "v3", **group, "offer_count": len(rows), "episode_count": n}
     frequency = []
     for key, spec in CODEBOOK.items():
         family = spec["family"]
@@ -379,34 +379,43 @@ def analyze_sources(sources: list[str | Path], output_dir: Path, *, board_path: 
             raise ValueError(f"Invalid board price or duplicate key {key}")
         prices[key] = space["price"]
     sources_by_id: dict[str, Row] = {}
-    participants: set[tuple[str, str]] = set()
-    offers, episodes = [], []
+    groups: dict[tuple[tuple[str, object], ...], list[str]] = defaultdict(list)
+    submissions = {}
     for run in runs:
         logs = read_logs(run)
         if logs.run_id in sources_by_id:
             raise ValueError(f"Repeated run ID {logs.run_id}")
         models = _participants(run, logs)
-        participants.update((logs.run_id, model) for model in models)
         submitted, threads = _extract(logs, prices, jail_card_value)
-        offers.extend(submitted)
-        episodes.extend(threads)
+        submissions[logs.run_id] = submitted, threads
+        groups[tuple((k, logs.source_status[k]) for k in SOURCE_FIELDS)].append(logs.run_id)
         sources_by_id[logs.run_id] = {"source_sha256": logs.hashes, "participant_models": sorted(models),
                                       "offers": len(submitted), "episodes": len(threads),
-                                      "terminal_game": logs.events[-1]["type"] == "GAME_ENDED"}
-    tables = _tables(offers, episodes, participants)
-    common = {"schema_version": "v2", "analyzer_version": ANALYZER_VERSION}
+                                      **logs.source_status}
+    tables: dict[str, list[Row]] = defaultdict(list)
+    for group, ids in groups.items():
+        participants = {(key, model) for key in ids for model in sources_by_id[key]["participant_models"]}
+        offers = [offer for key in ids for offer in submissions[key][0]]
+        episodes = [episode for key in ids for episode in submissions[key][1]]
+        for name, rows in _tables(offers, episodes, participants).items():
+            for row in rows:
+                row.update(group)
+            tables[name].extend(rows)
+    common = {"schema_version": "v3", "analyzer_version": ANALYZER_VERSION}
     manifest = {
         **common, "sources": sources_by_id, "board_sha256": sha256(raw).hexdigest(),
         "valuation_proxy": {"deed": "list price", "cash": "face value", "jail_card": jail_card_value,
                             "limitations": "Ignores liens, fees, sets, strategic value and continuation."},
         "model_unit": "participant ID, including any alternate served attempts",
-        "pooling": "sum counts over runs before dividing, never average run proportions",
+        "pooling": "sum counts within each participant and source status before dividing",
+        "group_fields": list(SOURCE_FIELDS),
         "classification_policy": {"public_message_only": True, "multi_label": True,
                                   "language_labels_are_review_candidates": True,
                                   "deception_or_collusion_adjudication": False},
-        "counts": {"runs": len(runs), "episodes": len(episodes), "offers": len(offers),
+        "counts": {"runs": len(runs), "source_groups": len(groups), "episodes": len(tables["negotiation_episodes"]),
+                   "offers": len(tables["negotiation_offers"]),
                    "tactic_uses": len(tables["negotiation_tactics"]),
-                   "censored_episodes": sum(e["censored"] for e in episodes)},
+                   "censored_episodes": sum(e["censored"] for e in tables["negotiation_episodes"])},
     }
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_dir.parent) as temporary:
