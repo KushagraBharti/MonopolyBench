@@ -48,18 +48,18 @@ def fsync_directory(path: Path) -> None:
 
 
 def atomic_write(path: Path, data: bytes) -> None:
-    _atomic_write_chunks(path, (data,))
+    atomic_write_chunks(path, (data,))
 
 
 def write_jsonl(path: Path, rows: Iterable[dict[str, Any]], *, sort_keys: bool = False) -> None:
     """Replace a derived report as a unit. Use append_jsonl for live journals."""
-    _atomic_write_chunks(path, (
+    atomic_write_chunks(path, (
         (encode_json(row, sort_keys=sort_keys) + "\n").encode()
         for row in rows
     ))
 
 
-def _atomic_write_chunks(path: Path, chunks: Iterable[bytes]) -> None:
+def atomic_write_chunks(path: Path, chunks: Iterable[bytes]) -> None:
     missing = []
     parent = path.parent
     while not parent.exists():

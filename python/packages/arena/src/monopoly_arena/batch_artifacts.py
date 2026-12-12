@@ -9,18 +9,18 @@ import json
 import math
 import random
 import re
-import sys
 from pathlib import Path
 from statistics import mean, median, stdev
 from typing import Any
 
-from monopoly_telemetry import build_experiment_manifest, build_review_cost_aggregate, usage_calls_jsonl
-from monopoly_telemetry.execution_cost import first_number, token_count
+from monopoly_telemetry import build_experiment_manifest
+from monopoly_telemetry.execution_cost import first_number, reported_amount as nonnegative_amount, token_count
 from monopoly_telemetry.inventory import file_fingerprint
 from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import atomic_write_text, iter_jsonl_strict, read_jsonl_strict, write_jsonl
 
-from .batch_findings import batch_findings, failure_leaderboard
+from .batch_findings import failure_leaderboard
+from .batch_reports import BatchReports
 from .paths import artifact_id
 from .player_config import PlayerConfig
 
@@ -171,13 +171,6 @@ def batch_paths(runs_root: Path, batch_id: str) -> dict[str, Path]:
     }
 
 
-def nonnegative_amount(value: Any) -> float | None:
-    """Only finite, nonnegative provider amounts can establish available credit or spend."""
-    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
-        return float(value)
-    return None
-
-
 def batch_type_for(config: dict[str, Any]) -> str:
     value = config.get("batch_type", "full_game")
     if not isinstance(value, str) or value not in {"full_game", "micro_suite", "mixed"}:
@@ -300,12 +293,16 @@ def write_batch_dynamic_artifacts(
     credits_before: dict[str, Any],
     credits_after: dict[str, Any],
     budget_stop_reason: str | None,
+    reports: BatchReports | None = None,
 ) -> None:
     batch_dir = paths["batch_dir"]
     batch_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(paths["run_index"], json.dumps({"schema_version": "v1", "runs": run_entries}, separators=(",", ":")))
     write_jsonl(paths["run_index_jsonl"], run_entries)
-    failures, traces, top_findings = batch_findings(run_entries)
+    reports = reports or BatchReports()
+    reports.refresh(run_entries)
+    failures = reports.findings.report("failure")
+    traces = reports.findings.report("trace")
     results = [_result_entry(entry) for entry in run_entries]
     write_jsonl(paths["results"], results)
     leaderboard = _leaderboard(run_entries)
@@ -322,16 +319,10 @@ def write_batch_dynamic_artifacts(
     _write_json(paths["cost_report"], usage["cost_report"])
     _write_json(paths["token_report"], usage["token_report"])
     _write_json(paths["usage_summary"], usage)
-    review_cost_aggregate = build_review_cost_aggregate(
-        batch_id=str(config.get("batch_id") or "batch"),
-        batch_type=str(config.get("batch_type") or "full_game"),
-        entries=run_entries,
-    )
-    _write_json(paths["review_cost_aggregate"], review_cost_aggregate)
-    write_jsonl(paths["review_cost_calls"], usage_calls_jsonl(review_cost_aggregate))
+    reports.write_costs(paths, config, run_entries)
     _write_json(paths["model_failure_breakdown"], failures)
     _write_json(paths["failure_leaderboard"], failure_leaderboard(failures))
-    write_jsonl(paths["top_findings"], top_findings)
+    write_jsonl(paths["top_findings"], reports.findings.top)
     _write_json(paths["model_trace_breakdown"], traces)
     _write_json(paths["failure_trace_breakdown"], {
         "schema_version": "v1",
@@ -351,7 +342,7 @@ def write_batch_dynamic_artifacts(
     )
     write_jsonl(paths["review_queue"], _batch_review_queue(run_entries))
     _write_json(paths["batch_manifest"], _batch_manifest(config, run_entries, paths, model_cards))
-    _write_json(paths["artifact_manifest"], batch_artifact_manifest(paths))
+    _write_json(paths["artifact_manifest"], batch_artifact_manifest(paths, reports))
 
 
 def build_run_entry(
@@ -1399,7 +1390,9 @@ def _batch_manifest(
     }
 
 
-def batch_artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
+def batch_artifact_manifest(
+    paths: dict[str, Path], reports: BatchReports | None = None,
+) -> dict[str, Any]:
     artifacts = []
     batch_dir = paths["batch_dir"]
     for label, path in sorted(paths.items()):
@@ -1410,7 +1403,7 @@ def batch_artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
                 if child.is_file():
                     artifacts.append(_artifact_manifest_entry(f"{label}:{child.name}", batch_dir, child))
             continue
-        artifacts.append(_artifact_manifest_entry(label, batch_dir, path))
+        artifacts.append(_artifact_manifest_entry(label, batch_dir, path, reports))
     return {
         "schema_version": "v1",
         "manifest_version": "batch_artifact_manifest_v1",
@@ -1420,7 +1413,9 @@ def batch_artifact_manifest(paths: dict[str, Path]) -> dict[str, Any]:
     }
 
 
-def _artifact_manifest_entry(label: str, batch_dir: Path, path: Path) -> dict[str, Any]:
+def _artifact_manifest_entry(
+    label: str, batch_dir: Path, path: Path, reports: BatchReports | None = None,
+) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "label": label,
         "path": str(path),
@@ -1428,7 +1423,7 @@ def _artifact_manifest_entry(label: str, batch_dir: Path, path: Path) -> dict[st
         "exists": path.is_file(),
     }
     if entry["exists"]:
-        entry.update(file_fingerprint(path))
+        entry.update(reports.fingerprint(path) if reports else file_fingerprint(path))
     return entry
 
 

@@ -548,6 +548,7 @@ def test_legacy_empty_cost_requires_confirmed_zero_calls(attempt_count, should_s
 
 def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(tmp_path):
     from monopoly_arena.batch_artifacts import batch_paths, should_stop_for_budget, write_batch_dynamic_artifacts
+    from monopoly_arena.batch_reports import BatchReports
     entries = []
     failure = {"finding_id": "x", "finding_type": "timeout", "severity": "high", "player_id": "p1",
                "model_id": "m-2026", "failure_taxonomy_version": "legacy", "trace_analyzer_version": "first"}
@@ -561,14 +562,16 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
             "status": "completed", "scorecard": {"scorecard_version": "scorecard_v4", "players": [
             {"player_id": p, "openrouter_model_id": "m", "final_net_worth_estimate": 1000,
              "decision_count": 3, "valid_first_response_count": int(p == "p1")} for p in ["p1", "p2"]]},
-            "usage": {"by_model": {"m": group}, "totals": {
+            "usage": {"attempt_count": 1, "cost_coverage": "complete", "by_model": {"m": group}, "totals": {
                 "input_tokens": 0 if index == 0 else None, "output_tokens": 0 if index == 0 else None,
                 "prompt_tokens": 7, "completion_tokens": 9}},
             "cost_report": {"total_actual_cost": 2.0, "by_model": {"m": group},
                             "known_cost_subtotal": 2.0}})
     paths = batch_paths(tmp_path, "test")
+    reports = BatchReports()
+
     def publish():
-        write_batch_dynamic_artifacts(paths=paths, config={"batch_id": "test"}, run_entries=entries,
+        write_batch_dynamic_artifacts(paths=paths, config={"batch_id": "test"}, run_entries=entries, reports=reports,
                                       credits_before={}, credits_after={}, budget_stop_reason=None)
         return (json.loads(paths["leaderboard"].read_text())["rankings"][0],
                 json.loads((paths["model_cards_dir"] / "m.json").read_text()),
@@ -576,6 +579,7 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
 
     rank, card, summary = publish()
     assert rank["total_cost"] == card["usage"]["total_cost"] == summary["actual_cost"] == 4.0
+    assert summary["cost_report"]["cost_coverage"] == "complete"
     assert summary["cost_report"]["by_model"]["m"]["cost"] == 4.0
     assert card["scoring_version"] == "scorecard_v4" and card["failure_taxonomy_version"] == "legacy"
     assert card["decisions"]["valid_first_response_count"] == 2
@@ -594,16 +598,24 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
     entries[1]["cost_report"].update(total_actual_cost=None, known_cost_subtotal=0.75)
     entries[1]["usage"]["by_model"]["m"]["cost"] = None
     path = tmp_path / "game-1/failure_findings.jsonl"
-    path.write_text(json.dumps(dict(failure, failure_taxonomy_version="later")) + "\n")
+    path.write_text(json.dumps(dict(failure, failure_taxonomy_version="second")) + "\n")
+    (path.parent / "review_queue.jsonl").write_text('{"queue_item_id":"human"}\n')
     rank, card, summary = publish()
     assert rank["total_cost"] is None and rank["cost_adjusted_score"] is None
     assert card["usage"]["total_cost"] is None and card["usage"]["cost_per_game"] is None
     assert summary["actual_cost"] is None and summary["cost_report"]["by_model"]["m"]["cost"] is None
+    assert summary["cost_report"]["cost_coverage"] == "partial_or_missing"
     assert summary["known_cost_subtotal"] == 2.75
     assert should_stop_for_budget({"cost_budget": 50}, entries)
     assert card["failure_taxonomy_version"] == "mixed"
+    assert load_jsonl(paths["review_queue"])[0]["queue_item_id"] == "human"
     assert [s["by_finding_type"] for s in card["behavior"]["failure_sources"]] == [{"timeout": 1}] * 2
     assert not json.loads(paths["failure_leaderboard"].read_text())["rankings"]
+    (path.parent / "review_queue.jsonl").write_text('{"queue_item_id":"revised"}\n')
+    paths["review_cost_calls"].unlink()
+    publish()
+    assert paths["review_cost_calls"].read_bytes() == b""
+    assert load_jsonl(paths["review_queue"])[0]["queue_item_id"] == "revised"
     path.write_bytes(path.read_bytes() * 2)
     with pytest.raises(ValueError, match="repeated failure"):
         publish()

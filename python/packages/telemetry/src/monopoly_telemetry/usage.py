@@ -233,22 +233,35 @@ def _participant(row: dict[str, Any]) -> str:
     return str(row.get("participant_model_id") or row.get("openrouter_model_id") or "unknown")
 
 
+class Charges:
+    """Accumulate in request order. Round only when publishing a snapshot."""
+
+    def __init__(self) -> None:
+        self.subtotal = 0.0
+        self.missing = 0
+
+    def add(self, raw: Any) -> None:
+        value = reported_amount(raw)
+        if value is None:
+            self.missing += 1
+        else:
+            self.subtotal += value
+
+    def totals(self) -> dict[str, Any]:
+        subtotal = round(self.subtotal, 10)
+        return {
+            "cost": None if self.missing else subtotal,
+            "known_cost_subtotal": subtotal,
+            "missing_cost_attempt_count": self.missing,
+        }
+
+
 def cost_totals(rows: list[dict[str, Any]], *, field: str = "cost") -> dict[str, Any]:
     """Only an empty ledger or a price for every call establishes the full cost."""
-    subtotal = 0.0
-    missing = 0
+    charges = Charges()
     for row in rows:
-        value = reported_amount(row.get(field))
-        if value is None:
-            missing += 1
-        else:
-            subtotal += value
-    subtotal = round(subtotal, 10)
-    return {
-        "cost": None if missing else subtotal,
-        "known_cost_subtotal": subtotal,
-        "missing_cost_attempt_count": missing,
-    }
+        charges.add(row.get(field))
+    return charges.totals()
 
 
 def _usage_groups(

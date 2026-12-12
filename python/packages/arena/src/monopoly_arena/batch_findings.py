@@ -113,33 +113,35 @@ def _read(entry: Row, seats: dict[str, str], kind: str, total: _Counts, models: 
     total.add(version, labels, levels)
 
 
-def batch_findings(entries: list[Row]) -> tuple[Row, Row, list[Row]]:
-    totals = {kind: _Counts() for kind in ("failure", "trace")}
-    models: dict[str, dict[str, _Counts]] = {kind: defaultdict(_Counts) for kind in totals}
-    incomplete = [e["run_id"] for e in entries if e.get("status") != "completed"]
+class BatchFindings:
+    def __init__(self) -> None:
+        self.totals = {kind: _Counts() for kind in ("failure", "trace")}
+        self.models: dict[str, dict[str, _Counts]] = {kind: defaultdict(_Counts) for kind in self.totals}
+        self.incomplete: list[str] = []
+        self.top: list[Row] = []
 
-    def findings() -> Iterator[Row]:
-        seen = set()
-        for entry in entries:
-            if entry["run_id"] in seen:
-                raise ValueError(f"Repeated run in batch: {entry['run_id']}")
-            seen.add(entry["run_id"])
-            seats = _participants(entry)
-            for kind, total in totals.items():
-                yield from _read(entry, seats, kind, total, models[kind])
+    def extend(self, entries: list[Row]) -> None:
+        def findings() -> Iterator[Row]:
+            # For a stable top 200, a discarded row can never overtake an old winner.
+            yield from self.top
+            for entry in entries:
+                if entry.get("status") != "completed":
+                    self.incomplete.append(entry["run_id"])
+                seats = _participants(entry)
+                for kind, total in self.totals.items():
+                    yield from _read(entry, seats, kind, total, self.models[kind])
 
-    # Keep the old stable tie order without retaining every response in memory.
-    top = heapq.nlargest(200, findings(), key=lambda r: (
-        _SEVERITY.get(r["severity"], 0), bool(r.get("human_review_required")), r["finding_type"]))
+        if entries:
+            self.top = heapq.nlargest(200, findings(), key=lambda r: (
+                _SEVERITY.get(r["severity"], 0), bool(r.get("human_review_required")), r["finding_type"]))
 
-    def report(kind: str, field: str) -> Row:
+    def report(self, kind: str) -> Row:
+        field = "total_failures" if kind == "failure" else "total_findings"
         rows = [{"model_id": model, field: group.by_type.total(), **group.report()}
-                for model, group in models[kind].items()]
+                for model, group in self.models[kind].items()]
         return {"schema_version": "v1", "breakdown_version": f"batch_model_{kind}_breakdown_v2",
-                **totals[kind].report(), "incomplete_run_ids": incomplete,
+                **self.totals[kind].report(), "incomplete_run_ids": self.incomplete,
                 "models": sorted(rows, key=lambda row: (-row[field], row["model_id"]))}
-
-    return report("failure", "total_failures"), report("trace", "total_findings"), top
 
 
 def failure_leaderboard(report: Row) -> Row:

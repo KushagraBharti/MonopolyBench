@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from heapq import nlargest
 from pathlib import Path
@@ -8,7 +8,7 @@ from typing import Any
 
 from .execution_cost import reported_amount
 from .run_files import RunFiles
-from .usage import USAGE_FIELDS, checked_attempts, cost_totals
+from .usage import USAGE_FIELDS, Charges, checked_attempts
 from .writer_jsonl import iter_jsonl_strict, write_jsonl
 
 Row = dict[str, Any]
@@ -99,52 +99,142 @@ def build_review_cost_aggregate(
     batch_type: str,
     entries: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    calls, decisions, missing, missing_decisions = _collect_usage_rows(entries)
-    totals = _usage_totals(calls, incomplete=bool(missing))
-    # A retry flag is repeated on the original request and every retry.
-    # Index 1 identifies each retried decision exactly once, even with recovery.
-    linked = [r for r in calls if r.get("applied", True)]
-    totals.update(
-        retry_call_count=sum(r["attempt_index"] > 0 for r in linked),
-        retry_decision_count=sum(r["attempt_index"] == 1 for r in linked),
-        calls_on_retried_decisions=sum(bool(r.get("retry_used")) for r in linked),
-        fallback_call_count=sum(r.get("fallback_model_used") is True for r in calls)
-        if all("fallback_model_used" in r for r in calls) else None,
-        missing_fallback_model_flags=sum("fallback_model_used" not in r for r in calls),
-        fallback_decision_count=sum(r["attempt_index"] == 0 and bool(r.get("fallback_used")) for r in linked),
-        calls_on_fallback_decisions=sum(bool(r.get("fallback_used")) for r in linked),
-        linked_decision_count=sum(r["attempt_index"] == 0 for r in linked),
-        unlinked_call_count=len(calls) - len(linked),
-        missing_usage_call_count=sum(r.get("accounting_status") == "missing_openrouter_usage" for r in calls),
-    )
-    queue, eligible = _manual_review_queue(entries, calls, decisions)
-    return {
-        "schema_version": "v1",
-        "review_cost_aggregate_version": REVIEW_COST_AGGREGATE_VERSION,
-        "review_metrics_version": "review_metrics_v2",
-        "batch_id": batch_id,
-        "batch_type": batch_type,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "source": "openrouter_actuals_only",
-        "local_tokenizer_estimates_used": False,
-        "run_count": len(entries),
-        "call_count": len(calls),
-        "decision_count": len(decisions),
-        "missing_usage_ledger_count": missing,
-        "missing_decision_ledger_count": missing_decisions,
-        "totals": totals,
-        "by_model": _group(calls, "openrouter_model_id"),
-        "by_participant": _group(calls, "participant_model_id"),
-        "by_run": _group(calls, "run_id"),
-        "by_decision_type": _group(calls, "decision_type"),
-        "by_player": _group(calls, "player_id"),
-        "by_turn": _group_by_turn(calls),
-        "per_call": calls,
-        "per_decision": decisions,
-        "manual_review_queue": queue,
-        "eligible_review_items": eligible,
-        "omitted_review_items": eligible - len(queue),
-    }
+    review = ReviewCosts()
+    review.extend(entries)
+    return review.report(batch_id, batch_type, entries)
+
+
+_FIELDS = tuple(k for k in USAGE_FIELDS if k != "cost")
+_GROUPS = ("openrouter_model_id", "participant_model_id", "run_id", "decision_type", "player_id")
+
+
+class _Totals:
+    """Append reported counts once. Preserve the order and rounding of provider costs."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.charges = Charges()
+        self.sums = dict.fromkeys(_FIELDS, 0)
+        self.missing: dict[str, int] = defaultdict(int)
+
+    def add(self, row: Row) -> None:
+        self.count += 1
+        self.charges.add(row.get("cost"))
+        for key in _FIELDS:
+            value = row.get(key)
+            if type(value) is int and value >= 0:
+                self.sums[key] += value
+            else:
+                self.missing[key] += 1
+
+    def values(self, *, incomplete: bool = False) -> Row:
+        totals = self.charges.totals()
+        if incomplete:
+            totals["cost"] = None
+        known = {}
+        for field, value in self.sums.items():
+            if field in self.missing or incomplete:
+                totals[field] = None
+                if self.missing.get(field, 0) < self.count:
+                    known[field] = value
+            else:
+                totals[field] = value
+        if self.missing:
+            totals["missing_by_field"] = dict(self.missing)
+        if known:
+            totals["known_subtotals"] = known
+        return totals
+
+
+def _usage_totals(rows: list[Row]) -> Row:
+    group = _Totals()
+    for row in rows:
+        group.add(row)
+    return group.values()
+
+
+class ReviewCosts:
+    """Append validated run ledgers. Reports use the same path for one run or many."""
+
+    def __init__(self) -> None:
+        self._runs: set[str] = set()
+        self._call_ids: set[str] = set()
+        self.total = _Totals()
+        self.counts: Counter[str] = Counter()
+        self.calls: list[Row] = []
+        self.decisions: list[Row] = []
+        self.missing_attempts = self.missing_decisions = 0
+        self.groups: dict[str, dict[str, _Totals]] = {k: defaultdict(_Totals) for k in _GROUPS}
+        self.by_turn: list[Row] = []
+
+    def extend(self, entries: list[Row]) -> None:
+        calls, decisions, missing, missing_decisions = _collect_usage_rows(entries, self._runs, self._call_ids)
+        self.missing_attempts += missing
+        self.missing_decisions += missing_decisions
+        self.calls.extend(calls)
+        self.decisions.extend(decisions)
+        # A retry flag is repeated on the original request and every retry.
+        # Index 1 identifies each retried decision exactly once, even with recovery.
+        linked = [r for r in calls if r.get("applied", True)]
+        self.counts.update(
+            retry_call_count=sum(r["attempt_index"] > 0 for r in linked),
+            retry_decision_count=sum(r["attempt_index"] == 1 for r in linked),
+            calls_on_retried_decisions=sum(bool(r.get("retry_used")) for r in linked),
+            fallback_call_count=sum(r.get("fallback_model_used") is True for r in calls),
+            missing_fallback_model_flags=sum("fallback_model_used" not in r for r in calls),
+            fallback_decision_count=sum(r["attempt_index"] == 0 and bool(r.get("fallback_used")) for r in linked),
+            calls_on_fallback_decisions=sum(bool(r.get("fallback_used")) for r in linked),
+            linked_decision_count=sum(r["attempt_index"] == 0 for r in linked),
+            unlinked_call_count=len(calls) - len(linked),
+            missing_usage_call_count=sum(r.get("accounting_status") == "missing_openrouter_usage" for r in calls),
+        )
+        self.by_turn.extend(_group_by_turn(calls))
+        self.by_turn.sort(key=lambda r: (r["run_id"], r["turn_index"]))
+        for row in calls:
+            self.total.add(row)
+            for field, groups in self.groups.items():
+                key = row.get(field)
+                if field == "participant_model_id" and not key:
+                    key = row.get("openrouter_model_id")
+                groups[key or "unknown"].add(row)
+
+    def _group(self, field: str) -> Row:
+        return {name: {"count": group.count, **group.values()} for name, group in self.groups[field].items()}
+
+    def report(self, batch_id: str, batch_type: str, entries: list[Row]) -> Row:
+        calls = self.calls
+        totals = self.total.values(incomplete=bool(self.missing_attempts))
+        totals.update(self.counts)
+        if self.counts["missing_fallback_model_flags"]:
+            totals["fallback_call_count"] = None
+        queue, eligible = _manual_review_queue(entries, calls, self.decisions)
+        return {
+            "schema_version": "v1",
+            "review_cost_aggregate_version": REVIEW_COST_AGGREGATE_VERSION,
+            "review_metrics_version": "review_metrics_v2",
+            "batch_id": batch_id,
+            "batch_type": batch_type,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source": "openrouter_actuals_only",
+            "local_tokenizer_estimates_used": False,
+            "run_count": len(entries),
+            "call_count": len(calls),
+            "decision_count": len(self.decisions),
+            "missing_usage_ledger_count": self.missing_attempts,
+            "missing_decision_ledger_count": self.missing_decisions,
+            "totals": totals,
+            "by_model": self._group("openrouter_model_id"),
+            "by_participant": self._group("participant_model_id"),
+            "by_run": self._group("run_id"),
+            "by_decision_type": self._group("decision_type"),
+            "by_player": self._group("player_id"),
+            "by_turn": self.by_turn,
+            "per_call": calls,
+            "per_decision": self.decisions,
+            "manual_review_queue": queue,
+            "eligible_review_items": eligible,
+            "omitted_review_items": eligible - len(queue),
+        }
 
 
 def usage_calls_jsonl(aggregate: dict[str, Any]) -> list[dict[str, Any]]:
@@ -230,12 +320,12 @@ def _provider_from_model_id(model_id: str) -> str:
     return model_id.split("/", 1)[0] if "/" in model_id else "unknown"
 
 
-def _collect_usage_rows(entries: list[Row]) -> tuple[list[Row], list[Row], int, int]:
+def _collect_usage_rows(
+    entries: list[Row], seen: set[str], call_ids: set[str],
+) -> tuple[list[Row], list[Row], int, int]:
     calls: list[Row] = []
     decisions: list[Row] = []
     missing = missing_decisions = 0
-    seen: set[str] = set()
-    call_ids: set[str] = set()
     for entry in entries:
         run_id = entry.get("run_id")
         if not isinstance(run_id, str) or not run_id or run_id in seen:
@@ -313,42 +403,6 @@ def _check_decision(decision: Row, calls: list[Row]) -> None:
     decision["cost"] = total
 
 
-_FIELDS = tuple(k for k in USAGE_FIELDS if k != "cost")
-
-
-def _usage_totals(rows: list[Row], *, incomplete: bool = False) -> Row:
-    totals = cost_totals(rows)
-    if incomplete:
-        totals["cost"] = None
-    missing: dict[str, int] = {}
-    known: dict[str, int] = {}
-    for key in _FIELDS:
-        values = [v for r in rows if type(v := r.get(key)) is int and v >= 0]
-        if len(values) < len(rows) or incomplete:
-            totals[key] = None
-            if values:
-                known[key] = sum(values)
-            if len(values) != len(rows):
-                missing[key] = len(rows) - len(values)
-        else:
-            totals[key] = sum(values)
-    if missing:
-        totals["missing_by_field"] = missing
-    if known:
-        totals["known_subtotals"] = known
-    return totals
-
-
-def _group(rows: list[Row], key: str) -> Row:
-    groups: dict[str, list[Row]] = defaultdict(list)
-    for row in rows:
-        value = row.get(key)
-        if key == "participant_model_id" and not value:
-            value = row.get("openrouter_model_id")
-        groups[value or "unknown"].append(row)
-    return {name: {"count": len(calls), **_usage_totals(calls)} for name, calls in groups.items()}
-
-
 def _group_by_turn(rows: list[Row]) -> list[Row]:
     groups: dict[tuple[str, int], list[Row]] = defaultdict(list)
     for row in rows:
@@ -357,7 +411,7 @@ def _group_by_turn(rows: list[Row]) -> list[Row]:
             groups[row["run_id"], turn].append(row)
     return [
         {"run_id": run_id, "turn_index": turn, "call_count": len(calls), **_usage_totals(calls)}
-        for (run_id, turn), calls in sorted(groups.items())
+        for (run_id, turn), calls in groups.items()
     ]
 
 
