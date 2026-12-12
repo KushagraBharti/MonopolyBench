@@ -79,7 +79,7 @@ def walk(db, design, plan, *, sender=None, limit=None, observe=None):
             affordable = account.charges + account.held + money(route["reserve_usd"]) <= available
             if row is not None:
                 require(affordable, "Attempt outside the frozen budget")
-                raw = ledger.unpack(row, key, body, checked)
+                raw = ledger.unpack(row, key, checked)
                 status, error = row["code"], row["error"]
             elif not affordable:
                 stop = "budget"

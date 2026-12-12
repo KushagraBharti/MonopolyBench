@@ -143,24 +143,26 @@ class Sender:
 
 
 def records(db):
-    """An inner join could silently hide a missing response or request blob."""
+    """Authenticate each stored request once. Every attempt still binds its own reconstructed bytes."""
     require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Broken ledger reference")
     require(db.execute("SELECT sha FROM prompts EXCEPT SELECT prompt FROM attempts").fetchone() is None,
             "Unassigned request bytes")
-    yield from db.execute("""
-        SELECT a.*, p.body AS request, r.code, r.body AS response, r.sha AS receipt_sha,
+    for sha, body in db.execute("SELECT sha, body FROM prompts"):
+        require(digest(zlib.decompress(body)) == sha, "Corrupt request bytes")
+    # Let SQLite own the cursor. A suspended 'yield from' could try to close
+    # it again after an integrity exception had already closed the connection.
+    return db.execute("""
+        SELECT a.*, r.code, r.body AS response, r.sha AS receipt_sha,
                r.error, r.elapsed_ns, r.finished
-        FROM attempts a LEFT JOIN prompts p ON p.sha=a.prompt LEFT JOIN receipts r ON a.seq=r.seq
+        FROM attempts a LEFT JOIN receipts r ON a.seq=r.seq
         ORDER BY a.seq
     """)
 
 
-def unpack(row, key, body, checked):
+def unpack(row, key, checked):
     actual = tuple(row[k] for k in ("seq", "slot", "route", "step", "decision", "reserve", "prompt"))
     require(actual == key and row["price_check"] in checked
             and checked[row["price_check"]] == row["route"], "Attempt is out of order or changed")
-    require(row["request"] is not None and zlib.decompress(row["request"]) == body,
-            "Request differs from replay")
     if row["response"] is None:
         return b""
     raw = zlib.decompress(row["response"])

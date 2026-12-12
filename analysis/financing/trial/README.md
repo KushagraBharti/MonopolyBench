@@ -13,7 +13,7 @@ From the repository root, use the project's locked Python workspace. The tests u
 P=python/.venv/bin/python
 T=analysis.financing.trial
 "$P" -B -m "$T.prepare" plan
-MB_TEST_MODE=1 "$P" -B -m unittest discover -s analysis/financing -v
+MB_TEST_MODE=1 "$P" -B -m pytest -q -p no:cacheprovider -W error::pytest.PytestUnraisableExceptionWarning analysis/financing
 python/.venv/bin/ruff check analysis/financing python/packages/arena/src/monopoly_arena/financing.py
 ```
 

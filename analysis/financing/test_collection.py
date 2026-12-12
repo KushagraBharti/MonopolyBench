@@ -8,6 +8,7 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
+import zlib
 
 import httpx
 from monopoly_arena import financing
@@ -124,6 +125,16 @@ class Collection(unittest.TestCase):
                 with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
                     with ledger.locked(path, result["plan_sha256"], writer=True):
                         self.fail("Second writer allowed during verification")
+            # Both prompts are real and referenced. Swapping a valid pointer
+            # must fail even if the bytes themselves still match their hashes.
+            with ledger.locked(path, result["plan_sha256"], writer=True) as db, db:
+                db.execute("UPDATE attempts SET prompt=(SELECT prompt FROM attempts WHERE seq=2) WHERE seq=1")
+            with self.assertRaisesRegex(ValueError, "out of order"):
+                collect.operate(folder, "status")
+            with ledger.locked(path, result["plan_sha256"], writer=True) as db, db:
+                db.execute("UPDATE prompts SET body=?", (zlib.compress(b"changed"),))
+            with self.assertRaisesRegex(ValueError, "Corrupt request"):
+                collect.operate(folder, "status")
 
     def test_budget_uses_the_payer_and_does_not_forgive_invalid_answers(self):
         def parse(payload):
