@@ -249,14 +249,15 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         identity = build_identity()
         if any(config.get(key) != identity[key] for config in prepared["configs"] for key in ("git_sha", "image_digest")):
             raise HTTPException(409, "The app was updated after review. Prepare the game again.")
-        with store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with store.admission() as batch:
+            db = batch.db
             key = "launch:" + body.idempotency_key
             previous = db.execute("SELECT value_json FROM account_state WHERE key=?", (key,)).fetchone()
             if previous and json.loads(previous[0]) != body.preparation_id:
                 raise ValueError("Idempotency key already belongs to another preparation")
             db.execute("INSERT OR IGNORE INTO account_state VALUES(?,?,?)", (key, json.dumps(body.preparation_id), time.time()))
-        jobs = [store.create_job(config, kind=kind, key=f"{kind}:{body.preparation_id}:{i}") for i, config in enumerate(prepared["configs"])]
+            jobs = [batch.create_job(config, kind=kind, key=f"{kind}:{body.preparation_id}:{i}")
+                    for i, config in enumerate(prepared["configs"])]
         store.audit(kind + "_launch", {"jobs": [j["job_id"] for j in jobs]}, "dashboard")
         return [{"job_id": job["job_id"]} if summary else detail(job["job_id"]) for job in jobs]
 

@@ -1,6 +1,7 @@
 """Cloud review, launch, spectator and evidence boundaries with a disposable ledger."""
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 
 import anyio
@@ -153,23 +154,31 @@ def test_review_and_retry_after_interrupted_launch(setup_client, monkeypatch, ki
     body = {"preparation_id": review["preparation_id"], "idempotency_key": "retry-launch"}
     other_path = "/api/games" if kind == "smoke" else "/api/smoke"
     assert client.post(other_path, json=body).status_code == 409
-    # Interrupt the actual launch after one durable write but before its reply.
-    create = store.create_job
+    if kind == "smoke":
+        # Fail the second insert inside SQLite. No part of the launch may
+        # become runnable or reserve its receipt independently.
+        store.execute("""CREATE TRIGGER interrupted BEFORE INSERT ON jobs WHEN EXISTS(SELECT 1 FROM jobs)
+                         BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+            client.post(path, json=body)
+        store.execute("DROP TRIGGER interrupted")
+        assert not store.rows("SELECT * FROM jobs") and store.state("launch:retry-launch") is None
 
-    def interrupt(*args, **kwargs):
-        create(*args, **kwargs)
+    def interrupt(response):
+        response.raise_for_status()
         raise TimeoutError("lost response")
 
     with monkeypatch.context() as failure:
-        failure.setattr(store, "create_job", interrupt)
+        failure.setitem(client.event_hooks, "response", [interrupt])
         with pytest.raises(TimeoutError, match="lost response"):
             client.post(path + "?summary=true", json=body)
-    first, = store.rows("SELECT job_id FROM jobs")
+    committed = store.rows("SELECT job_id FROM jobs ORDER BY rowid")
+    assert len(committed) == len(review["configs"])
     other = client.post(path + "/prepare?summary=true", json={}).json()
     assert client.post(path, json={**body, "preparation_id": other["preparation_id"]}).status_code == 409
     links = client.post(path + "?summary=true", json=body).json()
     validate(links, "gameLinks")
-    assert links[0]["job_id"] == first["job_id"]
+    assert links == committed
     full = client.post(path, json=body).json()
     assert links == [{"job_id": job["job_id"]} for job in full]
     assert [job["config"] for job in full] == review["configs"]

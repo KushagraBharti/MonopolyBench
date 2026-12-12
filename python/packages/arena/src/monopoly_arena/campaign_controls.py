@@ -52,10 +52,9 @@ def pause_campaign(store: JobStore, campaign_id: str) -> None:
 
 def run_campaign(store: JobStore, campaign_id: str) -> None:
     _check_build(store, campaign_id)
-    with store.connect() as db:
-        _transition(db, campaign_id, "running")
-    # Materialize all games now so every board link is available in the response.
-    enqueue_cells(store)
+    with store.admission() as batch:
+        _transition(batch.db, campaign_id, "running")
+        enqueue_cells(batch, campaign_id)
     resume_campaign_jobs(store, campaign_id)
     store.audit("campaign_run", {"campaign_id": campaign_id}, "dashboard")
 

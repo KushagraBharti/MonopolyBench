@@ -9,7 +9,7 @@ from typing import Any
 
 from monopoly_telemetry.writer_jsonl import atomic_write
 from .execution_policy import MODELS, VERSION
-from .job_store import JobStore, encode, CampaignClosed
+from .job_store import JobBatch, JobStore, encode
 from .player_config import default_provider_for_model
 from .response_policy import policy_manifest
 from .worker import build_identity
@@ -24,8 +24,9 @@ def player_specs(models: list[str] | None = None, effort: str = "medium") -> lis
              "reasoning": {"effort": effort}, "provider": default_provider_for_model(model)} for i, model in enumerate(models)]
 
 
-def run_config(seed: int, run_id: str, models: list[str] | None = None, effort: str = "medium", max_turns: int | None = None) -> dict[str, Any]:
-    return {**build_identity(), "seed": seed, "run_id": run_id, "players": player_specs(models, effort),
+def run_config(seed: int, run_id: str, models: list[str] | None = None, effort: str = "medium",
+               max_turns: int | None = None, *, identity: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {**(identity or build_identity()), "seed": seed, "run_id": run_id, "players": player_specs(models, effort),
             "max_turns": max_turns, "max_trade_exchanges": 20, "max_auction_actions": 200,
             "execution_policy_version": VERSION, "response_policy": policy_manifest()}
 
@@ -116,29 +117,27 @@ def amend(store: JobStore, campaign_id: str, seeds: list[int], reason: str) -> N
         db.execute("INSERT INTO campaign_amendments VALUES(?,?,?,?,?,?)", (campaign_id, index, reason, encode({"add_seeds": seeds}), encode(list(range(start, start+4*len(seeds)))), time.time()))
 
 
-def create_cell_job(store: JobStore, cell: dict[str, Any]) -> dict[str, Any]:
+def create_cell_job(store: JobStore | JobBatch, cell: dict[str, Any], *,
+                    identity: dict[str, Any] | None = None) -> dict[str, Any]:
     return store.create_job(
-        run_config(cell["seed"], cell["run_id"], json.loads(cell["seat_order_json"])),
+        run_config(cell["seed"], cell["run_id"], json.loads(cell["seat_order_json"]), identity=identity),
         kind="campaign", key=f"cell:{cell['campaign_id']}:{cell['cell_index']}",
         campaign_id=cell["campaign_id"], cell_index=cell["cell_index"], rank=cell["execution_rank"],
     )
 
 
-def enqueue_cells(store: JobStore) -> None:
-    cells = store.rows("""SELECT cells.*,git_sha,image_digest FROM cells JOIN campaigns USING(campaign_id)
+def enqueue_cells(batch: JobBatch, campaign_id: str | None = None) -> None:
+    cells = batch.db.execute("""SELECT cells.*,git_sha,image_digest FROM cells JOIN campaigns USING(campaign_id)
         WHERE campaigns.status='running' AND cells.job_id IS NULL AND cells.status='queued'
-        ORDER BY cells.execution_rank""")
+        AND (? IS NULL OR cells.campaign_id=?) ORDER BY cells.execution_rank""",
+        (campaign_id, campaign_id)).fetchall()
     if not cells:
         return
     identity = build_identity()
     for cell in cells:
         if any(cell[key] != identity.get(key) for key in ("git_sha", "image_digest")):
             if cell["not_started_reason"] != "code_identity_mismatch":
-                store.execute("""UPDATE cells SET not_started_reason='code_identity_mismatch'
-                    WHERE campaign_id=? AND cell_index=? AND job_id IS NULL""",
-                    (cell["campaign_id"], cell["cell_index"]))
+                batch.db.execute("""UPDATE cells SET not_started_reason='code_identity_mismatch'
+                    WHERE campaign_id=? AND cell_index=?""", (cell["campaign_id"], cell["cell_index"]))
             continue
-        try:
-            create_cell_job(store, cell)
-        except CampaignClosed:
-            continue
+        create_cell_job(batch, dict(cell), identity=identity)

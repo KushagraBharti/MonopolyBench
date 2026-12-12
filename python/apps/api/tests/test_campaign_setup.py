@@ -1,6 +1,7 @@
 """Campaign review/save/start boundaries without providers, supervisors or games."""
 import hashlib
 import json
+import sqlite3
 
 import pytest
 
@@ -62,7 +63,8 @@ def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_
         "campaign_id": frozen["campaign_id"], "status": "frozen", "display_name": "Four full games"}
     assert len(frozen["cells"]) == 8 and all(c["job_id"] is None for c in frozen["cells"])
     assert save(client, prepared).json()["config_sha256"] == frozen["config_sha256"]
-    enqueue_cells(store)
+    with store.admission() as batch:
+        enqueue_cells(batch)
     assert not store.rows("SELECT * FROM jobs") and not store.rows("SELECT * FROM calls")
     for actual, expected in zip(frozen["cells"], prepared["cells"], strict=True):
         assert all(actual[k] == expected[k] for k in ["cell_index", "seed", "run_id", "execution_rank"])
@@ -191,6 +193,13 @@ def test_campaign_and_individual_pause_resume_and_cancel(setup_client):
     assert client.post(path + "/pause", json={}).status_code == 200
     assert store.job(job_id)["pause_reason"] == "campaign_operator"
     assert not store.state("individual_start:" + job_id)
+    store.execute("""CREATE TRIGGER interrupted BEFORE INSERT ON jobs WHEN (SELECT COUNT(*) FROM jobs)=2
+                     BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        client.post(path + "/run", json={})
+    store.execute("DROP TRIGGER interrupted")
+    assert client.get(path).json()["status"] == "paused"
+    assert store.rows("SELECT job_id, status FROM jobs") == [{"job_id": job_id, "status": "paused"}]
     running = client.post(path + "/run?view=cards", json={}).raise_for_status().json()
     assert "config_json" not in running
     assert running == client.get(path + "?view=cards").json()

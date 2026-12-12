@@ -73,7 +73,8 @@ class Supervisor:
             AND job_id IN (SELECT job_id FROM pauses WHERE next_retry_at<=?)
             AND (campaign_id IS NULL OR campaign_id IN (SELECT campaign_id FROM campaigns WHERE status='running')
                  OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))""", (time.time(),))
-        enqueue_cells(store)
+        with store.admission() as batch:
+            enqueue_cells(batch)
         ready = store.rows("""SELECT jobs.* FROM jobs LEFT JOIN campaigns USING(campaign_id)
             WHERE jobs.status IN ('recovering','queued') AND (jobs.kind IN ('smoke','single') OR campaigns.status='running'
                 OR EXISTS(SELECT 1 FROM account_state WHERE key='individual_start:'||jobs.job_id AND value_json='true'))
