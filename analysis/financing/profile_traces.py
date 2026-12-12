@@ -34,12 +34,20 @@ def worker(mode, folder, ledger_sha, report_sha, output):
         counts["passes"] += 1
         for row in original(db):
             counts["attempt_rows"] += 1
-            counts["compressed_join_bytes"] += len(row["request"]) + len(row["response"])
+            counts["receipt_read_bytes"] += len(row["response"])
             yield row
 
     def charge(event, args):
-        if event == "open" and args[0] == str(phase / "collection/ledger.sqlite"):
-            counts["digest_bytes"] += (phase / "collection/ledger.sqlite").stat().st_size
+        if event != "open" or not isinstance(args[0], str) or not str(args[1]).startswith("r"):
+            return
+        path = Path(args[0])
+        if path == phase / "collection/ledger.sqlite":
+            counts["digest_bytes"] += path.stat().st_size
+        elif path.name == "traces.zip":
+            # The first handle only syncs the just-closed ZIP. The second hashes it.
+            counts["archive_hash_bytes"] = path.stat().st_size
+        elif path.is_relative_to(prepare.ROOT) and path.is_file():
+            counts["other_repo_read_bytes"] += path.stat().st_size
 
     sys.addaudithook(charge)
 
@@ -62,6 +70,7 @@ def worker(mode, folder, ledger_sha, report_sha, output):
                 "--group", "failure_or_missing", "--group", "missing_token_counts", "--out", root)
         elapsed = time.perf_counter_ns() - start
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    measured = dict(counts)  # Exclude post-timing validation reads.
     files = [p for p in root.rglob("*") if p.is_file()]
     if mode == "individual":
         actual = {p.relative_to(root).as_posix(): prepare.checksum(p) for p in files}
@@ -72,7 +81,7 @@ def worker(mode, folder, ledger_sha, report_sha, output):
             actual = {str(t["slot"]) + "/" + k.removeprefix(t["directory"]): prepare.digest(z.read(k))
                       for t in traces for k in z.namelist() if k.startswith(t["directory"])}
     return {"mode": mode, "wall_ns": elapsed, "peak_mib": rss / (2**20 if sys.platform == "darwin" else 1024),
-            "output_bytes": sum(p.stat().st_size for p in files), "files": len(files), **counts,
+            "output_bytes": sum(p.stat().st_size for p in files), "files": len(files), **measured,
             "evidence": actual}
 
 
@@ -84,8 +93,14 @@ def main():
     sys.addaudithook(offline)
     samples = []
     with scripted_fixture() as (folder, send_mock, _):
-        ledger_sha = send_mock()["ledger_sha256"]
+        status = send_mock()
+        ledger_sha = status["ledger_sha256"]
         report_sha = report.report(folder, ledger_sha)
+        with ledger.locked(folder / "collection/ledger.sqlite", status["plan_sha256"]) as db:
+            # Outside both timers. Compare logical payloads on the same exact ledger.
+            formerly = sum(len(r[0]) for r in db.execute(
+                "SELECT body FROM attempts JOIN prompts ON prompt=sha"))
+            sizes = [len(r[0]) for r in db.execute("SELECT body FROM prompts")]
         reference = None
         for i in range(args.repeat + 1):
             for mode in (("individual", "batch") if i % 2 == 0 else ("batch", "individual")):
@@ -99,7 +114,9 @@ def main():
                     reference = evidence
                 require(reference == evidence and evidence, "Extracted source bytes differ")
                 if i:
-                    samples.append({"round": i, "identical_members": len(reference), **sample})
+                    samples.append({"round": i, "identical_members": len(reference), "unique_prompts": len(sizes),
+                                    "prompt_bytes": sum(sizes) * sample["passes"],
+                                    "prior_join_prompt_bytes": formerly * sample["passes"], **sample})
         require(prepare.checksum(folder / "collection/ledger.sqlite") == ledger_sha, "Ledger changed")
     for result in samples:
         print(json.dumps(result, separators=(",", ":")))
