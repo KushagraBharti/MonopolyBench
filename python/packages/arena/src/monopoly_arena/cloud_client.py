@@ -12,7 +12,7 @@ import uuid
 
 from monopoly_telemetry.execution_cost import call_cost, generation_id_from_response
 from monopoly_telemetry.writer_jsonl import atomic_write, decode_json
-from .budget import check_budget
+from .budget import check_worker
 from .execution_policy import OperationalPause, UNKNOWN_PER_DECISION, UNKNOWN_PER_GAME, error_pause, worker_limits
 from .job_store import JobStore, encode, read_state
 from .openrouter_client import OpenRouterClient, OpenRouterResult
@@ -34,10 +34,34 @@ class CloudClient(OpenRouterClient):
     def begin_decision(self, decision_id: str) -> None:
         self.decision_id, self.stage = decision_id, 0
 
-    def boundary(self) -> None:
-        check_budget(self.store, self.job_id, check_controls=True)
+    def boundary(self, *, settling: bool = False) -> None:
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            check_worker(self.store, db, self.job_id, settling=settling)
+        self._require_storage()
+
+    def _require_storage(self) -> None:
         if not worker_limits().has_space(self.store.root):
             raise OperationalPause("storage")
+
+    def _saved_response(self, call_id: str, state: str) -> OpenRouterResult | None:
+        path = self.directory / f"{call_id}.response.json"
+        receipt = self.directory / f"{call_id}.response.sha256"
+        if not path.exists():
+            # A receipt proves the POST returned even before the ledger update.
+            if receipt.exists() or state not in {"intent", "unknown"}:
+                raise OperationalPause("saved_response_missing_or_corrupt", f"Saved response missing for {call_id}")
+            if state == "intent":
+                self.store.execute("UPDATE calls SET state='unknown',cost_status='unknown' WHERE call_id=?", (call_id,))
+            return None
+        payload = path.read_bytes()
+        if not receipt.exists() or receipt.read_bytes() != hashlib.sha256(payload).hexdigest().encode():
+            raise OperationalPause("saved_response_missing_or_corrupt", f"Saved response hash mismatch for {call_id}")
+        result = OpenRouterResult(**decode_json(payload))
+        if state in {"intent", "unknown"}:
+            # A settled call can already include charges from the later generation lookup.
+            self._record_result(call_id, result)
+        return result
 
     async def create_chat_completion(self, **kwargs: Any) -> OpenRouterResult:
         stage = self.stage
@@ -51,53 +75,56 @@ class CloudClient(OpenRouterClient):
                 (self.job_id, self.decision_id, stage)).fetchall()
             pause = db.execute("SELECT retries_used FROM pauses WHERE job_id=?", (self.job_id,)).fetchone()
             retry_epoch = read_state(db, "resume_epoch:" + self.job_id, 0)
-        attempt_limit = 1 if pause else 3
-        outage_round = pause["retries_used"] + 1 if pause else 0
-        start_attempt = 0
+            db.commit()  # A saved response can settle a previous intent on another connection.
+            attempt_limit = 1 if pause else 3
+            outage_round = pause["retries_used"] + 1 if pause else 0
+            start_attempt = 0
 
-        def check_retry(result: OpenRouterResult, attempt: int) -> None:
-            reason = error_pause(result.status_code, result.error_type, result.response_text)
-            if reason != "provider_unavailable" or attempt + 1 >= attempt_limit:
-                raise OperationalPause(reason, result.error_type or "request failed")
+            def check_retry(result: OpenRouterResult, attempt: int) -> None:
+                reason = error_pause(result.status_code, result.error_type, result.response_text)
+                if reason != "provider_unavailable" or attempt + 1 >= attempt_limit:
+                    raise OperationalPause(reason, result.error_type or "request failed")
 
-        for call in previous:
-            intent = decode_json((self.directory / f"{call['call_id']}.intent.json").read_bytes())
-            if intent["payload_sha256"] != digest:
-                raise ValueError("Resumed resolver request differs from saved payload")
-            response_path = self.directory / f"{call['call_id']}.response.json"
-            receipt = self.directory / f"{call['call_id']}.response.sha256"
-            if response_path.exists():
-                response_bytes = response_path.read_bytes()
-                if not receipt.exists() or receipt.read_bytes() != hashlib.sha256(response_bytes).hexdigest().encode():
-                    raise OperationalPause("saved_response_missing_or_corrupt", f"Saved response hash mismatch for {call['call_id']}")
-                result = OpenRouterResult(**decode_json(response_bytes))
-                # A settled call can already include charges from the generation
-                # lookup. Replaying the original body must preserve that evidence.
-                if call["state"] in {"intent", "unknown"}:
-                    self._record_result(call["call_id"], result)
-                if result.ok or result.error_type == "invalid_json":
-                    if result.ok:
-                        validate_route(kwargs, result.response_json or {})
-                    return replace(result, call_id=call["call_id"])
+            for call in previous:
+                intent = decode_json((self.directory / f"{call['call_id']}.intent.json").read_bytes())
+                if intent["payload_sha256"] != digest:
+                    raise ValueError("Resumed resolver request differs from saved payload")
+                saved = self._saved_response(call["call_id"], call["state"])
+                if saved is None:
+                    continue
+                if saved.ok or saved.error_type == "invalid_json":
+                    if saved.ok:
+                        validate_route(kwargs, saved.response_json or {})
+                    return replace(saved, call_id=call["call_id"])
                 if intent.get("outage_round", 0) == outage_round and intent.get("retry_epoch", 0) == retry_epoch:
-                    check_retry(result, call["transport_attempt"])
+                    check_retry(saved, call["transport_attempt"])
                     start_attempt = max(start_attempt, call["transport_attempt"] + 1)
-            elif receipt.exists() or call["state"] not in {"intent", "unknown"}:
-                # A receipt proves the POST returned, even before the ledger update.
-                # Pause for reconciliation instead of authorizing a duplicate charge.
-                raise OperationalPause("saved_response_missing_or_corrupt", f"Saved response missing for {call['call_id']}")
-            elif call["state"] == "intent":
-                self.store.execute("UPDATE calls SET state='unknown',cost_status='unknown' WHERE call_id=?", (call["call_id"],))
-        unknown = self.store.rows("SELECT decision_id FROM calls WHERE job_id=? AND state='unknown'", (self.job_id,))
+            unknown = db.execute("SELECT decision_id FROM calls WHERE job_id=? AND state='unknown'", (self.job_id,)).fetchall()
         if len(unknown) > UNKNOWN_PER_GAME or sum(c["decision_id"] == self.decision_id for c in unknown) > UNKNOWN_PER_DECISION:
             raise ValueError("Interrupted-request repeat limit exceeded")
         for attempt in range(start_attempt, attempt_limit):
-            self.boundary()
+            self._require_storage()
             if os.getenv("MB_TEST_MODE") == "1":
                 self._extra_headers = {"X-MB-Mock-Decision": self.decision_id, "X-MB-Mock-Stage": str(stage), "X-MB-Mock-Attempt": str(attempt)}
             call_id = uuid.uuid4().hex
-            atomic_write(self.directory / f"{call_id}.intent.json", encode({"call_id": call_id, "decision_id": self.decision_id, "resolver_stage": stage, "transport_attempt": attempt, "outage_round": outage_round, "retry_epoch": retry_epoch, "payload": kwargs, "payload_raw": raw, "payload_sha256": digest, "after_interruption": bool(unknown)}).encode())
-            self.store.execute("INSERT INTO calls(call_id,job_id,decision_id,resolver_stage,transport_attempt,state,cost_status,created_at) VALUES(?,?,?,?,?,'intent','unknown',?)", (call_id, self.job_id, self.decision_id, stage, attempt, time.time()))
+            intent = encode({
+                "call_id": call_id, "decision_id": self.decision_id, "resolver_stage": stage,
+                "transport_attempt": attempt, "outage_round": outage_round, "retry_epoch": retry_epoch,
+                "payload": kwargs, "payload_raw": raw, "payload_sha256": digest, "after_interruption": bool(unknown),
+            }).encode()
+            # Persist the request before admission. Never hold up other workers on the file sync.
+            path = self.directory / f"{call_id}.intent.json"
+            atomic_write(path, intent)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    check_worker(self.store, db, self.job_id)
+                except (OperationalPause, ValueError):
+                    path.unlink()
+                    raise
+                db.execute("""INSERT INTO calls(call_id,job_id,decision_id,resolver_stage,transport_attempt,
+                    state,cost_status,created_at) VALUES(?,?,?,?,?,'intent','unknown',?)""",
+                    (call_id, self.job_id, self.decision_id, stage, attempt, time.time()))
             try:
                 result = await asyncio.wait_for(super().create_chat_completion(**kwargs), worker_limits().request_deadline)
             except asyncio.TimeoutError:

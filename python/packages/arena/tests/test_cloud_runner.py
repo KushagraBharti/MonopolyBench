@@ -4,6 +4,7 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
+import re
 
 import httpx
 import pytest
@@ -20,14 +21,17 @@ from monopoly_telemetry.export import unpack_verified
 from monopoly_telemetry.writer_jsonl import atomic_write, read_jsonl_strict
 
 
-def setup_job(tmp_path, monkeypatch, run_id="cloud-test"):
+def setup_job(tmp_path, monkeypatch, run_id="cloud-test", *, budget=None):
     monkeypatch.setenv("MB_DISK_RESERVE_GB", "0")
     identity = {"git_sha": "test", "image_digest": "test"}
     identity_file = tmp_path / "build.json"
     identity_file.write_text(json.dumps(identity))
     monkeypatch.setenv("MB_BUILD_INFO", str(identity_file))
     store = JobStore(tmp_path / "data")
-    job = store.create_job(run_config(7, run_id, max_turns=5), kind="smoke", key=run_id)
+    config = run_config(7, run_id, max_turns=5)
+    if budget is not None:
+        config["cost_budget"] = budget
+    job = store.create_job(config, kind="smoke", key=run_id)
     return store, job, store.claim(job["job_id"])
 
 
@@ -607,7 +611,11 @@ def test_production_shaped_preflight_against_mock(tmp_path, monkeypatch, mock_ga
 
 
 def test_saved_answers_survive_restarts_during_both_attempts(tmp_path, monkeypatch, local_history):
-    store, job, execution = setup_job(tmp_path, monkeypatch)
+    from monopoly_arena.budget import budget_status
+
+    # Two scripted attempts per move. The last response consumes the remaining budget.
+    expected = 2 * len(local_history[Path("actions.jsonl")].splitlines())
+    store, job, execution = setup_job(tmp_path, monkeypatch, budget=expected * 0.001)
     requests = []
     gateway = mock_transport()
 
@@ -627,6 +635,8 @@ def test_saved_answers_survive_restarts_during_both_attempts(tmp_path, monkeypat
             interrupted.append(call_id)
             raise RuntimeError("response saved before crash")
         record(self, call_id, result)
+        if len(requests) == expected:
+            raise RuntimeError("paid before action commit")
 
     monkeypatch.setattr(CloudClient, "_record_result", crash)
     for _ in range(2):
@@ -638,9 +648,13 @@ def test_saved_answers_survive_restarts_during_both_attempts(tmp_path, monkeypat
     assert [row["resolver_stage"] for row in saved] == [0, 1]
     assert saved[0]["decision_id"] == saved[1]["decision_id"]
 
-    asyncio.run(play(store, job["job_id"], execution))
+    with pytest.raises(RuntimeError, match="paid before action commit"):
+        asyncio.run(play(store, job["job_id"], execution))
+    assert budget_status(store, job["job_id"])["reason"] == "budget"
+    store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (job["job_id"],))
+    asyncio.run(play(store, job["job_id"], store.claim(job["job_id"])))
     assert store.job(job["job_id"])["status"] == "finalizing"
-    assert len(requests) == len(set(requests))
+    assert len(requests) == len(set(requests)) == expected
     run = store.root / "runs" / job["run_id"]
     starts = [row["decision_id"] for row in read_jsonl_strict(run / "decisions.jsonl") if row["phase"] == "decision_started"]
     assert starts == [row["decision_id"] for row in read_jsonl_strict(run / "actions.jsonl")]
@@ -880,8 +894,12 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
             assert row["cost"] == ""
         else:
             assert float(row["cost"]) == 1.25
-    reports = [path.read_text() for path in (export / "analysis/reports").glob("*.md")]
-    assert "unknown ($" in next(text for text in reports if "## Model Usage" in text)
+    report = (export / "analysis/reports/analysis_report.md").read_text()
+    partial = re.findall(r"unknown \(\$([\d.]+) known, (\d+)", report)
+    assert sorted((float(cost), int(count)) for cost, count in partial) == sorted(
+        (float(row["known_cost_subtotal"]), int(row["missing_cost_calls"]))
+        for row in models if 0 < int(row["missing_cost_calls"]) < int(row["calls"])
+    )
 
 
 def test_no_progress_guard_survives_worker_restart(tmp_path, monkeypatch):
