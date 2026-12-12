@@ -46,7 +46,9 @@ export function Shell({ children, section }: { children: ReactNode; section?: Se
 
 /** An older server ignores view=cards. Reload its matching UI before showing data. */
 export function WorkspaceChanged() {
-  return <Shell><p role="alert">The workspace version changed. <a href={window.location.href}>Reload this page</a> to continue.</p></Shell>
+  return <Shell><p role="alert">The workspace version changed.</p>
+    <button type="button" className="cb-btn cb-btn-primary" onClick={() => window.location.reload()}>Reload this page</button>
+  </Shell>
 }
 
 export function StatusPill({ label, tone }: { label: string; tone: Tone }) {
