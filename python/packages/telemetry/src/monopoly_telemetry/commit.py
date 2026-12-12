@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .run_files import RunFiles, evidence_paths
-from .writer_jsonl import append_jsonl
+from .writer_jsonl import append_jsonl, read_jsonl_strict
 
 
 def write_commit(files: RunFiles, action: dict[str, Any], decision: dict[str, Any],
@@ -22,14 +22,6 @@ def write_commit(files: RunFiles, action: dict[str, Any], decision: dict[str, An
 
 def repair_committed_tails(files: RunFiles) -> None:
     """Only restore bytes represented by complete commits; reject contradictions."""
-    def read(path: Path) -> list[dict[str, Any]]:
-        if not path.exists():
-            return []
-        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if not all(isinstance(record, dict) for record in records):
-            raise ValueError("Non-object record in canonical journal")
-        return records
-
     try:
         commits = [json.loads(path.read_text(encoding="utf-8"))
                    for path in evidence_paths(files.run_dir / "commits")]
@@ -41,7 +33,7 @@ def repair_committed_tails(files: RunFiles) -> None:
         )
         repairs: list[tuple[Path, dict[str, Any]]] = []
         for path, expected, key in expected_by_path:
-            rows = read(path)
+            rows = read_jsonl_strict(path)
             if path == files.decisions_path:
                 rows = [row for row in rows if row.get("phase") == "decision_resolved"]
             indexed = {row[key]: row for row in rows}

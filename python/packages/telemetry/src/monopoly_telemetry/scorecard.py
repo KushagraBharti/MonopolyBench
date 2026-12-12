@@ -5,7 +5,7 @@ from typing import Any
 
 from .board import load_board_spec
 from .run_files import RunFiles, read_json_object
-from .writer_jsonl import read_jsonl_lenient, write_jsonl
+from .writer_jsonl import read_jsonl_strict, write_jsonl
 
 
 SCORECARD_VERSION = "scorecard_v3"
@@ -13,9 +13,9 @@ DEFAULT_STARTING_CASH = 1500
 
 
 def build_scorecard(run_files: RunFiles) -> dict[str, Any]:
-    events = read_jsonl_lenient(run_files.events_path)
-    decisions = read_jsonl_lenient(run_files.decisions_path)
-    actions = read_jsonl_lenient(run_files.actions_path)
+    events = read_jsonl_strict(run_files.events_path)
+    decisions = read_jsonl_strict(run_files.decisions_path)
+    actions = read_jsonl_strict(run_files.actions_path)
     summary = read_json_object(run_files.summary_path)
     usage = read_json_object(run_files.usage_path)
     players_payload = read_json_object(run_files.players_path)

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .run_files import RunFiles
-from .writer_jsonl import read_jsonl_lenient, write_jsonl
+from .writer_jsonl import read_jsonl_strict, write_jsonl
 
 
 EXPERIMENT_MANIFEST_VERSION = "experiment_manifest_v1"
@@ -224,7 +224,7 @@ def _collect_usage_rows(entries: list[dict[str, Any]], filename: str) -> list[di
     for entry in entries:
         run_dir = Path(str(entry.get("run_dir") or ""))
         run_id = str(entry.get("run_id") or "")
-        for row in read_jsonl_lenient(run_dir / filename):
+        for row in read_jsonl_strict(run_dir / filename):
             item = _with_usage_aliases(dict(row))
             item["batch_run_id"] = run_id
             item["batch_run_index"] = entry.get("run_index")

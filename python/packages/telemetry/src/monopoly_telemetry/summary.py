@@ -5,16 +5,16 @@ from typing import Any
 from .board import load_board_spec, normalize_space_key
 from .run_files import RunFiles, read_json_object
 from .usage import _usage_for_decisions
-from .writer_jsonl import read_jsonl_lenient
+from .writer_jsonl import read_jsonl_strict
 
 
 DEFAULT_STARTING_CASH = 1500
 
 
 def build_summary(run_files: RunFiles) -> dict[str, Any]:
-    events = read_jsonl_lenient(run_files.events_path)
-    decisions = read_jsonl_lenient(run_files.decisions_path)
-    actions = read_jsonl_lenient(run_files.actions_path)
+    events = read_jsonl_strict(run_files.events_path)
+    decisions = read_jsonl_strict(run_files.decisions_path)
+    actions = read_jsonl_strict(run_files.actions_path)
     players_payload = read_json_object(run_files.players_path)
     board_spec = load_board_spec()
     summary = _build_summary_from_logs(

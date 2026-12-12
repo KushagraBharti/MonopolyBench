@@ -5,7 +5,7 @@ import math
 from typing import Any
 
 from .run_files import RunFiles, evidence_paths
-from .writer_jsonl import read_jsonl_lenient, write_jsonl
+from .writer_jsonl import read_jsonl_strict, write_jsonl
 
 
 USAGE_ACCOUNTING_VERSION = "usage_accounting_v3"
@@ -23,7 +23,7 @@ def _usage_for_decisions(
 
 
 def build_usage_report(run_files: RunFiles, *, byok_aware: bool = False) -> dict[str, Any]:
-    report, _, _ = _usage_for_decisions(run_files, read_jsonl_lenient(run_files.decisions_path))
+    report, _, _ = _usage_for_decisions(run_files, read_jsonl_strict(run_files.decisions_path))
     if byok_aware:
         # Usage v2 already adds BYOK upstream inference cost and keeps unknown cost null.
         report["source"] = "openrouter_and_byok_actuals"
@@ -32,7 +32,7 @@ def build_usage_report(run_files: RunFiles, *, byok_aware: bool = False) -> dict
 
 def write_usage_artifacts(run_files: RunFiles) -> dict[str, Any]:
     report, attempt_rows, decision_rows = _usage_for_decisions(
-        run_files, read_jsonl_lenient(run_files.decisions_path)
+        run_files, read_jsonl_strict(run_files.decisions_path)
     )
     write_jsonl(run_files.usage_attempts_path, attempt_rows)
     write_jsonl(run_files.usage_decisions_path, decision_rows)

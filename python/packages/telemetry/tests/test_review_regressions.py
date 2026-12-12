@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from monopoly_telemetry import init_run_files
+from monopoly_telemetry import build_summary, build_usage_report, init_run_files, write_usage_artifacts
 from monopoly_telemetry.commit import repair_committed_tails, write_commit
 from monopoly_telemetry.scorecard import _rank_players
 from monopoly_telemetry.usage import _decision_usage_rows, _aggregate_usage, _cost_report
@@ -31,6 +31,34 @@ def test_conflicting_later_commit_leaves_all_journals_unchanged(tmp_path):
     with pytest.raises(ValueError, match="Conflicting"):
         repair_committed_tails(files)
     assert {path: path.read_bytes() if path.exists() else None for path in paths} == before
+
+
+def test_unterminated_parseable_record_cannot_absorb_recovered_rows(tmp_path):
+    files = init_run_files(tmp_path, "unterminated")
+    for index in (1, 2):
+        write_commit(files, {"decision_id": f"d{index}"},
+                     {"decision_id": f"d{index}", "phase": "decision_resolved"},
+                     [{"seq": index, "type": "EXPECTED"}])
+    first = b'{"seq":1,"type":"EXPECTED"}'
+    files.events_path.write_bytes(first)
+    with pytest.raises(ValueError, match="incomplete trailing record"):
+        repair_committed_tails(files)
+    assert files.events_path.read_bytes() == first
+    assert not files.actions_path.exists() and not files.decisions_path.exists()
+
+
+def test_damaged_decisions_cannot_publish_a_partial_bill(tmp_path):
+    files = init_run_files(tmp_path, "malformed")
+    files.write_decision({"phase": "decision_resolved", "decision_id": "d",
+                          "attempts": [{"raw_response": {"usage": {"cost": 2.5}}}]})
+    files.write_json_artifact(files.usage_path, {"prior": True})
+    with files.decisions_path.open("ab") as handle:
+        handle.write(b'{broken}\n')
+    for read in (build_summary, build_usage_report, write_usage_artifacts):
+        with pytest.raises(ValueError, match="decisions.jsonl:2"):
+            read(files)
+    assert json.loads(files.usage_path.read_bytes()) == {"prior": True}
+    assert not files.usage_attempts_path.exists()
 
 
 @pytest.mark.parametrize("journal", ["actions", "decisions"])
