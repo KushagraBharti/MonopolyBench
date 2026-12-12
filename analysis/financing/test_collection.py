@@ -232,6 +232,7 @@ class Collection(unittest.TestCase):
             alignment = r["assigned_minus_swapped"]
             self.assertEqual((alignment["assigned"], alignment["swapped"], alignment["scheduled"]), (4, 0, 8))
             self.assertEqual(alignment["difference_pp"], 50)
+            self.assertEqual(alignment["four_by_alternate"]["counts"], [[0, 0, 0], [0, 0, 4], [0, 0, 0]])
             self.assertEqual(alignment["missing_bounds_pp"], [50, 50])
             self.assertEqual(r["arms"]["blocked"]["lost_by_step"], {})
             self.assertEqual(r["arms"]["four"]["lost_by_reason"], {"no_remaining_bundle": 4})
@@ -275,6 +276,7 @@ class Collection(unittest.TestCase):
             counterexample = aggregate(blind, design["cases"])
             self.assertEqual(counterexample["alternate_minus_four"]["difference_pp"], 100)
             self.assertEqual(counterexample["assigned_minus_swapped"]["difference_pp"], 0)
+            self.assertEqual(counterexample["assigned_minus_swapped"]["four_by_alternate"]["counts"][0][2], 4)
             self.assertEqual(counterexample["alternate_minus_four"]["both"], 0)
             blind[rows.index(failed)]["swapped_success"] = False
             with self.assertRaisesRegex(ValueError, "sibling"):

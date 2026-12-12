@@ -10,7 +10,7 @@ import zipfile
 
 PORTFOLIOS = {"pilot": 4, "confirm": 128}
 BOARD_HASH = "fc30829e23b8dc9df27235d967afc7f4861f4e116fb3cde576e29e8a178ab774"
-RULES = {"first", "greedy", "forward", "two", "three", "either", "fallback", "exact",
+RULES = {"first", "greedy", "forward", "two", "three", "either", "fallback", "exact", "ascending",
          "dual_three", "dual_greedy", "pivot", "grouped_three", "pair_index", "blind_odd", "blind_four"}
 HISTORY_HASH = "7d12713393137ae9051b2dcc9129756d959c2776bf37c7727b2bb95666ce9149"
 BILLS = {200, 225, 250, 300, 330, 400, 450, 500, 550, 600, 625, 700, 750, 800, 900, 925, 950, 1000}
@@ -122,7 +122,7 @@ def replay(c, arm, actions, wins):
 
 def validate_design(meta, board):
     cases = meta["cases"]
-    check(meta["schema"] == "financing-review/v3" and len(cases) == PORTFOLIOS[meta["phase"]], "Wrong design")
+    check(meta["schema"] == "financing-review/v4" and len(cases) == PORTFOLIOS[meta["phase"]], "Wrong design")
     history = meta["historical"]
     check(sha256("".join(k + "\n" for k in history).encode()).hexdigest() == HISTORY_HASH, "Wrong prior list")
     ancestors = meta["excluded"]
@@ -212,12 +212,14 @@ def summarize(panel, n, repeats, inference):
     check(panel.keys() == set(product(range(n), ARMS, ORDERS, repeats)), "Incomplete denominator")
     totals = dict.fromkeys(("both", "alternate_only", "four_only", "neither"), 0)
     pairs, outcomes, portfolio = [], [], []
+    table = [[0] * 3 for _ in range(3)]
     for i in range(n):
         a, b = (all(panel[i, arm, o, r][0] for o in ORDERS for r in repeats) for arm in ("alternate", "four"))
         totals["both" if a and b else "alternate_only" if a else "four_only" if b else "neither"] += 1
         score = 0
         for o, r in product(ORDERS, repeats):
             focal = [panel[i, arm, o, r][1] for arm in FOCAL]
+            table[focal[0][0] + 1][focal[1][0] + 1] += 1
             value = sum(s[0] for s in focal)
             score += value
             pairs.append(value)
@@ -227,6 +229,7 @@ def summarize(panel, n, repeats, inference):
     u, low, high, unknown = zip(*outcomes, strict=True)
     count = len(u)
     target = {"scheduled": count, "assigned": u.count(1), "swapped": u.count(-1), "missing": sum(unknown),
+              "four_by_alternate": {"axis": ["swapped", "neither", "assigned"], "counts": table},
               "difference_pp": 100 * sum(u) / count, "portfolio_score_pp": portfolio,
               "missing_bounds_pp": [100 * sum(bound) / count for bound in (low, high)]}
     if inference:
@@ -290,6 +293,10 @@ def verify(path):
     counts = {actor: summarize(panel, len(cases), (1, 2) if actor in models else (0,), inference and actor == meta["primary"])
               for actor, panel in grades.items()}
     check(counts == meta["counts"], "Incorrect paired or swapped contrast")
+    for name in {"first", "ascending"} & RULES:
+        score = counts[name]["assigned_minus_swapped"]
+        check(not score["four_by_alternate"]["counts"][2][2] and not score["swapped"],
+              "Fixed priority cannot make both assigned payments or mortgage the protected deed")
     return counts
 
 
