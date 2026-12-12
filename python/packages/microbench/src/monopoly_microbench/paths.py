@@ -2,14 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-
-
-def repo_root() -> Path:
-    current = Path(__file__).resolve()
-    for parent in current.parents:
-        if (parent / "AGENTS.md").exists() and (parent / "contracts").exists():
-            return parent
-    return Path.cwd()
+from monopoly_arena.paths import resolve_repo_root as repo_root
 
 
 def contracts_micro_dir() -> Path:

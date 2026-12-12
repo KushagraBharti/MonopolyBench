@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 from typing import Any
+import pytest
 
 from monopoly_arena import OpenRouterResult, build_single_player_config
 from monopoly_arena.fixture_validation import validate_fixture_action
@@ -91,6 +92,27 @@ def test_catalog_validates_full_micro_v1() -> None:
     assert result["scenario_count"] >= 130
     suite = get_suite("micro-v1")
     assert len(suite["scenario_ids"]) == 130
+
+
+def test_scenario_reads_are_isolated_and_revalidate_edited_files(tmp_path, monkeypatch):
+    from monopoly_microbench import catalog
+
+    scenario_id = "buy-or-auction-vermont-light-blue-tempo-01"
+    source = catalog.load_scenario(scenario_id)
+    path = tmp_path / "renamed.json"
+    path.write_text(json.dumps(source))
+    monkeypatch.setattr(catalog, "scenarios_dir", lambda: tmp_path)
+    catalog.load_scenario(scenario_id)["decision_point"]["state"].clear()
+    assert catalog.load_scenario(scenario_id) == source
+    duplicate = tmp_path / "other.json"
+    duplicate.write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="Duplicate micro scenario"):
+        catalog.load_scenario(scenario_id)
+    duplicate.unlink()
+    source["focal_player_id"] = "wrong-player"
+    path.write_text(json.dumps(source))
+    with pytest.raises(ValueError, match="focal_player_id"):
+        catalog.load_scenario(scenario_id)
 
 
 def test_reference_actions_score_preferred() -> None:

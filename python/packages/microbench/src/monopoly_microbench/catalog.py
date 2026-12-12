@@ -35,11 +35,27 @@ def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+@lru_cache(maxsize=256)
+def _validated_identity(source: bytes) -> tuple[str, str]:
+    # Cache validation by exact contents, never by filename or mutable fixture.
+    scenario = json.loads(source)
+    validate_scenario(scenario)
+    return scenario["scenario_id"], scenario["category"]
+
+
+def _scenario_sources() -> dict[str, bytes]:
+    sources = {}
+    for path in sorted(scenarios_dir().glob("*.json")):
+        source = path.read_bytes()
+        scenario_id, _ = _validated_identity(source)
+        if scenario_id in sources:
+            raise ValueError(f"Duplicate micro scenario id '{scenario_id}'.")
+        sources[scenario_id] = source
+    return sources
+
+
 def list_scenarios() -> list[dict[str, Any]]:
-    scenarios = [_load_json(path) for path in sorted(scenarios_dir().glob("*.json"))]
-    for scenario in scenarios:
-        validate_scenario(scenario)
-    return scenarios
+    return [json.loads(source) for source in _scenario_sources().values()]
 
 
 def list_scenario_summaries(*, suite_id: str | None = None) -> list[dict[str, Any]]:
@@ -68,10 +84,10 @@ def list_scenario_summaries(*, suite_id: str | None = None) -> list[dict[str, An
 
 
 def load_scenario(scenario_id: str) -> dict[str, Any]:
-    for scenario in list_scenarios():
-        if scenario["scenario_id"] == scenario_id:
-            return scenario
-    raise FileNotFoundError(f"Unknown micro scenario '{scenario_id}'.")
+    source = _scenario_sources().get(scenario_id)
+    if source is None:
+        raise FileNotFoundError(f"Unknown micro scenario '{scenario_id}'.")
+    return json.loads(source)
 
 
 def list_suites() -> list[dict[str, Any]]:
@@ -127,11 +143,11 @@ def validate_suite(payload: dict[str, Any]) -> None:
     scenario_ids = payload["scenario_ids"]
     if len(set(scenario_ids)) != len(scenario_ids):
         raise ValueError(f"{payload['suite_id']}: duplicate scenario ids.")
-    scenarios = {scenario["scenario_id"]: scenario for scenario in list_scenarios()}
+    scenarios = _scenario_sources()
     missing = [scenario_id for scenario_id in scenario_ids if scenario_id not in scenarios]
     if missing:
         raise ValueError(f"{payload['suite_id']}: missing scenarios: {missing[:5]}")
-    counts = Counter(scenarios[scenario_id]["category"] for scenario_id in scenario_ids)
+    counts = Counter(_validated_identity(scenarios[scenario_id])[1] for scenario_id in scenario_ids)
     for category, meta in payload["categories"].items():
         target = int(meta["target_count"])
         if counts[category] != target:
@@ -141,7 +157,7 @@ def validate_suite(payload: dict[str, Any]) -> None:
 
 
 def validate_all() -> dict[str, Any]:
-    scenarios = list_scenarios()
+    scenarios = _scenario_sources()
     suites = list_suites()
     return {"scenario_count": len(scenarios), "suite_count": len(suites)}
 
