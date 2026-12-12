@@ -92,7 +92,7 @@ def evaluate(checkout, cases):
     from monopoly_engine.board import SPACE_KEY_BY_INDEX
 
     totals = Counter()
-    for c in cases:
+    for index, c in enumerate(cases):
         engine, _ = open_debt(c)
         engine_command(engine, "mortgage:" + c["common_pledge"])
         initial = start(c)
@@ -109,7 +109,7 @@ def evaluate(checkout, cases):
             check(decision["decision_type"] == "LIQUIDATION_DECISION", "Missing active decision")
             expected_menu = set(available(c, reference))
             actual_menu = engine_menu(decision)
-            check(actual_menu == expected_menu, f"Menu differs in {c['id']}")
+            check(actual_menu == expected_menu, f"Menu differs in {c.get('id', index)}")
             totals["distinct_nonterminal_states"] += 1
             for action in sorted(actual_menu):
                 actual = deepcopy(e)

@@ -25,12 +25,16 @@ def certify(case, stratum):
     """Fail closed if a relaxed criterion, wrong board or swapped label gets through."""
     alternate, house = stratum
     board = {d["key"]: d for d in make_deeds(json.loads(BOARD.read_bytes()))}
+    if any(type(case[field]) is not int for field in ("bill", "entry_cash", "cap")):
+        raise ValueError("Monetary fields require whole dollars")
     pool = {d["key"]: d for d in case["deeds"]}
     prior, targets = case["common_pledge"], case["targets"]
     if len(case["deeds"]) != 10 or len(pool) != 10 or prior not in pool:
         raise ValueError("Invalid holdings")
     for k, d in pool.items():
-        if k not in board or d["houses"] not in (0, 1) or dict(d, houses=0) != board[k]:
+        if (k not in board or type(d["houses"]) is not int or d["houses"] not in (0, 1)
+                or type(d["principal"]) is not int or type(d["house_sale_value"]) is not int
+                or dict(d, houses=0) != board[k]):
             raise ValueError("Deed differs from board")
     if case["bill"] not in BILLS or not 0 <= case["entry_cash"] <= 160:
         raise ValueError("Invalid obligation")
