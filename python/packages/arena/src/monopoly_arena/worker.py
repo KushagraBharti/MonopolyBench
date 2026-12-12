@@ -50,8 +50,7 @@ def make_runner(store: JobStore, job: dict, client: CloudClient, files: Any, *, 
                      run_files=files, max_turns=config["max_turns"], event_delay_s=0,
                      max_trade_exchanges=20, max_auction_actions=200,
                      resume_actions=read_jsonl_strict(files.actions_path) if recover else None,
-                     resume_events=read_jsonl_strict(files.events_path) if recover else None,
-                     resume_at_boundary=True)
+                     resume_events=read_jsonl_strict(files.events_path) if recover else None)
 
 
 async def play(store: JobStore, job_id: str, execution_id: str) -> None:

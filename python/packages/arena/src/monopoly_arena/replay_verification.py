@@ -227,8 +227,6 @@ def _verify_rows(
         return _failed_reports(context, str(exc))
     if not original_events or original_events[-1].get("type") != "GAME_ENDED":
         return _failed_reports(context, "Missing terminal GAME_ENDED event")
-    if not actions and operator_stop is None:
-        return _failed_reports(context, "actions.jsonl is empty or missing")
     if not isinstance(run_config.get("seed"), int):
         return _failed_reports(context, "run_config.json missing integer seed")
     if not players:

@@ -106,6 +106,8 @@ class RunManager:
             # last game on screen. From task creation onward the runner owns close.
             snapshot = runner.get_snapshot()
             if plan:
+                if not plan.events and not files.snapshot_exists(snapshot):
+                    raise ValueError("Missing or conflicting initial checkpoint.")
                 plan.apply()
             if not files.snapshot_exists(snapshot):
                 files.write_snapshot(snapshot)
@@ -311,7 +313,13 @@ def _prepare(
 
     plan = prepare_recovery(files, observe)
     if not plan.events:
-        raise ValueError("Interrupted run has no recorded events.")
+        # Pricing awaits the network after the initial checkpoint. Never restart
+        # a game with missing history if there is evidence of later work.
+        initial = {"run_config.json", "recovery_prompts.json", "players.json", "seat_assignment.json",
+                   "state", "pricing_snapshot.json", "launch_pricing_snapshot.json"}
+        if (any(path.name not in initial for path in files.run_dir.iterdir())
+                or any(path.name != "turn_0000.json" for path in files.snapshots_dir.glob("*"))):
+            raise ValueError("Interrupted run has no recorded events but contains later artifacts.")
     players = []
     for entry in entries:
         pid = entry["player_id"]

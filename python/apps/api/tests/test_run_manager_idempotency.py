@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from monopoly_api import main
 from monopoly_api.run_manager import RunManager
 from monopoly_arena import OpenRouterResult
+from monopoly_arena.replay_verification import completed_run_exists
 from monopoly_arena.treatment import treatment_fingerprint
 from monopoly_engine.replay import load_jsonl
 from monopoly_telemetry import init_run_files
@@ -48,6 +49,38 @@ def test_start_twice_and_stop_before_first_tick_preserves_one_replayable_game(tm
         with pytest.raises(ValueError, match="operator-stopped"):
             await manager.recover_run(run_id)
         assert files.events_path.read_bytes() == before
+    asyncio.run(play())
+
+
+def test_interrupted_pricing_can_recover_a_game_that_never_requests_a_decision(tmp_path):
+    async def play():
+        pricing = asyncio.Event()
+
+        class SlowPricing(Client):
+            async def get_models(self):
+                pricing.set()
+                await asyncio.Event().wait()
+
+        manager = RunManager(tmp_path, openrouter_factory=SlowPricing)
+        run_id = await manager.start_run(32, roster(), max_turns=1)
+        await asyncio.wait_for(pricing.wait(), 2)
+        manager._runner_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await manager._runner_task
+
+        client = Client()
+        manager = RunManager(tmp_path, openrouter_factory=lambda: client)
+        files = init_run_files(tmp_path, run_id)
+        late = files.run_dir / "calls"
+        late.mkdir()
+        with pytest.raises(ValueError, match="later artifacts"):
+            await manager.recover_run(run_id)
+        late.rmdir()
+        await manager.recover_run(run_id)
+        await manager._runner_task
+        assert completed_run_exists(files.run_dir)
+        assert not client.calls and not load_jsonl(files.actions_path)
+        assert load_jsonl(files.events_path)[-1]["payload"]["reason"] == "TURN_LIMIT"
     asyncio.run(play())
 
 
