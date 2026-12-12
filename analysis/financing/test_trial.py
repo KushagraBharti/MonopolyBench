@@ -1,0 +1,104 @@
+"""Offline contract checks on hand-worked examples excluded from future draws."""
+from contextlib import contextmanager
+from copy import deepcopy
+from itertools import product
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from analysis.financing import study
+from analysis.financing.portfolios import BOARD, make_deeds
+from analysis.financing.trial import design, prepare
+from analysis.financing.trial.exclusions import EXAMPLES
+from analysis.financing.trial.game import Position
+from analysis.financing.trial.oracle import certify
+
+
+def example(alt=3, house=False):
+    # 150 + 150 equals 100 + 100 + 100. Both routes need 80 (and, for 5, 130).
+    keys = EXAMPLES[int(alt == 5)].split()
+    board = {d["key"]: d for d in make_deeds(json.loads(BOARD.read_bytes()))}
+    a, b = ("PACIFIC_AVENUE", "READING_RAILROAD")
+    targets = {"four": a if alt == 3 else b, "alternate": b if alt == 3 else a,
+               "either": "STATES_AVENUE", "blocked": "VIRGINIA_AVENUE"}
+    return {"entry_cash": (122 if alt == 3 else 92) - 50 * house,
+            "bill": 700 if alt == 3 else 800, "cap": 383 if alt == 3 else 513,
+            "common_pledge": "BOARDWALK", "targets": targets,
+            "deeds": [dict(board[k], houses=int(house and k == "ST_CHARLES_PLACE")) for k in keys]}
+
+
+@contextmanager
+def fixture_folder():
+    """Only this fixture may bypass the holdout list. No seed or portfolio draw."""
+    Path("output").mkdir(exist_ok=True)
+    with (tempfile.TemporaryDirectory(dir=Path("output")) as tmp,
+          patch.dict(design.PHASES, pilot=1),
+          patch.object(prepare.secrets, "token_hex", return_value="0" * 64),
+          patch.object(prepare, "draw", return_value=[example()]),
+          patch.object(prepare, "prior_holdings", return_value=set())):
+        root = Path(tmp)
+        yield root / "pilot", prepare.prepare(root, "pilot")
+
+
+def fixture_position(case, arm, order="original"):
+    item = design.display(case, {"arm": arm, "order": order})
+    return Position(item, "unit")
+
+
+class Trial(unittest.TestCase):
+    def test_protection_changes_only_one_field_and_forces_the_intended_payment(self):
+        for alt, house in design.STRATA:
+            with self.subTest(alternate=alt, house=house):
+                case = example(alt, house)
+                bundles = certify(case, (alt, house))
+                self.assertEqual(sorted(map(len, bundles)), sorted([alt, 4]))
+                original = fixture_position(case, "four").view()
+                for arm in design.ARMS:
+                    view = fixture_position(case, arm).view()
+                    self.assertEqual(view, dict(original, keep_unmortgaged=case["targets"][arm]))
+                with self.assertRaisesRegex(ValueError, "Incorrect contrast"):
+                    bad = deepcopy(case)
+                    bad["targets"]["four"], bad["targets"]["alternate"] = (
+                        bad["targets"]["alternate"], bad["targets"]["four"])
+                    certify(bad, (alt, house))
+
+        case = example(3, True)
+        game = fixture_position(case, "four", "reversed")
+        with self.assertRaisesRegex(ValueError, "absent"):
+            game.apply("mortgage:VIRGINIA_AVENUE")
+        for action in ("mortgage:SHORT_LINE", "sell_house:ST_CHARLES_PLACE", "mortgage:VIRGINIA_AVENUE",
+                       "mortgage:READING_RAILROAD", "mortgage:PENNSYLVANIA_RAILROAD"):
+            game.apply(action)
+        self.assertEqual((game.state["cash"], game.state["additional_principal"]), (2, 380))
+        self.assertTrue(study.grade(game.case, game.target, game.state)["success"])
+        # Engine-legal and paid, with the right protected deed, but $37 over cap.
+        other = fixture_position(example(), "four")
+        for deed in ("ILLINOIS_AVENUE", "SHORT_LINE", "READING_RAILROAD", "PENNSYLVANIA_RAILROAD"):
+            other.apply("mortgage:" + deed)
+        grade = study.grade(other.case, other.target, other.state)
+        self.assertTrue(grade["paid"] and grade["protected"])
+        self.assertFalse(grade["within_cap"] or grade["success"])
+
+    def test_frozen_split_rejects_seen_amounts_and_altered_repeats(self):
+        case = example()
+        with self.assertRaisesRegex(ValueError, "Contaminated"):
+            prepare.checked_keys([dict(case, deeds=case["deeds"][::-1])], [])
+        # Both hand examples are reserved. An identity change cannot evade a pool exclusion.
+        renamed = deepcopy(case)
+        renamed["deeds"][2]["key"] = "B_O_RAILROAD"
+        with self.assertRaisesRegex(ValueError, "Contaminated"):
+            prepare.checked_keys([renamed], [])
+        with fixture_folder() as (folder, digest):
+            data, verified = prepare.verify(folder)
+            self.assertEqual(digest, verified)
+            rows = data["schedule"]
+            self.assertCountEqual([(r["arm"], r["order"], r["repeat"]) for r in rows],
+                                  product(design.ARMS, design.ORDERS, design.REPEATS))
+            with self.assertRaises(FileExistsError):
+                prepare.publish(folder / "design.json", {})
+            rows.pop()
+            (folder / "design.json").write_bytes(prepare.encode(data) + b"\n")
+            with self.assertRaisesRegex(ValueError, "schedule"):
+                prepare.verify(folder)

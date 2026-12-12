@@ -2,6 +2,18 @@
 
 **No.** A borrower needing four of five deeds can select just one to leave out. Counting moves cannot distinguish that calculation from a longer plan. The [paper addendum](../../paper/financing.pdf) gives the proof and the [interactive figure](../../paper/financing.html) compares eight policies. Download and open the HTML locally.
 
+## Prospective test of changing only the protected deed
+
+The [new protocol](../../analysis/financing/trial/protocol.md) separates evidence already collected from **unrun** work. It holds the opening finances and legal menu fixed, changes which deed must be kept, and balances three versus four and five versus four mortgages. Two more instructions allow either solution or neither. No one has attempted these new items. The old portfolios below are development evidence.
+
+For an offline software check from the repository root, use the locked Python workspace. These commands create no study cases and contact no models.
+
+```sh
+(cd python && uv sync --frozen --all-packages)
+python/.venv/bin/python -B -m analysis.financing.trial.prepare plan
+MB_TEST_MODE=1 python/.venv/bin/python -B -m unittest discover -s analysis/financing -v
+```
+
 ## What changed
 
 We tested the measurement itself. A protected-deed task asks for payment, keeping a named deed clear and respecting a borrowing cap. After any required sale, test one or two deeds to pledge, then zero, one or two to omit. When neither works, declare. A complete portfolio requires both targets in both display orders. See the [local freeze](protocol.md) at `06d9d97ed`, [comparison with published work and implementations](prior_work.md), [counts and intervals](summary.json) and [profiling runs](timings.jsonl).
@@ -33,7 +45,6 @@ Use CPython 3.14.7 for the recorded hashes. The simulation uses only the standar
 ```sh
 D=$(mktemp -d)
 F=analysis/financing
-python3 -B -m unittest discover -s "$F" -v
 python3 -B "$F/run.py" --pilot "$D/pilot"
 python3 -B "$F/run.py" "$D/full"
 cmp "$D/full/summary.json" docs/review/summary.json
@@ -51,7 +62,7 @@ One row in `rows.jsonl` contains the case, both targets, every feasible subset s
 
 ## Original evidence
 
-The original paper's [six checks](../research_raw/paper_finalization_2026-11-14/integrated/README.md) regenerate the same 79 data and section files at `8591a7eb7`. Its release ZIP SHA-256 is `0ac5a332817bc5f9350282277c3c441571d8af3bed0c38a84831baec5ec77c37`. Independent joins from saved actions, decisions and events reproduced 188 debt episodes, 128 payments and 920 offers, 918 with acceptance legal. There were 101 retries among 338 liquidation decisions and zero liquidation fallbacks. These observations share twenty games across five seed blocks. We treat them as a census. The previously reported bargaining contrast was composition-sensitive. Its 30.5-point estimate fell to 16.7 [−3.8, 31.9] after excluding offers authored by Grok. The contrast is the rejection rate on opening swaps completing only the proposer’s color group minus the rate on swaps completing neither side.
+The original paper's [six checks](../research_raw/paper_finalization_2026-11-14/integrated/README.md) left all 79 data and section hashes unchanged at `8591a7eb7`. The commands write 34 of those paths, including inherited files. The other 45 remain in place. The release ZIP SHA-256 is `0ac5a332817bc5f9350282277c3c441571d8af3bed0c38a84831baec5ec77c37`. Independent joins from saved actions, decisions and events reproduced 188 debt episodes, 128 payments and 920 offers, 918 with acceptance legal. There were 101 retries among 338 liquidation decisions and zero liquidation fallbacks. These observations share twenty games across five seed blocks. We treat them as a census. The previously reported bargaining contrast was composition-sensitive. Its 30.5-point estimate fell to 16.7 [−3.8, 31.9] after excluding offers authored by Grok. The brackets give the central 95% range over all 3,125 ordered draws of the five intact seed blocks. The contrast is the rejection rate on opening swaps completing only the proposer’s color group minus the rate on swaps completing neither side.
 
 Recheck all 50,918 historical events, the 60 elimination certificates and the additional Game 7 opening search using the pinned historical engine. The original certificate starts one decision later. Of the 60 eliminations, 56 ended with an explicit declaration and four followed a final mortgage (G7 d338, G9 d194, G18 d344 and G19 d224 identify the episode starts). This split differs from the 56 upper-bound impossibilities, three positive witnesses and one hotel lock.
 

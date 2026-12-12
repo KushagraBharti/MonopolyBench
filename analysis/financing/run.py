@@ -6,9 +6,14 @@ import json
 from pathlib import Path
 import random
 
-from policies import POLICIES, choose
-from portfolios import build, exclusions, footprint
-import study
+if __package__:
+    from .policies import POLICIES, choose
+    from .portfolios import build, exclusions, footprint
+    from . import study
+else:
+    from policies import POLICIES, choose
+    from portfolios import build, exclusions, footprint
+    import study
 
 
 def bundles(case, target):
@@ -76,10 +81,19 @@ def score(case, mode="stream", trace=None):
 
 def passed(row, policy, metric="success"):
     targets = row["case"]["targets"]
-    if len(set(targets)) != 2 or set(row["audit"]) != set(targets):
+    if len(targets) != 2 or len(set(targets)) != 2 or set(row["audit"]) != set(targets):
         raise ValueError("Missing or repeated instruction")
-    return all(row["audit"][t]["displays"][order][policy][metric]
-               for t in targets for order in ("original", "reversed"))
+    cells = []
+    for t in targets:
+        displays = row["audit"][t]["displays"]
+        if displays.keys() != {"original", "reversed"}:
+            raise ValueError("Incorrect display coverage")
+        for runs in displays.values():
+            value = runs.get(policy, {}).get(metric)
+            if type(value) is not bool:
+                raise ValueError("Missing or non-boolean grade")
+            cells.append(value)
+    return all(cells)
 
 
 def validate(batch, excluded):
