@@ -14,6 +14,8 @@ Each game lives in `runs/<run_id>/`. Investigate an unexpected move in this orde
 
 Every committed JSONL record must be a complete object ending in LF. Even valid JSON without that terminator can corrupt the next append. A live reader can defer an unfinished tail. Final accounting and recovery require complete records.
 
+For each applied move, the engine request, decision start, resolution and action must agree on decision ID, actor, turn and type in recorded order. Recovery checks the proposed append against the whole sequence before writing. A missing final checkpoint can be restored from replay. If a saved ending conflicts with replay, preserve it and investigate. Rebuilding the inventory alone cannot make that run complete.
+
 | Files | What to check |
 | --- | --- |
 | `run_config.json`, `players.json`, `seat_assignment.json` | Seed, settings, treatment, participants and seat order |

@@ -14,7 +14,7 @@ from monopoly_engine import Engine, load_jsonl
 from monopoly_engine.board import SPACE_KEY_BY_INDEX
 from monopoly_engine.models import TradeBundle, TradeExchange, TradeThread
 from monopoly_telemetry import build_run_files, init_run_files
-from monopoly_telemetry.commit import repair_committed_tails
+from monopoly_telemetry.commit import prepare_recovery, repair_committed_tails
 from monopoly_telemetry.writer_jsonl import write_jsonl
 
 
@@ -83,10 +83,11 @@ def replay_logs(tmp_path, example_game):
     return files
 
 
-@pytest.mark.parametrize("field,value", [("type", []), ("payload", None), ("decision_id", [])])
+@pytest.mark.parametrize("field,value", [("type", []), ("payload", None), ("decision_id", []),
+                                         ("actor_player_id", "wrong-seat")])
 def test_malformed_replay_fields_publish_a_failed_report(replay_logs, field, value):
     files = replay_logs
-    path = files.actions_path if field == "decision_id" else files.events_path
+    path = files.actions_path if field in {"decision_id", "actor_player_id"} else files.events_path
     rows = load_jsonl(path)
     row = rows[0] if path == files.actions_path else next(r for r in rows if r["type"] == "LLM_DECISION_REQUESTED")
     row[field] = value
@@ -160,12 +161,14 @@ def test_replay_identifies_duplicate_and_missing_actions(replay_logs):
     assert report["status"] == "failed" and report["missing_actions"] == report["extra_actions"] == 1
 
 
-@pytest.mark.parametrize("damage", ["only_starts", "reorder", "changed_move"])
+@pytest.mark.parametrize("damage", ["only_starts", "missing_start", "reorder", "changed_move"])
 def test_reconstruction_alone_cannot_replace_matching_resolutions(completed_run, damage):
     files = completed_run
     rows = load_jsonl(files.decisions_path)
     if damage == "only_starts":
         rows = [row for row in rows if row["phase"] == "decision_started"]
+    elif damage == "missing_start":
+        rows.pop(0)
     elif damage == "reorder":
         # The payloads still match by position. Only resolution identity is wrong.
         one, two = (row for row in rows if row["phase"] == "decision_resolved")
@@ -177,6 +180,9 @@ def test_reconstruction_alone_cannot_replace_matching_resolutions(completed_run,
     files.write_artifact_manifest()
     assert build_replay_verification_report(files)["status"] == "failed"
     assert not _completed_run_exists(files.run_dir)
+    (files.run_dir / "completion.json").unlink()
+    with pytest.raises(ValueError):
+        prepare_recovery(files)
 
 
 @pytest.mark.parametrize("damage", ["missing_marker", "false_marker", "missing_digest", "missing_entry"])
@@ -335,6 +341,7 @@ def test_operator_stop_keeps_paid_invalid_response_without_a_retry(tmp_path):
     assert not parsed["retry_used"] and not parsed["fallback_used"] and parsed["final_action"] is None
     assert json.loads(files.cost_report_path.read_text())["total_actual_cost"] == 0.001
     assert build_replay_verification_report(files)["status"] == "passed"
+    assert not prepare_recovery(files).repairs
 
 
 @pytest.mark.parametrize("interruption", ["turn_end", "mid_events"])
@@ -502,10 +509,12 @@ def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(t
 
 def _resume_run(files):
     config = json.loads(files.run_config_path.read_text())
+    plan = prepare_recovery(files)
     runner = LlmRunner(seed=config["seed"], run_id=files.run_id, players=_players(), openrouter=object(),
                        run_files=files, max_turns=config["max_turns"], event_delay_s=0,
                        baseline_strategies=config["baseline_strategies"],
-                       resume_actions=load_jsonl(files.actions_path), resume_events=load_jsonl(files.events_path))
+                       resume_actions=plan.actions, resume_events=plan.events)
+    plan.apply()
     asyncio.run(runner.run())
 
 
@@ -540,6 +549,20 @@ def test_refinalizing_does_not_duplicate_a_terminal_snapshot_variant(completed_r
     assert f"{canonical.stem}_snapshot_0001.json" in before
     _resume_run(files)
     assert {path.name: path.read_bytes() for path in files.snapshots_dir.glob("*.json")} == before
+
+    # A conflicting checkpoint would silently change the scorecard's lowest cash.
+    terminal["players"][0]["cash"] -= 100
+    files.write_snapshot(terminal)
+    files.write_artifact_manifest()
+    assert not _completed_run_exists(files.run_dir)
+    assert build_replay_verification_report(files)["status"] == "failed"
+    (files.run_dir / "completion.json").unlink()
+    # The terminal commit could restore this resolution, but must not touch a damaged run.
+    write_jsonl(files.decisions_path, load_jsonl(files.decisions_path)[:-1])
+    original = files.decisions_path.read_bytes()
+    with pytest.raises(ValueError, match="terminal snapshot"):
+        _resume_run(files)
+    assert files.decisions_path.read_bytes() == original
 
 
 def test_saved_invalid_json_and_successful_retry_resume_without_new_requests(tmp_path, monkeypatch):

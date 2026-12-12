@@ -224,6 +224,9 @@ class LlmRunner:
         if (pending_decision is None and not self._engine.is_game_over()
                 and not self._resume_at_boundary and not at_committed_boundary):
             raise ValueError("Interrupted run has no recoverable pending decision.")
+        if self._run_files is not None and self._engine.is_game_over():
+            # Validate before the caller publishes any proposed journal repairs.
+            self._run_files.check_terminal_snapshot(self.get_snapshot())
 
         for event in replayed_events:
             self._prompt_memory.update(event)
@@ -275,7 +278,7 @@ class LlmRunner:
                     await snapshot_handler(self.get_snapshot())
             if snapshot_handler is not None and self._engine.is_game_over():
                 # A run recovered after its terminal commit emits no new events; persist
-                # the terminal state unless these exact bytes are already saved.
+                # the terminal state unless it is already saved.
                 terminal_snapshot = self.get_snapshot()
                 if self._run_files is None or not self._run_files.snapshot_exists(terminal_snapshot):
                     await snapshot_handler(terminal_snapshot)

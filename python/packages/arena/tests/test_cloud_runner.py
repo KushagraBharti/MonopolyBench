@@ -960,7 +960,7 @@ def test_failed_replay_verdict_survives_a_raised_finalization(tmp_path, monkeypa
     use_transport(monkeypatch, mock_transport())
     asyncio.run(play(store, job["job_id"], execution))
     # Exercise the actual mismatch reports, including their propagation into the ledger.
-    monkeypatch.setattr(replay_verification, "replay_actions", lambda **kwargs: [])
+    monkeypatch.setattr(replay_verification, "replay_into", lambda engine, actions, **kwargs: [])
     asyncio.run(finalize(store, job["job_id"]))
     final = store.job(job["job_id"])
     assert (final["status"], final["replay_status"]) == ("failed", "failed")

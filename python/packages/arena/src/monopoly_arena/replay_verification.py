@@ -5,9 +5,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
-from monopoly_engine import canonical_event_lines, replay_actions
-from monopoly_engine.replay import iter_jsonl, load_jsonl
+from monopoly_engine import Engine, canonical_event_lines
+from monopoly_engine.replay import iter_jsonl, load_jsonl, replay_into
 from monopoly_telemetry import RunFiles, build_run_files
+from monopoly_telemetry.commit import validate_decisions
 from monopoly_telemetry.inventory import file_fingerprint, safe_path
 from monopoly_telemetry.run_files import read_json_object
 from monopoly_telemetry.writer_jsonl import decode_json, read_jsonl_lenient, write_jsonl
@@ -91,7 +92,7 @@ def completed_run_exists(run_dir: Path) -> bool:
                 or completion.get("finalized") is not True or completion.get("replay_status") != "passed"):
             return False
         # Replay strictly parses and reconciles all three canonical logs in one pass.
-        events, reports = _verify_logs(build_run_files(run_dir.parent, run_dir.name))
+        events, reports = _verify_logs(build_run_files(run_dir.parent, run_dir.name), require_terminal=True)
         if not events or reports["replay_report"]["status"] != "passed":
             return False
         terminal = events[-1]
@@ -99,10 +100,6 @@ def completed_run_exists(run_dir: Path) -> bool:
         if (summary.get("winner_player_id") != terminal["payload"].get("winner_player_id")
                 or summary.get("reason") != terminal["payload"].get("reason")
                 or summary.get("turn_count") != terminal.get("turn_index")):
-            return False
-        terminal_snapshots = [decode_json(path.read_bytes())
-                              for path in (run_dir / "state").glob(f"turn_{terminal['turn_index']:04d}*.json")]
-        if not any(snapshot.get("phase") == "GAME_OVER" for snapshot in terminal_snapshots):
             return False
         return _verify_inventory(run_dir, evidence["artifact_manifest.json"]["artifacts"])
     except (ValueError, OSError, TypeError, KeyError, AttributeError):
@@ -165,18 +162,17 @@ def build_replay_verification_reports(run_files: RunFiles) -> dict[str, dict[str
     return _verify_logs(run_files)[1]
 
 
-def _verify_logs(run_files: RunFiles) -> tuple[list[dict[str, Any]] | None, dict[str, dict[str, Any]]]:
+def _verify_logs(
+    run_files: RunFiles, *, require_terminal: bool = False,
+) -> tuple[list[dict[str, Any]] | None, dict[str, dict[str, Any]]]:
     started_at = datetime.now(timezone.utc).isoformat()
     try:
         original_events = load_jsonl(run_files.events_path)
         actions = load_jsonl(run_files.actions_path)
-        # Validate every row, but retain only the fields needed to reconcile accepted actions.
-        resolved = [(row.get("decision_id"), row.get("final_action"))
-                    for row in iter_jsonl(run_files.decisions_path) if row.get("phase") == "decision_resolved"]
     except ValueError as exc:
         context = _replay_context(run_files, started_at, [], [], {}, [])
         return None, _failed_reports(context, str(exc))
-    return original_events, _verify_rows(run_files, started_at, original_events, actions, resolved)
+    return original_events, _verify_rows(run_files, started_at, original_events, actions, require_terminal)
 
 
 def _verify_rows(
@@ -184,12 +180,12 @@ def _verify_rows(
     started_at: str,
     original_events: list[dict[str, Any]],
     actions: list[dict[str, Any]],
-    resolved: list[tuple[Any, Any]],
+    require_terminal: bool,
 ) -> dict[str, dict[str, Any]]:
     run_config = read_json_object(run_files.run_config_path)
     players = _replay_players(run_config)
     context = _replay_context(run_files, started_at, original_events, actions, run_config, players)
-    requested = []
+    requests = []
     for index, event in enumerate(original_events):
         if event.get("run_id") != run_files.run_id:
             return _failed_reports(context, "Event run identity mismatch")
@@ -199,7 +195,8 @@ def _verify_rows(
             decision_id = _event_decision_id(event)
             if decision_id is None:
                 return _failed_reports(context, f"events.jsonl record {index + 1}: invalid payload.decision_id")
-            requested.append(decision_id)
+            requests.append(event)
+    requested = [event["payload"]["decision_id"] for event in requests]
     action_ids = []
     for index, action in enumerate(actions):
         decision_id = action.get("decision_id")
@@ -224,11 +221,10 @@ def _verify_rows(
     context["extra_actions"] = len(applied_ids - requested_ids) + len(action_ids) - len(applied_ids)
     if context["missing_actions"] or context["extra_actions"]:
         return _failed_reports(context, "Decision/action identities do not reconcile")
-    if [decision_id for decision_id, _ in resolved] != action_ids:
-        return _failed_reports(context, "Resolved decisions do not match actions in order")
-    for (_, final_action), action in zip(resolved, actions):
-        if final_action != action.get("action"):
-            return _failed_reports(context, "Resolved decision/action payload mismatch")
+    try:
+        validate_decisions(requests, actions, iter_jsonl(run_files.decisions_path))
+    except (ValueError, KeyError, TypeError) as exc:
+        return _failed_reports(context, str(exc))
     if not original_events or original_events[-1].get("type") != "GAME_ENDED":
         return _failed_reports(context, "Missing terminal GAME_ENDED event")
     if not actions and operator_stop is None:
@@ -240,18 +236,17 @@ def _verify_rows(
 
     context["attempted"] = True
     try:
-        replayed_events = replay_actions(
+        engine = Engine(
             seed=int(run_config["seed"]),
             players=players,
             run_id=run_files.run_id,
-            actions=actions,
             max_turns=run_config.get("max_turns", 200),
             start_ts_ms=int(run_config.get("start_ts_ms", 0)),
             ts_step_ms=int(run_config.get("ts_step_ms", 250)),
             max_trade_exchanges=int(run_config.get("max_trade_exchanges", 20)),
             max_auction_actions=int(run_config.get("max_auction_actions", 200)),
-            operator_stop=operator_stop,
         )
+        replayed_events = replay_into(engine, actions, operator_stop=operator_stop)
     except ValueError as exc:
         return _failed_reports(
             context,
@@ -291,6 +286,15 @@ def _verify_rows(
         canonicalization=ARTIFACT_REPLAY_CANONICALIZATION,
     )
     replay_report = _build_aggregate_replay_report(context, state_report, artifact_report, finished_at)
+    if replay_report["status"] == "passed":
+        # Preserve event diffs when the streams diverge. A custom sink can keep
+        # checkpoints elsewhere, but a completed local run needs a matching ending.
+        try:
+            found = run_files.check_terminal_snapshot(engine.get_snapshot())
+        except (OSError, ValueError, RecursionError) as exc:
+            return _failed_reports(context, str(exc))
+        if require_terminal and not found:
+            return _failed_reports(context, "Missing terminal snapshot")
     return {
         "replay_report": replay_report,
         "state_replay_report": state_report,
