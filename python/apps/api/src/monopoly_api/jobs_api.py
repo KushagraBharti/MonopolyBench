@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gzip
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import time
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -28,16 +27,13 @@ from .live import live, LiveHub
 from .cloud_readers import CloudReaders
 from .job_views import allowed_actions, job_card, read_jobs
 from .paths import resolve_repo_root
+from .responses import view_response
 
 
-def _card_page(request: Request, data: dict) -> Response:
-    """Compress only the opt-in, read-only board pages. Never cache a session response."""
-    response = JSONResponse(data, headers={"Vary": "Accept-Encoding"})
-    encodings = request.headers.get("accept-encoding", "").lower().split(",")
-    if len(response.body) > 1024 and any(value.strip() == "gzip" for value in encodings):
-        return Response(gzip.compress(response.body, compresslevel=3, mtime=0), media_type="application/json",
-                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
-    return response
+def _omit_frozen_content(config: dict) -> None:
+    # The canonical preparation was persisted before projecting the response.
+    for entry in (config.get("research_freeze") or {}).values():
+        entry.pop("content", None)
 
 
 class Login(BaseModel):
@@ -145,7 +141,7 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             page_size=50)
         next_cursor = cursor + 50 if more else None
         if view == "cards":
-            return _card_page(request, {"jobs": [job_card(row) for row in rows], "next_cursor": next_cursor,
+            return view_response(request, {"jobs": [job_card(row) for row in rows], "next_cursor": next_cursor,
                 "workspace": {"demo": mock_demo(), "account_stop": bool(store.state("account_stop"))}})
         return {"jobs": rows, "next_cursor": next_cursor}
 
@@ -302,12 +298,17 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
         return [campaign(campaign_id) for campaign_id in frozen]
 
     @app.post("/api/campaigns/prepare")
-    def campaign_prepare(body: CampaignSettings):
-        return prepare_campaign(store, **body.model_dump())
+    def campaign_prepare(body: CampaignSettings, request: Request, summary: bool = False):
+        prepared = prepare_campaign(store, **body.model_dump())
+        if not summary:
+            return prepared
+        _omit_frozen_content(prepared["config"])
+        return view_response(request, prepared)
 
     @app.post("/api/campaigns/create")
-    def campaign_create(body: Launch):
-        return campaign(create_campaign(store, body.preparation_id, body.idempotency_key))
+    def campaign_create(body: Launch, summary: bool = False):
+        campaign_id = create_campaign(store, body.preparation_id, body.idempotency_key)
+        return {"campaign_id": campaign_id} if summary else campaign(campaign_id)
 
     @app.get("/api/campaigns/{campaign_id}")
     def campaign_page(campaign_id: str, request: Request, view: str = ""):
@@ -316,13 +317,12 @@ def create_cloud_app(root: Path | None = None, *, reads: APIRouter | None = None
             return result
         result.pop("config_json", None)
         result.pop("amendments", None)
-        for entry in (result["config"].get("research_freeze") or {}).values():
-            entry.pop("content", None)
+        _omit_frozen_content(result["config"])
         for cell in result["cells"]:
             cell.pop("seat_order_json", None)
             if cell["game"]:
                 cell["game"] = job_card(cell["game"])
-        return _card_page(request, result)
+        return view_response(request, result)
 
     def campaign(campaign_id: str):
         rows = store.rows("SELECT * FROM campaigns WHERE campaign_id=?", (campaign_id,))

@@ -67,14 +67,21 @@ def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_
 
 def test_preparations_reserve_distinct_seeds_and_enforce_bounds(setup_client):
     client, _, _ = setup_client
-    a = prepare(client, seed_blocks=2)
+    a = client.post("/api/campaigns/prepare?summary=true", json={"name": "First", "seed_blocks": 2}).json()
+    assert len(a["cells"]) == 8
+    assert all("content" not in entry for entry in a["config"]["research_freeze"].values())
     b = prepare(client)
     assert not set(a["config"]["seeds"]) & set(b["config"]["seeds"])
     assert set(a["config"]["seeds"]) <= set(b["config"]["research_freeze"]["seed_draw"]["content"]["excluded_seeds"])
     for invalid in [{"seed_blocks": 0}, {"seed_blocks": 21}, {"seed_blocks": True}, {"concurrency": 0}, {"concurrency": 9}, {"concurrency": True}, {"name": ""}, {"models": []}]:
         assert client.post("/api/campaigns/prepare", json={"name": "Test", **invalid}).status_code == 422
     assert client.post("/api/campaigns/prepare", json={"name": "   "}).status_code == 409
-    assert save(client, a).status_code == 200
+    saved = client.post("/api/campaigns/create?summary=true", json={
+        "preparation_id": a["preparation_id"], "idempotency_key": "save-test-key",
+    })
+    assert saved.json() == {"campaign_id": a["config"]["campaign_id"]}
+    frozen = save(client, a).json()
+    assert frozen["config"]["research_freeze"]["run_matrix"]["content"]["cells"] == a["cells"]
     assert save(client, b).status_code == 409
 
 
