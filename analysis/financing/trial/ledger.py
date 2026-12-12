@@ -35,7 +35,7 @@ def initialize(path, plan_sha):
                 seq INTEGER PRIMARY KEY REFERENCES attempts, code INTEGER NOT NULL, body BLOB NOT NULL,
                 sha TEXT NOT NULL, error TEXT, elapsed_ns INTEGER NOT NULL, finished TEXT NOT NULL
             );
-            CREATE TABLE closure (id INTEGER PRIMARY KEY CHECK (id = 1), reason TEXT, closed TEXT);
+            CREATE TABLE closure (id INTEGER PRIMARY KEY CHECK (id = 1), reason TEXT, closed TEXT, replay TEXT);
         """)
         db.execute("INSERT INTO opening VALUES (?, ?)", (plan_sha, str(path.resolve().parent)))
 

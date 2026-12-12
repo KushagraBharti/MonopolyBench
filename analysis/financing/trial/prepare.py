@@ -30,6 +30,36 @@ def digest(raw):
     return sha256(raw).hexdigest()
 
 
+def checksum(path):
+    h = sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def reviewed_pilot(folder, accepted, design_sha):
+    """Bind the held-out draw to the reviewed pilot and its sealed analysis."""
+    if not accepted:
+        raise ValueError("Accept the reviewed pilot ledger digest first")
+    stage = folder / "analysis"
+    manifest = json.loads((stage / "manifest.json").read_bytes())
+    summary = json.loads((stage / "summary.json").read_bytes())
+    if (manifest["ledger_sha256"] != accepted or manifest["design_sha256"] != design_sha
+            or summary["closure"] != "complete" or summary["phase"] != "pilot"
+            or not summary["account"]["billing_complete"]
+            or manifest["plan_sha256"] != checksum(folder / "collection/plan.json")
+            or checksum(folder / "collection/ledger.sqlite") != accepted):
+        raise ValueError("Incomplete or changed pilot evidence")
+    names = {"summary.json", "attempts.jsonl.gz", "episodes.jsonl.gz", "references.jsonl.gz",
+             "review.zip", "review_queue.json", "report.md"}
+    if manifest["files"].keys() != names:
+        raise ValueError("Incomplete pilot manifest")
+    for name in names:
+        if checksum(stage / name) != manifest["files"][name]:
+            raise ValueError(f"Changed pilot evidence in {name}")
+
+
 def publish(path, obj):
     """Never replace existing evidence, including on concurrent starts."""
     raw = encode(obj) + b"\n"
@@ -107,6 +137,7 @@ def verify(folder):
         required = checked_keys(pilot["cases"], pilot["record"]["excluded"])
         if parent not in record["parents"] or not required <= set(record["excluded"]):
             raise ValueError("Missing pilot exclusion")
+        reviewed_pilot(folder.parent / "pilot", record["accepted_pilot"], parent)
     expected = design(record)
     raw = (folder / "design.json").read_bytes()
     if raw != encode(expected) + b"\n":
@@ -137,20 +168,24 @@ def carried_keys(path, expected):
     return result
 
 
-def prepare(root, phase, exclude=(), carry=()):
+def prepare(root, phase, exclude=(), carry=(), accepted=None):
     root = private_root(root)
     folder = root / phase
     excluded, parents = set(), []
     if phase == "confirm":
         exclude = [*exclude, root / "pilot"]
+    elif accepted is not None:
+        raise ValueError("Pilot draws do not accept a preceding confirmation")
     for path in exclude:
         previous, parent = verify(path)
+        if phase == "confirm" and path == root / "pilot":
+            reviewed_pilot(path, accepted, parent)
         excluded.update(checked_keys(previous["cases"], previous["record"]["excluded"]))
         parents.append(parent)
     for filename, expected in carry:
         excluded.update(carried_keys(Path(filename), expected))
         parents.append(expected)
-    record = {"seed": secrets.token_hex(32), "phase": phase, "excluded": sorted(excluded),
+    record = {"seed": secrets.token_hex(32), "phase": phase, "accepted_pilot": accepted, "excluded": sorted(excluded),
               "parents": sorted(set(parents)), "revision": revision(),
               "python": platform.python_version(), "sources": sources()}
     folder.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -165,6 +200,7 @@ def main():
     create = subs.add_parser("draw", help="Create one private random draw and commit the seed")
     create.add_argument("root", type=Path)
     create.add_argument("--phase", required=True, choices=PHASES)
+    create.add_argument("--accept-pilot", help="Confirmation requires a reviewed pilot ledger digest")
     create.add_argument("--exclude", type=Path, action="append", default=[], help="Earlier phase directory")
     create.add_argument("--carry", nargs=2, action="append", default=[], metavar=("DESIGN_JSON", "SHA256"),
                         help="Exclude a sealed design made with older code in the same format")
@@ -176,7 +212,7 @@ def main():
             print(f"{phase}  {count} portfolios, {count * CELLS} trajectories, "
                   f"at most {count * CELLS * MAX_STEPS} requests per route")
     elif args.action == "draw":
-        print("Design SHA-256", prepare(args.root, args.phase, args.exclude, args.carry))
+        print("Design SHA-256", prepare(args.root, args.phase, args.exclude, args.carry, args.accept_pilot))
     else:
         print("Verified design SHA-256", verify(args.folder)[1])
 
