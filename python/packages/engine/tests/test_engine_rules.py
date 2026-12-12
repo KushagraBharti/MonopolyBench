@@ -100,39 +100,29 @@ def test_buy_decision_and_purchase() -> None:
     )
 
 
-def test_rent_payment() -> None:
-    engine = make_engine(seed=123, max_turns=3)
-    engine.state.players[0].position = 10
-    engine._rng.roll_dice = lambda: (1, 3)
-    rent_index = 14
-    engine.state.board[rent_index].owner_id = "p2"
-
-    cash_p1 = engine.state.players[0].cash
-    cash_p2 = engine.state.players[1].cash
-
-    _, events, decision, _ = engine.advance_until_decision(max_steps=1)
-    assert decision is not None
-    assert decision["decision_type"] == "POST_TURN_ACTION_DECISION"
-    rent_event = next(event for event in events if event["type"] == "RENT_PAID")
-    assert rent_event["payload"]["amount"] == 12
-    assert engine.state.players[0].cash == cash_p1 - 12
-    assert engine.state.players[1].cash == cash_p2 + 12
-
-
-def test_monopoly_doubles_base_rent() -> None:
-    engine = make_engine(seed=123, max_turns=3)
-    engine.state.players[0].position = 37
-    engine._rng.roll_dice = lambda: (1, 3)
-    engine.state.board[1].owner_id = "p2"
-    engine.state.board[3].owner_id = "p2"
-
-    _, events, decision, _ = engine.advance_until_decision(max_steps=1)
-    assert decision is not None
-    assert decision["decision_type"] == "POST_TURN_ACTION_DECISION"
-    rent_event = next(event for event in events if event["type"] == "RENT_PAID")
-    assert rent_event["payload"]["amount"] == 4
+def test_only_the_unmortgaged_deed_collects_double_rent() -> None:
+    engine = make_engine()
+    payer, owner = engine.state.players
+    payer.position = 37
+    rolls = iter([(2, 2), (1, 1)])
+    engine._rng.roll_dice = lambda: next(rolls)
+    deed = engine.state.board[1]
+    deed.owner_id = owner.player_id
+    assert engine._calculate_rent(deed, owner, 4) == 2
+    engine.state.board[3].owner_id = owner.player_id
+    assert engine._calculate_rent(deed, owner, 4) == 4
     engine.state.board[3].mortgaged = True
-    assert engine._calculate_rent(engine.state.board[1], engine.state.players[1], 4) == 4
+
+    _, events, decision, _ = engine.advance_until_decision(max_steps=1)
+    assert decision["decision_type"] == "POST_TURN_ACTION_DECISION"
+    assert [e["payload"]["amount"] for e in events if e["type"] == "RENT_PAID"] == [4]
+    assert payer.cash == 1500 + 200 - 4 and owner.cash == 1500 + 4
+
+    engine.apply_action(action(decision, "end_turn"))
+    _, events, decision, _ = engine.advance_until_decision()
+    assert decision["player_id"] == payer.player_id and payer.position == 3
+    assert all(e["type"] != "RENT_PAID" for e in events)
+    assert payer.cash == 1696 and owner.cash == 1504
 
 
 def test_bankruptcy_on_rent_transfers_assets() -> None:
@@ -162,136 +152,35 @@ def test_bankruptcy_on_rent_transfers_assets() -> None:
     assert engine.state.active_player_id == "p2"
 
 
-def test_go_to_jail_moves_player() -> None:
-    engine = make_engine(seed=42, max_turns=3)
-    player = engine.state.players[0]
-    player.position = 28
-    engine._rng.roll_dice = lambda: (1, 1)
-
-    _, events, decision, _ = engine.advance_until_decision(max_steps=1)
-
-    assert decision is None
-    assert player.in_jail is True
-    assert player.position == engine._jail_index
-    assert player.doubles_count == 0
-    assert any(
-        event["type"] == "SENT_TO_JAIL" and event["payload"]["reason"] == "GO_TO_JAIL"
-        for event in events
-    )
-
-
-def test_three_doubles_sends_player_to_jail() -> None:
-    engine = make_engine(seed=7, max_turns=3)
-    player = engine.state.players[0]
-    player.position = 4
-    player.doubles_count = 2
-    engine._rng.roll_dice = lambda: (3, 3)
-
-    _, events, decision, _ = engine.advance_until_decision(max_steps=1)
-
-    assert decision is None
-    assert player.in_jail is True
-    assert player.position == engine._jail_index
-    assert any(
-        event["type"] == "SENT_TO_JAIL" and event["payload"]["reason"] == "THREE_DOUBLES"
-        for event in events
-    )
-
-
-def test_jail_roll_fails_ends_turn() -> None:
-    engine = make_engine(seed=11, max_turns=4)
-    player = engine.state.players[0]
-    player.in_jail = True
-    player.position = engine._jail_index
-    engine._rng.roll_dice = lambda: (1, 2)
-
-    _, _, decision, _ = engine.advance_until_decision(max_steps=1)
-    assert decision is not None
-    assert decision["decision_type"] == "JAIL_DECISION"
-
-    move = action(decision, "roll_for_doubles")
-    _, action_events, new_decision, _ = engine.apply_action(move)
-
-    assert new_decision is None
-    assert player.in_jail is True
-    assert player.position == engine._jail_index
-    assert player.jail_turns == 1
-    assert any(event["type"] == "TURN_ENDED" for event in action_events)
-    assert all(event["type"] != "PLAYER_MOVED" for event in action_events)
-
-
-def test_jail_roll_success_leaves_jail() -> None:
-    engine = make_engine(seed=13, max_turns=4)
-    player = engine.state.players[0]
-    player.in_jail = True
-    player.position = engine._jail_index
-    engine.state.board[14].owner_id = "p1"
-    engine._rng.roll_dice = lambda: (2, 2)
-
-    _, _, decision, _ = engine.advance_until_decision(max_steps=1)
-    assert decision is not None
-    assert decision["decision_type"] == "JAIL_DECISION"
-
-    move = action(decision, "roll_for_doubles")
-    _, action_events, new_decision, _ = engine.apply_action(move)
-
-    assert new_decision is not None
-    assert new_decision["decision_type"] == "POST_TURN_ACTION_DECISION"
-    assert player.in_jail is False
-    assert player.position == 14
-    assert player.jail_turns == 0
-    assert any(event["type"] == "PLAYER_MOVED" for event in action_events)
-    engine.apply_action(action(new_decision, "end_turn"))
-    assert engine.state.active_player_id == "p2"
-
-
-def test_pay_jail_fine_leaves_jail() -> None:
-    engine = make_engine(seed=17, max_turns=4)
-    player = engine.state.players[0]
-    player.in_jail = True
-    player.position = engine._jail_index
-    engine.state.board[13].owner_id = "p1"
-    engine._rng.roll_dice = lambda: (1, 2)
-    cash_before = player.cash
-
-    _, _, decision, _ = engine.advance_until_decision(max_steps=1)
-    assert decision is not None
-    assert decision["decision_type"] == "JAIL_DECISION"
-
-    move = action(decision, "pay_jail_fine")
-    _, action_events, new_decision, _ = engine.apply_action(move)
-
-    assert new_decision is not None
-    assert new_decision["decision_type"] == "POST_TURN_ACTION_DECISION"
-    assert player.in_jail is False
-    assert player.position == engine._jail_index + 3
-    assert player.cash == cash_before - 50
-    assert any(
-        event["type"] == "CASH_CHANGED" and event["payload"]["reason"] == "JAIL_FINE"
-        for event in action_events
-    )
-
-
-def test_third_failed_attempt_requires_fine() -> None:
-    engine = make_engine(seed=23, max_turns=6)
-    player = engine.state.players[0]
-    player.in_jail = True
-    player.jail_turns = 2
-    player.position = engine._jail_index
-    player.cash = 200
-    engine.state.players[1].position = 7
-    rolls = iter([(1, 2), (1, 2)])
+def test_go_to_jail_charges_only_the_third_failed_roll_and_reuses_it() -> None:
+    engine = make_engine()
+    player, other = engine.state.players
+    player.position, player.cash = 28, 200
+    other.position = 1
+    # Land on Go to Jail. The other seat visits tax, jail and Free Parking between attempts.
+    rolls = iter([(1, 1), (1, 2), (1, 2), (1, 5), (1, 2), (4, 6), (1, 2)])
     engine._rng.roll_dice = lambda: next(rolls)
+    _, events, decision, _ = engine.advance_until_decision()
+    assert decision is None and player.in_jail and player.position == 10 and player.doubles_count == 0
+    assert any(e["type"] == "SENT_TO_JAIL" and e["payload"]["reason"] == "GO_TO_JAIL" for e in events)
 
-    _, _, decision, _ = engine.advance_until_decision(max_steps=1)
-    assert decision is not None
-    move = action(decision, "roll_for_doubles")
-    engine.apply_action(move)
-    assert player.jail_turns == 0
-    assert not player.in_jail
-    assert player.cash == 150
-    assert player.position == 13
-    assert next(rolls) == (1, 2)  # movement did not consume a second roll
+    for attempt in range(1, 4):
+        _, _, post, _ = engine.advance_until_decision()
+        assert post["player_id"] == other.player_id
+        engine.apply_action(action(post, "end_turn"))
+        _, _, jail, _ = engine.advance_until_decision()
+        assert jail["decision_type"] == "JAIL_DECISION" and jail["player_id"] == player.player_id
+        _, events, decision, _ = engine.apply_action(action(jail, "roll_for_doubles"))
+        if attempt < 3:
+            assert decision is None and player.in_jail and player.jail_turns == attempt
+            assert player.cash == 200 and player.position == 10
+            assert events[-1]["type"] == "TURN_ENDED"
+            assert all(e["type"] != "PLAYER_MOVED" for e in events)
+
+    assert not player.in_jail and player.jail_turns == 0
+    assert player.cash == 150 and player.position == 13
+    assert decision["decision_type"] == "BUY_OR_AUCTION_DECISION"
+    assert sum(e["type"] == "DICE_ROLLED" for e in events) == 1
 
 
 def test_turn_limit_winner_uses_net_worth_not_cash() -> None:

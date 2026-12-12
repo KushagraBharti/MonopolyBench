@@ -58,16 +58,24 @@ def jobs(store):
 
 
 def test_eight_slots_are_shared_with_standalone_games_in_launch_order(store, monkeypatch):
-    monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", "99")
     campaign = freeze_campaign(store, [10, 11], concurrency=8)
     run_campaign(store, campaign)
     ranked = [job["job_id"] for job in sorted(jobs(store), key=lambda job: job["execution_rank"])]
     single = store.create_job(run_config(9, "single"), kind="single", key="single", rank=-1)["job_id"]
+    smoke = store.create_job(run_config(8, "smoke", max_turns=5), kind="smoke", key="smoke")["job_id"]
     supervisor = Supervisor(store)
+    monkeypatch.delenv("MB_MAX_ACTIVE_GAMES")
+    with writer_lock(store.root / "runs/smoke/.writer.lock"):
+        supervisor.tick()
+        assert store.job(smoke)["status"] == "queued"
+        assert list(supervisor.children) == [single, *ranked[:4]]
+    # The unblocked smoke job gets priority, even with a queue at the global limit.
+    monkeypatch.setenv("MB_MAX_ACTIVE_GAMES", "99")
     supervisor.tick()
-    assert list(supervisor.children) == [single, *ranked[:7]]
-    store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (single,))
-    supervisor.children[single].returncode = 0
+    assert list(supervisor.children) == [single, *ranked[:4], smoke, *ranked[4:6]]
+    for finished in (single, smoke):
+        store.execute("UPDATE jobs SET status='completed' WHERE job_id=?", (finished,))
+        supervisor.children[finished].returncode = 0
     supervisor.tick()
     assert list(supervisor.children) == ranked
 
@@ -211,7 +219,10 @@ def test_cancel_stops_open_games_and_keeps_the_failed_original(store):
     store.resume(recovering["job_id"])
     store.pause(paused["job_id"], "operator")
     store.execute("UPDATE jobs SET status='failed' WHERE job_id=?", (failed["job_id"],))
+    selected, = store.rows("SELECT * FROM cells WHERE cell_index=5")
     cancel_campaign(store, campaign)
+    with pytest.raises(CampaignClosed):
+        create_cell_job(store, selected)
     supervisor = Supervisor(store)
     supervisor.tick()
     assert not supervisor.children
@@ -294,14 +305,6 @@ def test_cancel_during_build_check_cannot_reopen_campaign(store, campaign, monke
     with pytest.raises(ValueError, match="cancelled"):
         run_campaign(store, campaign)
     assert store.rows("SELECT status FROM campaigns") == [{"status": "cancelled"}]
-    assert not jobs(store)
-
-
-def test_cancel_after_cell_selection_prevents_job_insertion(store, campaign):
-    selected, = store.rows("SELECT * FROM cells WHERE cell_index=0")
-    cancel_campaign(store, campaign)
-    with pytest.raises(CampaignClosed):
-        create_cell_job(store, selected)
     assert not jobs(store)
 
 

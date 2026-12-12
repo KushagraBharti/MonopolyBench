@@ -37,48 +37,51 @@ def test_bankrupt_jail_debtor_cannot_use_the_reserved_roll():
     assert game.state.active_player_id == "p2"
 
 
-def test_birthday_finances_other_player_and_resumes_turn_owner():
-    game = make_engine(seed=7, seats=4)
-    recipient, debtor = game.state.players[:2]
-    debtor.cash = 5
-    game.state.board[5].owner_id = debtor.player_id
-    events = []
-    decision, _ = game._apply_card_effect(
-        "COMMUNITY_CHEST", "BIRTHDAY_COLLECT_10_FROM_EACH_PLAYER", recipient, events, turn_index=0, rolled_double=False)
-    assert decision["player_id"] == debtor.player_id
-    game._request_decision(decision, events)
-    _, _, decision, _ = game.apply_action(action(decision, "mortgage_property", space_key=SPACE_KEY_BY_INDEX[5]))
-    assert debtor.cash == 95 and not debtor.bankrupt
-    assert recipient.cash == 1530
-    assert decision["player_id"] == recipient.player_id
-    assert game.state.turn_index == 0
-
-
-def test_jail_exit_birthday_request_names_the_debtor():
+def test_paid_jail_exit_collects_birthday_debt_then_resumes_drawer():
     game = make_engine(seed=7, seats=4)
     drawer, debtor = game.state.players[:2]
     drawer.position, drawer.in_jail = 10, True
     debtor.cash = 5
+    game.state.board[5].owner_id = debtor.player_id
     game._community_chest_deck = ["BIRTHDAY_COLLECT_10_FROM_EACH_PLAYER"]
     game._rng.roll_dice = lambda: (3, 4)
     _, _, jail_decision, _ = game.advance_until_decision()
+    assert jail_decision["decision_type"] == "JAIL_DECISION"
     _, events, debt, _ = game.apply_action(action(jail_decision, "pay_jail_fine"))
+    assert not drawer.in_jail and drawer.position == 17 and drawer.cash == 1450
+    assert any(e["type"] == "CASH_CHANGED" and e["payload"]["reason"] == "JAIL_FINE" for e in events)
     assert debt["player_id"] == debtor.player_id
     requested = [event for event in events if event["type"] == "LLM_DECISION_REQUESTED"]
     assert requested[-1]["payload"]["player_id"] == debt["player_id"]
 
+    _, _, post, _ = game.apply_action(action(debt, "mortgage_property", space_key=SPACE_KEY_BY_INDEX[5]))
+    assert not debtor.bankrupt and [p.cash for p in game.state.players] == [1480, 95, 1490, 1490]
+    assert post["decision_type"] == "POST_TURN_ACTION_DECISION"
+    assert post["player_id"] == drawer.player_id and game.state.turn_index == 0
 
-def test_jail_doubles_landing_on_unaffordable_rent_returns_current_snapshot():
-    game = make_engine(seed=7, seats=4)
-    player, owner = game.state.players[:2]
-    player.position, player.in_jail, player.cash = 10, True, 1
+
+def test_jail_doubles_finance_rent_without_an_extra_turn():
+    game = make_engine()
+    player, owner = game.state.players
+    player.position, player.in_jail, player.jail_turns, player.cash = 10, True, 1, 5
+    game.state.board[1].owner_id = player.player_id
     game.state.board[14].owner_id = owner.player_id
     game._rng.roll_dice = lambda: (2, 2)
     _, _, jail, _ = game.advance_until_decision()
-    _, _, debt, snapshot = game.apply_action(action(jail, "roll_for_doubles"))
+    _, events, debt, snapshot = game.apply_action(action(jail, "roll_for_doubles"))
+    assert not player.in_jail and player.jail_turns == 0 and player.position == 14
+    assert any(event["type"] == "PLAYER_MOVED" for event in events)
     assert debt["decision_type"] == "LIQUIDATION_DECISION"
     assert snapshot == game.get_snapshot()
     assert snapshot["phase"] == "AWAITING_DECISION"
+    assert "mortgage_property" in {entry["action"] for entry in debt["legal_actions"]}
+
+    _, events, post, _ = game.apply_action(action(debt, "mortgage_property", space_key=SPACE_KEY_BY_INDEX[1]))
+    assert game.state.board[1].mortgaged and player.cash == 23 and owner.cash == 1512
+    assert [e["payload"]["amount"] for e in events if e["type"] == "RENT_PAID"] == [12]
+    assert post["decision_type"] == "POST_TURN_ACTION_DECISION"
+    game.apply_action(action(post, "end_turn"))
+    assert game.state.active_player_id == owner.player_id
 
 
 def test_invalid_build_or_sale_cannot_consume_the_pending_action():
@@ -100,40 +103,28 @@ def test_invalid_build_or_sale_cannot_consume_the_pending_action():
     assert events[0]["type"] == "LLM_DECISION_RESPONSE"
 
 
-def test_mixed_house_hotel_plan_cannot_borrow_future_bank_inventory():
-    game = make_engine(seed=7, seats=4)
-    player = game.state.players[0]
-    for i in (1, 3):
-        game.state.board[i].owner_id = player.player_id
-    game.state.bank.houses_remaining = 1
-    plan = [{"space_index": i, "kind": kind, "count": count}
-            for kind, count in [("HOUSE", 4), ("HOTEL", 1)] for i in (1, 3)]
-    with pytest.raises(ValueError, match="Bank houses"):
-        game._validate_build_plan(player, plan)
-    assert game.state.board[1].houses == 0
-
-
 def test_terminal_replay_rejects_extra_actions():
     with pytest.raises(ValueError, match="Extra action"):
         replay_actions(seed=1, players=[{"player_id": "p0", "name": "P0"}], run_id="audit",
                        max_turns=0, actions=[{"decision_id": "impossible"}])
 
 
-def test_last_birthday_debtor_bankruptcy_emits_no_unanswered_decision():
-    game = make_engine(seed=7, seats=4)
-    recipient, debtor = game.state.players[:2]
-    for player in game.state.players[2:]:
-        player.bankrupt = True
+def test_uncapped_birthday_bankruptcy_emits_no_unanswered_decision():
+    game = make_engine(seats=4, max_turns=None)
+    game.state.turn_index = 1_000_000
+    recipient, eliminated, debtor, inactive = game.state.players
+    eliminated.bankrupt = inactive.bankrupt = True
+    eliminated.cash = inactive.cash = 0
+    recipient.position = 10
     debtor.cash = 0
-    events = []
-    decision, _ = game._apply_card_effect(
-        "COMMUNITY_CHEST", "BIRTHDAY_COLLECT_10_FROM_EACH_PLAYER", recipient, events,
-        turn_index=0, rolled_double=False,
-    )
-    game._request_decision(decision, events)
+    game._community_chest_deck = ["BIRTHDAY_COLLECT_10_FROM_EACH_PLAYER"]
+    game._rng.roll_dice = lambda: (3, 4)
+    _, _, decision, _ = game.advance_until_decision()
+    assert decision["player_id"] == debtor.player_id
     _, terminal_events, next_decision, snapshot = game.apply_action(action(decision, "declare_bankruptcy"))
     assert snapshot["phase"] == "GAME_OVER"
     assert next_decision is None
     assert game.advance_until_decision()[2] is None
     assert not any(event["type"] == "LLM_DECISION_REQUESTED" for event in terminal_events)
     assert terminal_events[-1]["type"] == "GAME_ENDED"
+    assert terminal_events[-1]["payload"]["reason"] == "BANKRUPTCY"

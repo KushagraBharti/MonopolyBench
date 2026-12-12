@@ -94,7 +94,7 @@ def test_partial_charge_blocks_siblings_and_transport_retry_after_settlement(tmp
     assert store.rows("SELECT state FROM calls") == [{"state": "failed"}]
 
 
-def test_replaying_saved_completion_preserves_the_generation_charge(tmp_path, monkeypatch):
+def test_recovered_charge_includes_later_generation_cost_even_after_replay(tmp_path, monkeypatch):
     store = JobStore(tmp_path)
     target = job(store, budget=1)
     payload = {"model": "test", "messages": [], "provider": {"only": ["openai"]}}
@@ -103,41 +103,9 @@ def test_replaying_saved_completion_preserves_the_generation_charge(tmp_path, mo
     def respond(request):
         requests.append(request.method)
         if request.method == "GET":
-            return httpx.Response(200, json={"data": {"is_byok": True, "upstream_inference_cost": 1}})
+            return httpx.Response(200, json={"data": {"is_byok": True, "upstream_inference_cost": 0.75}})
         assert json.loads(request.content) == payload
-        return httpx.Response(200, json={"model": "test", "provider": "openai", "id": "gen", "usage": {"cost": 0}})
-
-    mock_gateway(monkeypatch, respond)
-
-    async def run():
-        async with aclosing(CloudClient(store, target)) as client:
-            client.begin_decision("saved")
-            first = await client.create_chat_completion(**payload)
-            intent = client.directory / f"{first.call_id}.intent.json"
-            assert json.loads(intent.read_text())["payload"] == payload
-            await client.get_generation("gen")
-            assert budget_status(store, target)["reason"] == "budget"
-        async with aclosing(CloudClient(store, target)) as recovered:
-            recovered.begin_decision("saved")
-            assert (await recovered.create_chat_completion(**payload)).call_id == first.call_id
-            recovered.begin_decision("new")
-            with pytest.raises(OperationalPause) as exc:
-                await recovered.create_chat_completion(**payload)
-            assert exc.value.reason == "budget"
-
-    asyncio.run(run())
-    assert requests == ["POST", "GET"]
-    assert store.rows("SELECT total_cost FROM calls") == [{"total_cost": 1}]
-    assert store.job(target)["status"] == "queued" and not store.rows("SELECT * FROM pauses")
-
-
-def test_crash_after_response_write_recovers_missing_ledger_charge(tmp_path, monkeypatch):
-    store = JobStore(tmp_path)
-    target = job(store, budget=1)
-    payload = {"model": "test", "messages": [], "provider": {"only": ["openai"]}}
-
-    def respond(request):
-        return httpx.Response(200, json={"model": "test", "provider": "openai", "usage": {"cost": 1}})
+        return httpx.Response(200, json={"model": "test", "provider": "openai", "id": "gen", "usage": {"cost": 0.25}})
 
     def crash(*args):
         raise RuntimeError("before ledger update")
@@ -150,12 +118,27 @@ def test_crash_after_response_write_recovers_missing_ledger_charge(tmp_path, mon
             monkeypatch.setattr(client, "_record_result", crash)
             with pytest.raises(RuntimeError, match="before ledger update"):
                 await client.create_chat_completion(**payload)
+        intent, = store.rows("SELECT call_id FROM calls WHERE state='intent'")
         async with aclosing(CloudClient(store, target)) as recovered:
             recovered.begin_decision("saved")
-            assert (await recovered.create_chat_completion(**payload)).ok
+            first = await recovered.create_chat_completion(**payload)
+            assert first.ok and first.call_id == intent["call_id"]
+            assert json.loads((recovered.directory / f"{first.call_id}.intent.json").read_text())["payload"] == payload
+            assert store.rows("SELECT state, total_cost FROM calls") == [{"state": "responded", "total_cost": 0.25}]
+            await recovered.get_generation("gen")
             with pytest.raises(OperationalPause) as exc:
                 recovered.boundary()
             assert exc.value.reason == "budget"
+        # A second restart must not downgrade a settled bill to the gateway fee alone.
+        async with aclosing(CloudClient(store, target)) as replay:
+            replay.begin_decision("saved")
+            assert (await replay.create_chat_completion(**payload)).call_id == first.call_id
+            replay.begin_decision("new")
+            with pytest.raises(OperationalPause) as exc:
+                await replay.create_chat_completion(**payload)
+            assert exc.value.reason == "budget"
 
     asyncio.run(run())
-    assert store.rows("SELECT state, total_cost FROM calls") == [{"state": "responded", "total_cost": 1}]
+    assert requests == ["POST", "GET"]
+    assert store.rows("SELECT total_cost FROM calls") == [{"total_cost": 1}]
+    assert store.job(target)["status"] == "queued" and not store.rows("SELECT * FROM pauses")
