@@ -40,6 +40,26 @@ def test_login_rate_limit(cloud):
     assert client.post("/api/auth/login", json={"password": "password"}).status_code == 429
 
 
+def test_only_versioned_public_bundles_are_reusable(cloud, tmp_path, monkeypatch):
+    from monopoly_api import jobs_api
+    assets = tmp_path / "frontend/dist/assets"
+    assets.mkdir(parents=True)
+    source = b"/* static */" * 1000
+    (assets / "index-B5vTMDc5.js").write_bytes(source)
+    (assets / "index.js").write_bytes(source)
+    (assets.parent / "index.html").write_text("app")
+    monkeypatch.setattr(jobs_api, "resolve_repo_root", lambda: tmp_path)
+    with TestClient(create_cloud_app(tmp_path), base_url="https://testserver") as client:
+        bundle = client.get("/assets/index-B5vTMDc5.js", headers={"Accept-Encoding": "gzip"})
+        assert bundle.content == source and bundle.headers["content-encoding"] == "gzip"
+        assert "immutable" in bundle.headers["cache-control"]
+        assert client.get("/assets/index.js").headers["cache-control"] == "no-store"
+        assert client.get("/assets/missing-B5vTMDc5.js").headers["cache-control"] == "no-store"
+        client.post("/api/auth/login", json={"password": "password"})
+        for path in ("/", "/api/dashboard?view=cards"):
+            assert client.get(path).headers["cache-control"] == "no-store"
+
+
 def test_smoke_preparation_is_immutable_and_launch_idempotent(cloud, monkeypatch, tmp_path):
     import json
     path = tmp_path / "build.json"

@@ -9,6 +9,7 @@ import shutil
 import time
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -492,7 +493,8 @@ def create_cloud_app(root: Path | None = None) -> FastAPI:
 
     dist = resolve_repo_root() / "frontend" / "dist"
     if (dist / "assets").exists():
-        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+        # Leave session data, live streams and byte-range downloads untouched.
+        app.mount("/assets", GZipMiddleware(StaticFiles(directory=dist / "assets"), compresslevel=4), name="assets")
 
     @app.get("/{path:path}")
     def frontend(path: str):
