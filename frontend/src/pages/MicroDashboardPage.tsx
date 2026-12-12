@@ -1,31 +1,36 @@
-import { startTransition, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { NeoBadge, NeoButton } from '@/components/ui/NeoPrimitive'
 import { cn } from '@/components/ui/cn'
-import type { MicroScenario } from '@/net/contracts'
+import type { MicroLeaderboard, MicroResult, MicroScenario, MicroScenarioCard } from '@/net/contracts'
+import { BatchFailures } from '@/components/panels/BatchFailures'
 import {
   fetchMicroRun,
-  fetchMicroScenarios,
-  fetchMicroSuites,
+  fetchMicroCatalog,
   runMicroBatchStream,
   runMicroScenarioStream,
-  type MicroLeaderboard,
-  type MicroRunDetail,
-  type MicroScenarioSummary,
 } from '@/net/micro'
 
 type ScenarioCategory = MicroScenario['category']
 type RunState = 'idle' | 'running' | 'cancelled'
-type BatchResponseCard = {
-  scenarioId: string
-  title: string
+type ScenarioResponse = {
   status: 'running' | 'complete' | 'error'
   reasoning: string
   output: string
   scoreLabel?: string
-  scoreTotal?: number
-  actionName?: string
-  startedAt: number
+}
+
+const emptyResponse: ScenarioResponse = { status: 'running', reasoning: '', output: '' }
+
+function applyDelta(previous: ScenarioResponse, delta: { type: string; text?: string }): ScenarioResponse {
+  const { type, text } = delta
+  if (!text) return previous
+  if (type === 'reasoning_delta') return { ...previous, reasoning: previous.reasoning + text }
+  if (type === 'tool_name_delta') return { ...previous, output: previous.output + (previous.output ? '\n' : '') + `tool: ${text}` }
+  if (type === 'content_delta' || type === 'tool_arguments_delta' || type === 'raw_delta') {
+    return { ...previous, output: previous.output + text }
+  }
+  return previous
 }
 
 const CATEGORY_ORDER: ScenarioCategory[] = [
@@ -141,7 +146,7 @@ const CollapsibleOutput = ({
 )
 
 export const MicroDashboardPage = () => {
-  const [scenarios, setScenarios] = useState<MicroScenarioSummary[]>([])
+  const [scenarios, setScenarios] = useState<MicroScenarioCard[]>([])
   const [suiteId, setSuiteId] = useState('micro-v1')
   const [suiteIds, setSuiteIds] = useState<string[]>(['micro-v1'])
   const [expandedCategories, setExpandedCategories] = useState<Set<ScenarioCategory>>(new Set(CATEGORY_ORDER.slice(0, 3)))
@@ -153,21 +158,15 @@ export const MicroDashboardPage = () => {
   const [configExpanded, setConfigExpanded] = useState(true)
   const [reasoningExpanded, setReasoningExpanded] = useState(true)
   const [outputExpanded, setOutputExpanded] = useState(true)
-  const [streamingReasoning, setStreamingReasoning] = useState('')
-  const [streamingOutput, setStreamingOutput] = useState('')
-  const [batchReasoning, setBatchReasoning] = useState<Record<string, string>>({})
-  const [batchOutput, setBatchOutput] = useState<Record<string, string>>({})
-  const [batchResponses, setBatchResponses] = useState<Record<string, BatchResponseCard>>({})
+  const [responses, setResponses] = useState<Record<string, ScenarioResponse>>({})
   const [expandedScenarioResponses, setExpandedScenarioResponses] = useState<Record<string, boolean>>({})
-  const [batchCompleted, setBatchCompleted] = useState(0)
   const [batchTotal, setBatchTotal] = useState(0)
   const [streamStatus, setStreamStatus] = useState<string | null>(null)
   const [runState, setRunState] = useState<RunState>('idle')
   const [error, setError] = useState<string | null>(null)
   const [leaderboard, setLeaderboard] = useState<MicroLeaderboard | null>(null)
   const [batchId, setBatchId] = useState<string | null>(null)
-  const [latestRun, setLatestRun] = useState<MicroRunDetail | null>(null)
-  const runTokenRef = useRef(0)
+  const [latestRun, setLatestRun] = useState<MicroResult | null>(null)
   const streamAbortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -175,13 +174,11 @@ export const MicroDashboardPage = () => {
     const load = async () => {
       try {
         setLoading(true)
-        const [scenarioItems, suites] = await Promise.all([fetchMicroScenarios(), fetchMicroSuites()])
+        const { scenarios, suiteIds } = await fetchMicroCatalog()
         if (cancelled) return
-        setScenarios(scenarioItems)
-        setSuiteIds(suites.map((suite) => suite.suite_id))
-        startTransition(() => {
-          setSuiteId((current) => current || suites[0]?.suite_id || 'micro-v1')
-        })
+        setScenarios(scenarios)
+        setSuiteIds(suiteIds)
+        setSuiteId(current => suiteIds.includes(current) ? current : suiteIds[0] ?? 'micro-v1')
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : 'Failed to load micro dashboard data.')
@@ -195,11 +192,12 @@ export const MicroDashboardPage = () => {
     void load()
     return () => {
       cancelled = true
+      streamAbortRef.current?.abort()
     }
   }, [])
 
   const scenariosByCategory = useMemo(() => {
-    const grouped = new Map<ScenarioCategory, MicroScenarioSummary[]>()
+    const grouped = new Map<ScenarioCategory, MicroScenarioCard[]>()
     for (const category of CATEGORY_ORDER) {
       grouped.set(category, [])
     }
@@ -213,25 +211,6 @@ export const MicroDashboardPage = () => {
     () => scenarios.filter((scenario) => selectedScenarioIds.has(scenario.scenario_id)),
     [scenarios, selectedScenarioIds]
   )
-
-  const scenarioTitleById = useMemo(() => {
-    const titles = new Map<string, string>()
-    for (const scenario of scenarios) {
-      titles.set(scenario.scenario_id, scenario.title)
-    }
-    return titles
-  }, [scenarios])
-
-  const selectedCategoryCount = useMemo(() => {
-    let count = 0
-    for (const category of CATEGORY_ORDER) {
-      const categoryScenarios = scenariosByCategory.get(category) ?? []
-      if (categoryScenarios.length && categoryScenarios.every((scenario) => selectedScenarioIds.has(scenario.scenario_id))) {
-        count += 1
-      }
-    }
-    return count
-  }, [scenariosByCategory, selectedScenarioIds])
 
   const targetLabel =
     loading
@@ -287,308 +266,127 @@ export const MicroDashboardPage = () => {
     })
   }
 
-  const handleRun = async () => {
-    const token = runTokenRef.current + 1
-    runTokenRef.current = token
-    try {
-      setRunState('running')
-      setError(null)
-      setLatestRun(null)
-      setLeaderboard(null)
-      setBatchId(null)
-      setStreamingReasoning('')
-      setStreamingOutput('')
-      setBatchReasoning({})
-      setBatchOutput({})
-      setBatchResponses({})
-      setExpandedScenarioResponses({})
-      setBatchCompleted(0)
-      setBatchTotal(0)
-      setStreamStatus(null)
-      const modelValue = modelId.trim()
-      if (!modelValue) {
-        throw new Error('Model ID is required.')
-      }
-      streamAbortRef.current?.abort()
-      streamAbortRef.current = null
+  const clearOutput = () => {
+    setLatestRun(null)
+    setLeaderboard(null)
+    setBatchId(null)
+    setError(null)
+    setResponses({})
+    setExpandedScenarioResponses({})
+    setBatchTotal(0)
+    setStreamStatus(null)
+    setRunState('idle')
+  }
 
+  const handleRun = async () => {
+    if (streamAbortRef.current) return
+    clearOutput()
+    const model = modelId.trim()
+    if (!model) { setError('Model ID is required.'); return }
+    const controller = new AbortController()
+    const { signal } = controller
+    streamAbortRef.current = controller
+    setRunState('running')
+
+    // A card only exists once the server reports the task. The same record
+    // feeds both the card and the aggregate output, including partial streams.
+    const update = (id: string, change: (previous: ScenarioResponse) => ScenarioResponse) => {
+      if (signal.aborted) return
+      setResponses(current => ({ ...current, [id]: change(current[id] ?? emptyResponse) }))
+    }
+    try {
       if (selectedScenarios.length === 1) {
-        const payload = {
-          scenario_id: selectedScenarios[0].scenario_id,
-          openrouter_model_id: modelValue,
+        const id = selectedScenarios[0].scenario_id
+        const { run_id, result } = await runMicroScenarioStream({
+          scenario_id: id,
+          openrouter_model_id: model,
           name: displayName,
           prompt_condition: MICRO_PROMPT_CONDITION,
           reasoning: { effort: reasoningEffort },
-        }
-        const controller = new AbortController()
-        streamAbortRef.current = controller
-        const runResult = await runMicroScenarioStream(payload, {
-          signal: controller.signal,
-          onStatus: (event) => setStreamStatus(event.state),
-          onDelta: (event) => {
-            const text = event.text ?? ''
-            if (!text) return
-            if (event.type === 'reasoning_delta') {
-              setStreamingReasoning((current) => current + text)
-            } else if (event.type === 'content_delta') {
-              setStreamingOutput((current) => current + text)
-            } else if (event.type === 'tool_name_delta') {
-              setStreamingOutput((current) => current + (current ? '\n' : '') + `tool: ${text}`)
-            } else if (event.type === 'tool_arguments_delta' || event.type === 'raw_delta') {
-              setStreamingOutput((current) => current + text)
-            }
-          },
+        }, {
+          signal,
+          onStatus: event => { if (!signal.aborted) setStreamStatus(event.state) },
+          onDelta: event => update(id, previous => applyDelta(previous, event)),
         })
-        streamAbortRef.current = null
-        const { run_id } = runResult
-        if (runTokenRef.current !== token) return
-        const detail = await fetchMicroRun(run_id)
-        if (runTokenRef.current !== token) return
-        setLatestRun(detail)
+        if (signal.aborted) return
+        // Older streams may return only the run ID.
+        const resolved = result ?? (await fetchMicroRun(run_id)).result
+        if (signal.aborted) return
+        if (!resolved || resolved.run_id !== run_id || resolved.scenario_id !== id) {
+          throw new Error('Missing or mismatched scenario result.')
+        }
+        setLatestRun(resolved)
+        update(id, previous => ({
+          ...previous,
+          status: 'complete',
+          output: previous.output || JSON.stringify(resolved.outcome.action, null, 2),
+          scoreLabel: resolved.score.label,
+        }))
         return
       }
 
-      const batchPayload = {
+      const batch = await runMicroBatchStream({
         suite_id: suiteId,
-        openrouter_model_ids: [modelValue],
+        openrouter_model_ids: [model],
         prompt_condition: MICRO_PROMPT_CONDITION,
         reasoning: { effort: reasoningEffort },
-        scenario_ids: selectedScenarios.length ? selectedScenarios.map((scenario) => scenario.scenario_id) : null,
-      }
-      const firstWave = (selectedScenarios.length ? selectedScenarios : scenarios).slice(0, 20)
-      setBatchResponses(Object.fromEntries(firstWave.map((scenario, index) => [
-        scenario.scenario_id,
-        {
-          scenarioId: scenario.scenario_id,
-          title: scenario.title,
-          status: 'running' as const,
-          reasoning: '',
-          output: `Sent in wave 1 slot ${index + 1}. Waiting for streamed response...`,
-          startedAt: Date.now() + index,
+        scenario_ids: selectedScenarios.length ? selectedScenarios.map(item => item.scenario_id) : null,
+      }, {
+        signal,
+        onStatus: event => {
+          if (signal.aborted) return
+          setStreamStatus(event.wave_index ? `wave ${event.wave_index}` : event.state)
+          if (event.task_count != null) setBatchTotal(event.task_count)
         },
-      ])))
-      const controller = new AbortController()
-      streamAbortRef.current = controller
-      const batch = await runMicroBatchStream(batchPayload, {
-          signal: controller.signal,
-          onStatus: (event) => {
-            const wave = event.wave_index ? `wave ${event.wave_index}` : event.state
-            const completed = typeof event.completed_count === 'number' && typeof event.task_count === 'number'
-              ? ` ${event.completed_count}/${event.task_count}`
-              : ''
-            setStreamStatus(`${wave}${completed}`)
-            if (typeof event.task_count === 'number') {
-              setBatchTotal(event.task_count)
-            }
-            const waveScenarioIds = event.wave_scenario_ids ?? []
-            if (event.state === 'wave_started' && waveScenarioIds.length) {
-              setBatchResponses((current) => {
-                const next = { ...current }
-                for (const [index, scenarioId] of waveScenarioIds.entries()) {
-                  const previous = next[scenarioId]
-                  next[scenarioId] = {
-                    scenarioId,
-                    title: previous?.title ?? scenarioTitleById.get(scenarioId) ?? scenarioId,
-                    status: previous?.status ?? 'running',
-                    reasoning: previous?.reasoning ?? '',
-                    output: previous?.output ?? `Sent in wave ${event.wave_index ?? '?'} slot ${index + 1}. Waiting for streamed response...`,
-                    scoreLabel: previous?.scoreLabel,
-                    scoreTotal: previous?.scoreTotal,
-                    actionName: previous?.actionName,
-                    startedAt: previous?.startedAt ?? Date.now() + index,
-                  }
-                }
-                return next
-              })
-            }
-          },
-          onDelta: (event) => {
-            const text = event.text ?? ''
-            if (!text) return
-            const scenarioId = event.scenario_id
-            if (event.type === 'reasoning_delta') {
-              setBatchReasoning((current) => ({ ...current, [scenarioId]: `${current[scenarioId] ?? ''}${text}` }))
-              setBatchResponses((current) => ({
-                ...current,
-                [scenarioId]: {
-                  ...current[scenarioId],
-                  scenarioId,
-                  title: current[scenarioId]?.title ?? scenarioTitleById.get(scenarioId) ?? scenarioId,
-                  status: current[scenarioId]?.status ?? 'running',
-                  reasoning: `${current[scenarioId]?.reasoning ?? ''}${text}`,
-                  output: current[scenarioId]?.output ?? '',
-                  startedAt: current[scenarioId]?.startedAt ?? Date.now(),
-                },
-              }))
-            } else if (event.type === 'content_delta') {
-              setBatchOutput((current) => ({ ...current, [scenarioId]: `${current[scenarioId] ?? ''}${text}` }))
-              setBatchResponses((current) => ({
-                ...current,
-                [scenarioId]: {
-                  ...current[scenarioId],
-                  scenarioId,
-                  title: current[scenarioId]?.title ?? scenarioTitleById.get(scenarioId) ?? scenarioId,
-                  status: current[scenarioId]?.status ?? 'running',
-                  reasoning: current[scenarioId]?.reasoning ?? '',
-                  output: `${current[scenarioId]?.output ?? ''}${text}`,
-                  startedAt: current[scenarioId]?.startedAt ?? Date.now(),
-                },
-              }))
-            } else if (event.type === 'tool_name_delta') {
-              setBatchOutput((current) => ({
-                ...current,
-                [scenarioId]: `${current[scenarioId] ? `${current[scenarioId]}\n` : ''}tool: ${text}`,
-              }))
-              setBatchResponses((current) => {
-                const previous = current[scenarioId]
-                return {
-                  ...current,
-                  [scenarioId]: {
-                    ...previous,
-                    scenarioId,
-                    title: previous?.title ?? scenarioTitleById.get(scenarioId) ?? scenarioId,
-                    status: previous?.status ?? 'running',
-                    reasoning: previous?.reasoning ?? '',
-                    output: `${previous?.output ? `${previous.output}\n` : ''}tool: ${text}`,
-                    startedAt: previous?.startedAt ?? Date.now(),
-                  },
-                }
-              })
-            } else if (event.type === 'tool_arguments_delta' || event.type === 'raw_delta') {
-              setBatchOutput((current) => ({ ...current, [scenarioId]: `${current[scenarioId] ?? ''}${text}` }))
-              setBatchResponses((current) => ({
-                ...current,
-                [scenarioId]: {
-                  ...current[scenarioId],
-                  scenarioId,
-                  title: current[scenarioId]?.title ?? scenarioTitleById.get(scenarioId) ?? scenarioId,
-                  status: current[scenarioId]?.status ?? 'running',
-                  reasoning: current[scenarioId]?.reasoning ?? '',
-                  output: `${current[scenarioId]?.output ?? ''}${text}`,
-                  startedAt: current[scenarioId]?.startedAt ?? Date.now(),
-                },
-              }))
-            }
-          },
-          onScenarioStarted: (event) => {
-            setBatchOutput((current) => ({ ...current, [event.scenario_id]: current[event.scenario_id] ?? 'Started...' }))
-            setBatchResponses((current) => {
-              const previous = current[event.scenario_id]
-              return {
-                ...current,
-                [event.scenario_id]: {
-                  ...previous,
-                  scenarioId: event.scenario_id,
-                  title: previous?.title ?? scenarioTitleById.get(event.scenario_id) ?? event.scenario_id,
-                  status: 'running',
-                  reasoning: previous?.reasoning ?? '',
-                  output: previous?.output ?? 'Started. Waiting for streamed response...',
-                  startedAt: previous?.startedAt ?? Date.now(),
-                },
-              }
-            })
-          },
-          onScenarioResult: (event) => {
-            setBatchCompleted((current) => current + 1)
-            setBatchOutput((current) => ({
-              ...current,
-              [event.scenario_id]: JSON.stringify(event.action, null, 2),
-            }))
-            setBatchReasoning((current) => ({
-              ...current,
-              [event.scenario_id]: current[event.scenario_id] || event.action.private_thought || '',
-            }))
-            setBatchResponses((current) => ({
-              ...current,
-              [event.scenario_id]: {
-                ...current[event.scenario_id],
-                scenarioId: event.scenario_id,
-                title: current[event.scenario_id]?.title ?? scenarioTitleById.get(event.scenario_id) ?? event.scenario_id,
-                status: 'complete',
-                reasoning: current[event.scenario_id]?.reasoning || event.action.private_thought || '',
-                output: JSON.stringify(event.action, null, 2),
-                scoreLabel: event.score.label,
-                scoreTotal: event.score.total,
-                actionName: event.action.action,
-                startedAt: current[event.scenario_id]?.startedAt ?? Date.now(),
-              },
-            }))
-          },
-          onScenarioError: (event) => {
-            if (!event.scenario_id) return
-            setBatchCompleted((current) => current + 1)
-            setBatchResponses((current) => {
-              const previous = current[event.scenario_id!]
-              return {
-                ...current,
-                [event.scenario_id!]: {
-                  ...previous,
-                  scenarioId: event.scenario_id!,
-                  title: previous?.title ?? scenarioTitleById.get(event.scenario_id!) ?? event.scenario_id!,
-                  status: 'error',
-                  reasoning: previous?.reasoning ?? '',
-                  output: event.message ?? 'Scenario failed.',
-                  startedAt: previous?.startedAt ?? Date.now(),
-                },
-              }
-            })
-          },
-        })
-      streamAbortRef.current = null
-      if (runTokenRef.current !== token) return
+        onScenarioStarted: event => update(event.scenario_id, previous => previous),
+        onDelta: event => update(event.scenario_id, previous => applyDelta(previous, event)),
+        onScenarioResult: event => update(event.scenario_id, previous => ({
+          ...previous,
+          status: 'complete',
+          output: JSON.stringify(event.action, null, 2),
+          scoreLabel: event.score.label,
+        })),
+        onScenarioError: event => {
+          if (event.scenario_id) update(event.scenario_id, previous => ({
+            ...previous, status: 'error', output: event.message || 'Scenario failed.',
+          }))
+        },
+      })
+      if (signal.aborted) return
       setBatchId(batch.batch_id)
       setLeaderboard(batch.leaderboard)
     } catch (err) {
-      if (runTokenRef.current === token) {
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          setRunState('cancelled')
-        } else {
-          setError(err instanceof Error ? err.message : 'Micro run failed.')
-        }
+      if (!signal.aborted) {
+        setStreamStatus(null)
+        setError(err instanceof Error ? err.message : 'Micro run failed.')
       }
     } finally {
-      if (runTokenRef.current === token) {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null
         setRunState('idle')
       }
     }
   }
 
   const handleCancel = () => {
-    runTokenRef.current += 1
     streamAbortRef.current?.abort()
     streamAbortRef.current = null
+    setStreamStatus(null)
     setRunState('cancelled')
   }
 
   const handleClear = () => {
     setSelectedScenarioIds(new Set())
-    setLatestRun(null)
-    setLeaderboard(null)
-    setBatchId(null)
-    setError(null)
-    setStreamingReasoning('')
-    setStreamingOutput('')
-    setBatchReasoning({})
-    setBatchOutput({})
-    setBatchResponses({})
-    setExpandedScenarioResponses({})
-    setBatchCompleted(0)
-    setBatchTotal(0)
-    setStreamStatus(null)
-    setRunState('idle')
+    clearOutput()
   }
 
-  const formatBatchText = (items: Record<string, string>) =>
-    Object.entries(items)
-      .map(([scenarioId, text]) => `### ${scenarioId}\n${text || 'No text captured.'}`)
-      .join('\n\n')
-
-  const finalReasoning = streamingReasoning || formatBatchText(batchReasoning) || latestRun?.decision_bundle?.final_action?.private_thought || ''
-  const finalOutput = streamingOutput || formatBatchText(batchOutput) || (
-    latestRun?.decision_bundle?.final_action
-      ? JSON.stringify(latestRun.decision_bundle.final_action, null, 2)
-      : ''
-  )
+  const responseEntries = Object.entries(responses)
+  const batchCompleted = responseEntries.filter(([, response]) => response.status !== 'running').length
+  const failed = responseEntries.filter(([, response]) => response.status === 'error')
+  const responseText = (field: 'reasoning' | 'output') => responseEntries
+    .filter(([, response]) => response[field])
+    .map(([id, response]) => batchTotal ? `### ${id}\n${response[field]}` : response[field])
+    .join('\n\n')
 
   const toggleScenarioResponse = (scenarioId: string) => {
     setExpandedScenarioResponses((current) => ({
@@ -654,7 +452,7 @@ export const MicroDashboardPage = () => {
                     <div className="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
                       <FieldShell>
                         <FieldLabel>Suite</FieldLabel>
-                        <select value={suiteId} onChange={(event) => setSuiteId(event.target.value)} className={inputClass}>
+                        <select value={suiteId} disabled={isRunning} onChange={(event) => setSuiteId(event.target.value)} className={inputClass}>
                           {suiteIds.map((item) => (
                             <option key={item} value={item}>
                               {item}
@@ -667,6 +465,7 @@ export const MicroDashboardPage = () => {
                         <FieldLabel>Reasoning</FieldLabel>
                         <select
                           value={reasoningEffort}
+                          disabled={isRunning}
                           onChange={(event) => setReasoningEffort(event.target.value as (typeof reasoningOptions)[number])}
                           className={inputClass}
                         >
@@ -684,13 +483,14 @@ export const MicroDashboardPage = () => {
                         <FieldLabel>Model ID</FieldLabel>
                         <input
                           value={modelId}
+                          disabled={isRunning}
                           onChange={(event) => setModelId(event.target.value)}
                           className={cn(inputClass, 'font-mono')}
                         />
                       </FieldShell>
                       <FieldShell>
                         <FieldLabel>Display Name</FieldLabel>
-                        <input value={displayName} onChange={(event) => setDisplayName(event.target.value)} className={inputClass} />
+                        <input value={displayName} disabled={isRunning} onChange={(event) => setDisplayName(event.target.value)} className={inputClass} />
                       </FieldShell>
                     </div>
 
@@ -713,7 +513,7 @@ export const MicroDashboardPage = () => {
                       <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Target</div>
                     </div>
                     <div>
-                      <div className="text-2xl font-black tabular-nums">{selectedCategoryCount || CATEGORY_ORDER.length}</div>
+                      <div className="text-2xl font-black tabular-nums">{selectedCategoryLabels.length || CATEGORY_ORDER.length}</div>
                       <div className="text-[9px] font-black uppercase tracking-[0.14em] text-gray-500">Groups</div>
                     </div>
                   </div>
@@ -726,10 +526,7 @@ export const MicroDashboardPage = () => {
                   <NeoButton type="button" variant="ghost" className="justify-center text-[11px]" disabled={!isRunning} onClick={handleCancel}>
                     Cancel
                   </NeoButton>
-                  <NeoButton type="button" variant="ghost" className="justify-center text-[11px]" disabled title="Micro jobs currently run as synchronous API requests.">
-                    Pause
-                  </NeoButton>
-                  <NeoButton type="button" variant="secondary" className="justify-center text-[11px]" disabled={isRunning} onClick={handleClear}>
+                  <NeoButton type="button" variant="secondary" className="col-span-2 justify-center text-[11px]" disabled={isRunning} onClick={handleClear}>
                     Clear
                   </NeoButton>
                 </div>
@@ -742,6 +539,14 @@ export const MicroDashboardPage = () => {
                 </a>
               </aside>
             </div>
+            {error ? (
+              <p role="alert" className="mt-4 max-h-40 overflow-auto rounded-[4px] border-2 border-neo-red bg-neo-pink/10 p-3 text-sm break-words">{error}</p>
+            ) : null}
+            <BatchFailures leaderboard={leaderboard} />
+            {failed.length ? <details className="mt-3 text-sm">
+              <summary>{failed.length} failed scenarios</summary>
+              {failed.map(([id, response]) => <p key={id}><strong>{id}</strong> {response.output}</p>)}
+            </details> : null}
           </section>
 
           <section className="grid gap-4 xl:grid-cols-3">
@@ -756,7 +561,7 @@ export const MicroDashboardPage = () => {
                     <div className="flex min-w-0 items-center gap-3">
                       <ScenarioCheckbox
                         checked={allSelected}
-                        disabled={!categoryScenarios.length}
+                        disabled={isRunning || !categoryScenarios.length}
                         label={`Toggle ${formatLabel(category)}`}
                         onChange={() => setCategorySelected(category, !allSelected)}
                       />
@@ -779,9 +584,9 @@ export const MicroDashboardPage = () => {
                     <div className="mt-3 max-h-[18rem] space-y-2 overflow-y-auto pr-1 brutal-scroll">
                       {categoryScenarios.map((scenario) => {
                         const checked = selectedScenarioIds.has(scenario.scenario_id)
-                        const response = batchResponses[scenario.scenario_id]
+                        const response = responses[scenario.scenario_id]
                         const expandedResponse = Boolean(expandedScenarioResponses[scenario.scenario_id])
-                        const responseStatus = response?.status ?? (checked && isRunning ? 'running' : null)
+                        const responseStatus = response?.status === 'running' && !isRunning ? 'interrupted' : response?.status
                         return (
                           <div
                             key={scenario.scenario_id}
@@ -793,6 +598,8 @@ export const MicroDashboardPage = () => {
                             <div className="flex items-start gap-2">
                               <button
                                 type="button"
+                                disabled={isRunning}
+                                aria-pressed={checked}
                                 onClick={() => toggleScenario(scenario.scenario_id)}
                                 className={cn(
                                   'mt-0.5 grid size-8 shrink-0 place-items-center rounded-[2px] border-[1.5px] text-[12px] font-black',
@@ -804,6 +611,7 @@ export const MicroDashboardPage = () => {
                               </button>
                               <button
                                 type="button"
+                                disabled={isRunning}
                                 onClick={() => toggleScenario(scenario.scenario_id)}
                                 className="min-w-0 flex-1 text-left"
                               >
@@ -821,11 +629,12 @@ export const MicroDashboardPage = () => {
                                 ) : null}
                               </button>
                             </div>
-                            {checked ? (
-                              <div className="mt-3 border-t border-white/15 pt-2">
+                            {checked || response ? (
+                              <div className={cn("mt-3 border-t pt-2", checked ? "border-white/15" : "border-black/15")}>
                                 <div className="flex flex-wrap items-center gap-2">
                                   <button
                                     type="button"
+                                    aria-expanded={expandedResponse}
                                     onClick={() => toggleScenarioResponse(scenario.scenario_id)}
                                     className={cn(
                                       'rounded-[3px] border px-2 py-1 text-[9px] font-black uppercase transition-all duration-100',
@@ -848,13 +657,13 @@ export const MicroDashboardPage = () => {
                                     <div className="rounded-[6px] border border-white/15 bg-white p-2">
                                       <div className="text-[9px] font-black uppercase tracking-[0.16em] text-gray-500">Reasoning</div>
                                       <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-gray-800 brutal-scroll">
-                                        {response?.reasoning || 'Waiting for reasoning...'}
+                                        {response?.reasoning || (isRunning ? 'Waiting for reasoning…' : 'No reasoning recorded.')}
                                       </pre>
                                     </div>
                                     <div className="rounded-[6px] border border-white/15 bg-white p-2">
                                       <div className="text-[9px] font-black uppercase tracking-[0.16em] text-gray-500">Output</div>
                                       <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-gray-800 brutal-scroll">
-                                        {response?.output || 'Waiting for output...'}
+                                        {response?.output || (isRunning ? 'Waiting for output…' : 'No output recorded.')}
                                       </pre>
                                     </div>
                                   </div>
@@ -899,39 +708,45 @@ export const MicroDashboardPage = () => {
                 <div>
                   <div className="text-[10px] font-black uppercase tracking-[0.22em] text-gray-500">Latest Output</div>
                   <div className="mt-1 text-xl font-black uppercase">
-                    {latestRun ? 'Single Run' : leaderboard ? 'Batch Leaderboard' : isRunning ? 'Streaming Run' : runState === 'cancelled' ? 'Cancelled Locally' : 'Ready'}
+                    {latestRun ? 'Single Run' : leaderboard ? 'Batch Leaderboard' : isRunning ? 'Streaming Run' : runState === 'cancelled' ? 'Cancelled Locally' : error ? 'Run failed' : 'Ready'}
                   </div>
                 </div>
-                {batchId ? <NeoBadge variant="info">{batchId}</NeoBadge> : latestRun ? <NeoBadge variant="success">{latestRun.result?.score.label}</NeoBadge> : null}
+                {batchId ? <NeoBadge variant="info">{batchId}</NeoBadge> : latestRun ? <NeoBadge variant="success">{latestRun.score.label}</NeoBadge> : null}
               </div>
 
-              {latestRun || isRunning || streamingReasoning || streamingOutput ? (
+              {latestRun || isRunning || (!leaderboard && responseEntries.length) ? (
                 <div className="mt-4 grid gap-3 md:grid-cols-3">
                   <div className="rounded-[8px] border border-black/10 bg-neo-bg/70 p-3">
                     <div className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">Action</div>
-                    <div className="mt-1 font-mono text-sm">{latestRun?.decision_bundle?.final_action?.action ?? 'n/a'}</div>
+                    <div className="mt-1 font-mono text-sm">{latestRun?.outcome.action.action ?? 'n/a'}</div>
                   </div>
                   <div className="rounded-[8px] border border-black/10 bg-white p-3">
                     <div className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">Score</div>
-                    <div className="mt-1 text-2xl font-black">{latestRun?.result?.score.total ?? latestRun?.summary.result.score?.total ?? 'n/a'}</div>
+                    <div className="mt-1 text-2xl font-black">{latestRun?.score.total ?? 'n/a'}</div>
                   </div>
                   <div className="rounded-[8px] border border-black/10 bg-white p-3">
                     <div className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">Latency</div>
-                    <div className="mt-1 text-2xl font-black">{latestRun?.summary.result.latency_ms ?? 0} ms</div>
+                    <div className="mt-1 text-2xl font-black">{latestRun?.outcome.latency_ms == null ? 'n/a' : `${latestRun.outcome.latency_ms} ms`}</div>
                   </div>
                   <div className="rounded-[8px] border border-black/10 bg-white p-3 text-[11px] leading-relaxed text-gray-600 md:col-span-3">
-                    {latestRun?.decision_bundle?.final_action?.public_message || 'No public message.'}
+                    {latestRun?.outcome.action.public_message || 'No public message.'}
                   </div>
+                  {latestRun?.outcome.action.private_thought ? (
+                    <details className="text-sm md:col-span-3">
+                      <summary>Private thought</summary>
+                      <p className="whitespace-pre-wrap">{latestRun.outcome.action.private_thought}</p>
+                    </details>
+                  ) : null}
                   <div className="grid gap-3 md:col-span-3">
                     <CollapsibleOutput
                       title="Reasoning"
-                      value={finalReasoning}
+                      value={reasoningExpanded ? responseText('reasoning') : ''}
                       expanded={reasoningExpanded}
                       onToggle={() => setReasoningExpanded((current) => !current)}
                     />
                     <CollapsibleOutput
                       title="Output"
-                      value={finalOutput}
+                      value={outputExpanded ? responseText('output') : ''}
                       expanded={outputExpanded}
                       onToggle={() => setOutputExpanded((current) => !current)}
                     />
@@ -963,7 +778,7 @@ export const MicroDashboardPage = () => {
                     </tbody>
                   </table>
                 </div>
-              ) : (
+              ) : leaderboard ? <p className="mt-4 text-sm">No completed scenarios to score.</p> : (
                 <div className="mt-4 rounded-[8px] border border-dashed border-black/20 bg-neo-bg/70 p-4 text-sm text-gray-600">
                   Select categories or individual scenarios, then start a run. With no selection, Start targets the full suite.
                 </div>
@@ -983,12 +798,6 @@ export const MicroDashboardPage = () => {
                   <NeoBadge variant="neutral">Full Suite</NeoBadge>
                 )}
               </div>
-              {error ? (
-                <div className="mt-4 rounded-[8px] border border-neo-pink/50 bg-neo-pink/10 p-3 text-[11px] leading-relaxed text-gray-700">
-                  <div className="font-black uppercase text-neo-red">Error</div>
-                  <div className="mt-1">{error}</div>
-                </div>
-              ) : null}
             </aside>
           </section>
         </main>
