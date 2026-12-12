@@ -75,10 +75,13 @@ def replay_actions(
         engine._apply_action(action_payload, events, decision_meta=decision_meta)
 
     if operator_stop is not None:
-        event_count = operator_stop.get("event_count")
-        reason = operator_stop.get("reason")
-        if (operator_stop.get("schema_version") != "v1" or operator_stop.get("run_id") != run_id
-                or type(operator_stop.get("action_count")) is not int or operator_stop["action_count"] != action_count
+        fields = {"schema_version", "run_id", "action_count", "event_count", "reason"}
+        if not isinstance(operator_stop, dict) or operator_stop.keys() != fields:
+            raise ValueError("Invalid operator stop fields.")
+        event_count = operator_stop["event_count"]
+        reason = operator_stop["reason"]
+        if (operator_stop["schema_version"] != "v1" or operator_stop["run_id"] != run_id
+                or type(operator_stop["action_count"]) is not int or operator_stop["action_count"] != action_count
                 or type(event_count) is not int or event_count < 0
                 or not isinstance(reason, str) or not reason.strip() or reason in {"TURN_LIMIT", "BANKRUPTCY"}):
             raise ValueError("Invalid operator stop metadata.")

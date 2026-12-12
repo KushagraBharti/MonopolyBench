@@ -361,8 +361,9 @@ def test_cli_stop_replays_only_the_recorded_action_boundary(tmp_path, monkeypatc
     assert stop["action_count"] == limit
     with pytest.raises(ValueError, match="operator-stopped"):
         _resume_run(files)
-    for field, wrong in [("run_id", "other"), ("action_count", limit + 1), ("event_count", len(events)),
-                         ("action_count", bool(limit)), ("reason", "TURN_LIMIT"), ("reason", "OTHER")]:
+    for field, wrong in [("extra", "unexpected"), ("run_id", "other"), ("action_count", limit + 1),
+                         ("event_count", len(events)), ("action_count", bool(limit)),
+                         ("reason", "TURN_LIMIT"), ("reason", "OTHER")]:
         stop_path.write_text(json.dumps({**stop, field: wrong}))
         assert build_replay_verification_report(files)["status"] == "failed"
     stop_path.unlink()
