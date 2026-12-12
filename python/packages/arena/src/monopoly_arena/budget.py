@@ -89,32 +89,44 @@ def budget_status(store: JobStore, job_id: str) -> BudgetStatus:
     is a recorded-spend threshold, not a reservation or guaranteed hard cap;
     concurrent/in-flight requests can overshoot. No ledger or job state changes.
     """
-    return _read_budget(store, job_id, check_controls=False)
-
-
-def _read_budget(store: JobStore, job_id: str, *, check_controls: bool) -> BudgetStatus:
     with store.connect() as db:
         db.execute("BEGIN")
-        job = db.execute("""SELECT jobs.status,pause_reason,jobs.config_json,campaign_id,
-            campaigns.config_json AS campaign_config FROM jobs
-            LEFT JOIN campaigns USING(campaign_id) WHERE job_id=?""", (job_id,)).fetchone()
-        if job is None:
-            raise KeyError(job_id)
-        if check_controls:
-            pause = store.control_pause(db)
-            if pause:
-                raise OperationalPause(pause)
-            if job["status"] in {"paused", "cancelled"}:
-                raise OperationalPause(job["pause_reason"] or "operator")
-        scopes: list[BudgetScope] = []
-        limit = _limit(job["config_json"])
+        return _status(db, _job(db, job_id))
+
+
+def _job(db: sqlite3.Connection, job_id: str) -> sqlite3.Row:
+    job = db.execute("""SELECT jobs.job_id,jobs.status,pause_reason,jobs.config_json,campaign_id,
+        campaigns.config_json AS campaign_config FROM jobs
+        LEFT JOIN campaigns USING(campaign_id) WHERE job_id=?""", (job_id,)).fetchone()
+    if job is None:
+        raise KeyError(job_id)
+    return job
+
+
+def _status(db: sqlite3.Connection, job: sqlite3.Row) -> BudgetStatus:
+    scopes: list[BudgetScope] = []
+    limit = _limit(job["config_json"])
+    if limit is not None:
+        scopes.append(_scope("job", limit, db.execute(_JOB_CALLS, (job["job_id"],))))
+    if job["campaign_config"] is not None:
+        limit = _limit(job["campaign_config"])
         if limit is not None:
-            scopes.append(_scope("job", limit, db.execute(_JOB_CALLS, (job_id,))))
-        if job["campaign_config"] is not None:
-            limit = _limit(job["campaign_config"])
-            if limit is not None:
-                scopes.append(_scope("campaign", limit, db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],))))
-        return _decide(scopes)
+            scopes.append(_scope("campaign", limit, db.execute(_CAMPAIGN_CALLS, (job["campaign_id"],))))
+    return _decide(scopes)
+
+
+def check_worker(store: JobStore, db: sqlite3.Connection, job_id: str, *, settling: bool = False) -> None:
+    """Admit a step or a new call in the caller's ledger transaction."""
+    job = _job(db, job_id)
+    pause = store.control_pause(db)
+    if pause:
+        raise OperationalPause(pause)
+    if job["status"] not in {"running", "queued", "recovering"}:
+        raise OperationalPause(job["pause_reason"] or "operator")
+    # Finishing an interrupted request can require only its saved response.
+    # Every fresh POST, including a retry, still requires a spending check.
+    if not settling:
+        _require_budget(_status(db, job))
 
 
 _COST_COLUMNS = "calls.is_byok, calls.usage_cost, calls.upstream_cost, calls.total_cost, calls.cost_status"
@@ -200,12 +212,14 @@ def campaign_budget_statuses(store: JobStore, campaign_id: str) -> dict[str, Bud
         return read_job_spending(db, jobs, include_costs=False)[0]
 
 
-def check_budget(store: JobStore, job_id: str, *, check_controls: bool = False) -> None:
-    """Raise OperationalPause with budget_status reason/detail when blocked."""
-    status = _read_budget(store, job_id, check_controls=check_controls)
+def _require_budget(status: BudgetStatus) -> None:
     if status["reason"] is not None:
         raise OperationalPause(status["reason"], status["detail"])
 
 
-# Both names expose the same read-only guard for API admission and client use.
+def check_budget(store: JobStore, job_id: str) -> None:
+    """Raise OperationalPause with budget_status reason/detail when blocked."""
+    _require_budget(budget_status(store, job_id))
+
+
 budget_guard = check_budget

@@ -118,9 +118,11 @@ async def play(store: JobStore, job_id: str, execution_id: str) -> None:
             files.write_snapshot(snapshot)
 
     heart = asyncio.create_task(heartbeat())
+    settling = runner._recovered_pending_decision_id is not None
     try:
         while not runner._engine.is_game_over():
-            client.boundary()
+            client.boundary(settling=settling)
+            settling = False
             _, events, decision, snapshot = runner._engine.advance_until_decision(max_steps=1)
             if events:
                 with journal.transition("advance", snapshot=snapshot):
