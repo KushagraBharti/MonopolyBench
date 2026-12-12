@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { getApiBaseUrl, getWsUrl, WsClient } from '@/net/ws';
+import { getApiBaseUrl, subscribeLive } from '@/net/ws';
 import { useGameStore, type RunStatusPlayer } from '@/state/store';
 import { Board } from '@/components/board/Board';
 import { BoardEffectsLayer } from '@/components/board/BoardEffectsLayer';
@@ -41,17 +41,12 @@ export const LiveBenchPage = () => {
     return 'IDLE';
   }, [runStatus.running, runStatus.paused, runStatus.runId, snapshot?.phase]);
 
-  useEffect(() => {
-    const client = new WsClient(getWsUrl(), {
-      onHello: (payload) => setRunStatus({ runId: payload.run_id }),
-      onSnapshot: setSnapshot,
-      onEvent: pushEvent,
-      onError: (payload) => setStatus('disconnected', payload.message),
-      onStatusChange: setStatus,
-    });
-    client.connect();
-    return () => client.close();
-  }, [pushEvent, setRunStatus, setSnapshot, setStatus]);
+  useEffect(() => subscribeLive({
+    onHello: runId => setRunStatus({ runId }),
+    onSnapshot: setSnapshot,
+    onEvent: pushEvent,
+    onStatusChange: setStatus,
+  }), [pushEvent, setRunStatus, setSnapshot, setStatus]);
 
   useEffect(() => {
     let active = true;
