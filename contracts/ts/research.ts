@@ -9,6 +9,12 @@ export type LongHorizonSeedEntry = {
   rationale: string
 }
 
+/** Previously observed seeds outside the registered cohorts. Never a draw pool. */
+export type SeedExclusions = {
+  schema_version: 'v1'
+  groups: Record<string, number[]>
+}
+
 export type LongHorizonSeedCohort = {
   cohort_id: string
   version: string

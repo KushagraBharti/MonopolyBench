@@ -5,6 +5,22 @@
   "type": "object",
   "additionalProperties": true,
   "$defs": {
+    "seedExclusions": {
+      "type": "object",
+      "required": ["schema_version", "groups"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": "v1"},
+        "groups": {
+          "type": "object",
+          "required": ["relay_history", "railway_publication", "archived_fixtures"],
+          "additionalProperties": {
+            "type": "array", "uniqueItems": true, "minItems": 1,
+            "items": {"type": "integer", "minimum": 1, "maximum": 4294967295}
+          }
+        }
+      }
+    },
     "promptPipelineMarker": {
       "type": "object",
       "additionalProperties": true,

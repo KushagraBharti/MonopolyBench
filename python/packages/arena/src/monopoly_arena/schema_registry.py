@@ -67,6 +67,8 @@ def get_schema(schema_id: str) -> dict[str, Any]:
 
 @lru_cache(maxsize=16)
 def schema_validator(schema_id: str) -> Draft202012Validator:
+    if "#/" in schema_id:
+        return Draft202012Validator({"$ref": schema_id}, registry=get_schema_registry())
     schema = get_schema(schema_id)
     validator_cls = validator_for(schema)
     validator_cls.check_schema(schema)

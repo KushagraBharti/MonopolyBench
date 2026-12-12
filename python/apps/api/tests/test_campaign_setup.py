@@ -24,15 +24,14 @@ def save(client, prepared, key="save-test-key"):
 def test_prepare_save_export_preserve_review_and_do_not_start(setup_client, tmp_path):
     client, store, _ = setup_client
     prepared = prepare(client, seed_blocks=2, concurrency=8)
-    from jsonschema import Draft202012Validator
-    from referencing import Registry, Resource
-    from monopoly_arena.research_registry import research_dir
-    schemas = research_dir().parent / "schemas"
-    registry = Registry().with_resources((p.name, Resource.from_contents(json.loads(p.read_text()))) for p in schemas.glob("*.json"))
-    Draft202012Validator({"$ref": "cloud.schema.json#/$defs/campaignPreparation"}, registry=registry).validate(prepared)
+    from monopoly_arena.schema_registry import schema_validator
+    schema_validator("cloud.schema.json#/$defs/campaignPreparation").validate(prepared)
     assert prepared["readiness"]["can_start"]
     assert len(prepared["cells"]) == 8 and not store.rows("SELECT * FROM campaigns")
     draw = prepared["config"]["research_freeze"]["seed_draw"]["content"]
+    # Empty databases still reserve zero, previously published blocks, and
+    # pilots that are archived outside the packaged campaign registry.
+    assert {0, 73001, 73002, 751774554, 2506298840, 2573692901, 2766649504, 3648314310} <= set(draw["excluded_seeds"])
     entropy = bytes.fromhex(draw["entropy_hex"])
     assert hashlib.sha256(entropy).hexdigest() == draw["entropy_sha256"]
     for row in draw["seeds"]:

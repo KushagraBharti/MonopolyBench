@@ -1,6 +1,5 @@
 """Dashboard totals, section isolation and authenticated export downloads."""
 import asyncio
-import json
 
 from monopoly_arena.cloud_campaign import run_config
 from monopoly_arena.finalizer import finalize
@@ -10,13 +9,8 @@ from test_campaign_setup import prepare, save
 
 
 def validate(value, definition):
-    from jsonschema import Draft202012Validator
-    from referencing import Registry, Resource
-    from monopoly_arena.research_registry import research_dir
-    schemas = research_dir().parent / "schemas"
-    registry = Registry().with_resources((path.name, Resource.from_contents(json.loads(path.read_text()))) for path in schemas.glob("*.json"))
-    Draft202012Validator({"$ref": "cloud.schema.json#/$defs/" + definition}, registry=registry).validate(value)
-
+    from monopoly_arena.schema_registry import schema_validator
+    schema_validator("cloud.schema.json#/$defs/" + definition).validate(value)
 
 def test_dashboard_counts_all_rows_and_separates_sections(setup_client):
     client, store, _ = setup_client

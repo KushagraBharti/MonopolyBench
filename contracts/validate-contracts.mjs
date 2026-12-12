@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -130,6 +131,16 @@ for (const [index, space] of board.spaces.entries()) {
 }
 uniqueIds(check("taxonomy/failure_taxonomy.json", "failure_finding.taxonomy").labels, "label_id");
 const { cohorts } = check("research/monopoly_long_v1_seed_registry.json", examples.research_seed_registry);
+const { groups } = check("research/seed_exclusions.json", "research_registry.seedExclusions");
+const reserved = new Set(Object.values(cohorts).flatMap(cohort => cohort.seeds.map(row => row.seed)));
+for (const seed of Object.values(groups).flat()) reserved.add(seed);
+// Full checkouts include frozen runs that are intentionally absent from a release image.
+if (existsSync(path("../.git"))) {
+  const runs = execFileSync("git", ["ls-files", "-z", "--", "*run_config.json"], { cwd: path(".."), encoding: "utf8" });
+  for (const name of runs.split("\0").filter(Boolean)) {
+    requireIds(name, [parse(read("../" + name), name).seed], reserved);
+  }
+}
 const { actors, rosters } = check("research/monopoly_long_v1_model_rosters.json", examples.research_model_roster);
 const actorIds = new Set(Object.keys(actors));
 for (const roster of Object.values(rosters)) requireIds(roster.roster_id, roster.actor_ids, actorIds);
@@ -159,6 +170,8 @@ const unclaimed = new Set(readdirSync(path("../" + recordsDir), { recursive: tru
   .filter(name => name.endsWith(".json")).map(name => recordsDir + "/" + name.replaceAll("\\", "/")));
 for (const campaign of campaigns) {
   const id = campaign.campaign_id;
+  requireIds(id, campaign.seeds ?? [], reserved);
+  requireIds(id, campaign.research_freeze?.seed_draw?.content.excluded_seeds ?? [], reserved);
   if (!Object.hasOwn(rosters, campaign.model_roster)) throw new Error(`${id} has an unknown roster`);
   if (!campaign.seeds && !Object.hasOwn(cohorts, campaign.seed_cohort)) throw new Error(`${id} has an unknown cohort`);
   for (const [key, record] of Object.entries(campaign.research_freeze ?? {})) {
