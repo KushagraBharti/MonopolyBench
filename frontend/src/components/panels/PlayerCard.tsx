@@ -24,7 +24,7 @@ export function PlayerCard({ player, snapshot, modelId, latestThought, deedHighl
 
   return <NeoCard data-player-card-id={id} className={cn(
     'min-w-0 p-2.5 flex flex-col gap-2',
-    active && 'bg-yellow-50 border-yellow-500 shadow-[3px_3px_0_0_#eab308]',
+    active && 'bg-yellow-50 border-yellow-500',
     state?.bankrupt && 'bg-gray-50 opacity-70',
   )}>
     <header>

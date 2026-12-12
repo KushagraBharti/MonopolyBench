@@ -181,8 +181,8 @@ export const Inspector = ({ jobId }: { jobId?: string }) => {
                         key={event.event_id}
                         className={cn(
                           "flex items-baseline gap-2 px-2.5 py-1.5 border-b border-gray-100/80 font-mono text-[10px] hover:bg-blue-50/50 transition-colors",
-                          isThought && "bg-gray-50/60 text-gray-500 italic",
-                          isFocused && "bg-neo-yellow/30"
+                          isThought && "text-gray-500 italic",
+                          isFocused ? "bg-neo-yellow/30" : isThought && "bg-gray-50/60"
                         )}
                       >
                         <span className="w-8 shrink-0 text-gray-400 tabular-nums">#{event.turn_index}</span>

@@ -78,6 +78,30 @@ body,
 }
 
 @layer components {
+  [data-board-root] {
+    @apply relative p-3;
+  }
+
+  .neo-card {
+    @apply bg-white border-2 border-black rounded-[3px] shadow-neo;
+  }
+
+  .neo-button {
+    @apply min-h-10 px-6 py-2 font-bold uppercase tracking-normal transition-all duration-100 active:translate-y-0.5 active:shadow-none border-2 border-black shadow-neo rounded-[3px] select-none disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-inherit;
+  }
+
+  .neo-badge {
+    @apply inline-flex items-center px-2 py-0.5 border-[1.5px] text-[10px] font-bold uppercase tracking-wide rounded-[2px] bg-gray-100 text-gray-700 border-gray-300;
+  }
+
+  .bench-link {
+    @apply inline-flex min-h-8 items-center justify-center rounded-[2px] border-[1.5px] border-black bg-white px-2 text-[10px] font-bold uppercase shadow-neo-sm hover:-translate-y-px hover:shadow-neo transition-all duration-100;
+  }
+
+  .bench-link[aria-pressed=true] {
+    @apply bg-black text-white shadow-none translate-y-0;
+  }
+
   .bench-backdrop {
     position: absolute;
     inset: 0;

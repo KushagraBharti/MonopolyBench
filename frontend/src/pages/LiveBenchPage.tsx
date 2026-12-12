@@ -111,7 +111,6 @@ export const LiveBenchPage = () => {
     if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
   }, []);
 
-  const button = 'inline-flex min-h-8 items-center justify-center rounded-[2px] border-[1.5px] border-black bg-white px-2 text-[10px] font-bold uppercase shadow-neo-sm hover:-translate-y-px hover:shadow-neo transition-all duration-100';
   const badge = runState === 'RUNNING' ? 'info' : runState === 'PAUSED' ? 'warning' : runState === 'ENDED' ? 'success' : 'neutral';
 
   return <>
@@ -128,10 +127,10 @@ export const LiveBenchPage = () => {
             </div>
           </div>
           <nav aria-label="Benchmark tools" className="flex flex-wrap gap-2">
-            <a href="/micro/detail" className={button}>Micro Suite</a>
-            <a href="/batches" className={button}>Batches</a>
-            <a href="/runs" className={button}>Runs</a>
-            {runStatus.runId && <a href={`/runs/${encodeURIComponent(runStatus.runId)}/replay`} className={button}>Replay</a>}
+            <a href="/micro/detail" className="bench-link">Micro Suite</a>
+            <a href="/batches" className="bench-link">Batches</a>
+            <a href="/runs" className="bench-link">Runs</a>
+            {runStatus.runId && <a href={`/runs/${encodeURIComponent(runStatus.runId)}/replay`} className="bench-link">Replay</a>}
           </nav>
         </div>
         <div className="p-2"><GameControls /></div>
@@ -160,12 +159,11 @@ export const LiveBenchPage = () => {
       <aside aria-label="Activity" className="flex flex-col h-[75vh] min-h-[22rem] border-t-2 border-black bg-white lg:col-start-3 lg:row-start-1 lg:row-span-2 lg:h-full lg:min-h-0 lg:border-l-2 lg:border-t-0">
         <div className="px-3 py-2.5 border-b-2 border-black flex items-center gap-2 bg-neo-bg/60">
           {(['Events', 'Feed'] as const).map(tab => (
-            <button key={tab} type="button" aria-pressed={rightTab === tab} onClick={() => setRightTab(tab)}
-              className={cn(button, rightTab === tab && 'bg-black text-white shadow-none hover:shadow-none hover:translate-y-0')}>
+            <button key={tab} type="button" className="bench-link" aria-pressed={rightTab === tab} onClick={() => setRightTab(tab)}>
               {tab}
             </button>
           ))}
-          <button className={button} type="button" aria-haspopup="dialog" title="Open Inspector" onClick={() => setInspectorOpen(true)}>Inspector</button>
+          <button className="bench-link" type="button" aria-haspopup="dialog" title="Open Inspector" onClick={() => setInspectorOpen(true)}>Inspector</button>
           <span className="ml-auto text-[10px] font-bold uppercase text-gray-600">Turn</span>
           <span className="text-lg font-mono font-black tabular-nums">{snapshot?.turn_index ?? 0}</span>
         </div>

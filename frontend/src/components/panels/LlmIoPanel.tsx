@@ -235,8 +235,8 @@ function DecisionList({ page, selected, onSelect }: {
             const player = entry.player_id ?? 'unknown'
             return <button type="button" key={entry.decision_id} ref={current ? selectedRow : undefined} aria-pressed={current}
               onClick={() => onSelect(entry.decision_id)}
-              className={cn('w-full border border-black/15 rounded-[2px] p-2 text-left bg-white hover:border-black/60',
-                current && 'bg-neo-yellow/20 border-yellow-600')}>
+              className={cn('w-full border rounded-[2px] p-2 text-left hover:border-black/60',
+                current ? 'bg-neo-yellow/20 border-yellow-600' : 'bg-white border-black/15')}>
               <span className="flex items-center gap-2">
                 <span className="size-2.5 shrink-0 rounded-sm border border-black" style={{ backgroundColor: getPlayerColor(player) }} />
                 <span className="text-[10px] font-bold uppercase truncate">{playerName(player)}</span>

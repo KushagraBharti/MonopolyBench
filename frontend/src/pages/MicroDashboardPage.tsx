@@ -97,8 +97,8 @@ const ScenarioCheckbox = ({
     aria-pressed={checked}
     aria-label={label}
     className={cn(
-      'grid size-8 shrink-0 place-items-center rounded-[3px] border-2 border-black bg-white text-[14px] font-black leading-none transition-all duration-100',
-      checked && 'bg-black text-white',
+      'grid size-8 shrink-0 place-items-center rounded-[3px] border-2 border-black text-[14px] font-black leading-none transition-all duration-100',
+      checked ? 'bg-black text-white' : 'bg-white',
       disabled ? 'cursor-not-allowed opacity-45' : 'hover:-translate-y-px hover:shadow-neo-sm'
     )}
   >
@@ -110,8 +110,8 @@ const FieldLabel = ({ children }: { children: ReactNode }) => (
   <span className="text-[9px] font-black uppercase tracking-[0.18em] text-gray-500">{children}</span>
 )
 
-const FieldShell = ({ children, className }: { children: ReactNode; className?: string }) => (
-  <label className={cn('block min-w-0', className)}>{children}</label>
+const FieldShell = ({ children }: { children: ReactNode }) => (
+  <label className="block min-w-0">{children}</label>
 )
 
 const inputClass =

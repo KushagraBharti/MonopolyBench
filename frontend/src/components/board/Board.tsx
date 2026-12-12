@@ -2,7 +2,6 @@ import { useMemo } from 'react';
 import type { ReactNode } from 'react';
 import type { Player, Space } from '@/net/contracts';
 import { Tile } from '@/components/board/Tile';
-import { cn } from '@/components/ui/cn';
 import { TokenLayer } from '@/components/board/TokenLayer';
 import { BOARD_TRACKS, getGridPosition } from '@/components/board/utils';
 
@@ -64,7 +63,7 @@ export const Board = ({
     }, [spaces]);
 
     return (
-        <div className={cn('relative p-3', className)} data-board-root="true" role={label ? 'region' : undefined} aria-label={label}>
+        <div className={className} data-board-root="true" role={label ? 'region' : undefined} aria-label={label}>
             {/* Board Physical Base */}
             <div className="relative w-full h-full bg-[#e4f1e1] border-2 border-black shadow-[6px_6px_0px_0px_rgba(0,0,0,0.85)] overflow-hidden">
                 {/* The Grid */}
