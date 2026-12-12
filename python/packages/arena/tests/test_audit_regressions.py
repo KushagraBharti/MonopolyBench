@@ -502,21 +502,32 @@ def test_replay_steps_expose_timeline_contract_and_preserve_legacy_envelope():
 
 
 @pytest.mark.parametrize("second_cost", [2.0, None])
-def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(second_cost):
-    from monopoly_arena.batch_artifacts import _leaderboard, _model_card, _batch_usage_summary
+def test_batch_model_costs_are_counted_once_per_game_and_unknown_stays_unknown(tmp_path, second_cost):
+    from monopoly_arena.batch_artifacts import batch_paths, write_batch_dynamic_artifacts
     entries = []
-    for cost in [2.0, second_cost]:
+    for index, cost in enumerate([2.0, second_cost]):
+        run = tmp_path / f"game-{index}"
+        run.mkdir()
+        (run / "failure_findings.jsonl").write_text('{"model_id":"m","finding_type":"timeout","severity":"high"}\n')
+        (run / "trace_findings.jsonl").write_text('{"model_id":"m","finding_type":"trade","severity":"low"}\n')
         group = {"cost": cost, "decision_count": 2}
-        entries.append({"status": "completed", "scorecard": {"players": [
+        entries.append({"run_id": run.name, "run_dir": str(run), "run_index": index,
+            "status": "completed", "scorecard": {"players": [
             {"player_id": p, "openrouter_model_id": "m", "final_net_worth_estimate": 1000} for p in ["p1", "p2"]]},
             "usage": {"by_model": {"m": group}},
             "cost_report": {"total_actual_cost": cost, "by_model": {"m": group}}})
-    leaderboard = _leaderboard(entries)
+    paths = batch_paths(tmp_path, "test")
+    write_batch_dynamic_artifacts(paths=paths, config={"batch_id": "test"}, run_entries=entries,
+                                  credits_before={}, credits_after={}, budget_stop_reason=None)
+    leaderboard = json.loads(paths["leaderboard"].read_text())
     expected = 4.0 if second_cost is not None else None
     assert leaderboard["rankings"][0]["total_cost"] == expected
-    card = _model_card("m", entries, leaderboard)
+    card = json.loads((paths["model_cards_dir"] / "m.json").read_text())
+    assert card["behavior"]["failure_taxonomy_counts"] == {"timeout": 2}
+    assert json.loads(paths["failure_leaderboard"].read_text())["rankings"][0]["total_failures"] == 2
+    assert [r["finding_type"] for r in load_jsonl(paths["top_findings"])] == ["timeout", "timeout", "trade", "trade"]
     assert card["usage"]["total_cost"] == expected
-    summary = _batch_usage_summary(entries)
+    summary = json.loads(paths["usage_summary"].read_text())
     assert summary["actual_cost"] == expected
     assert summary["cost_report"]["by_model"]["m"]["cost"] == expected
     if expected is None:
