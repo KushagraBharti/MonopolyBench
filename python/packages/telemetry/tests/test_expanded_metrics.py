@@ -200,6 +200,10 @@ def test_expanded_metrics_reconstructs_domain_episodes(tmp_path: Path) -> None:
     assert a["trade_acceptance_rate_as_initiator"] == 1 and a["mean_trade_counteroffers"] == 1
     trade, = _csv(out / "trade_episodes.csv")
     assert (trade["offer_revisions"], trade["final_offer_player_id"]) == ("0", "B")
+    roles = _csv(out / "trade_player_episodes.csv")
+    assert [(r["trade_id"], r["role"], r["player_id"], r["other_player_id"]) for r in roles] == [
+        (trade["trade_id"], "INITIATOR", "A", "B"), (trade["trade_id"], "COUNTERPARTY", "B", "A"),
+    ]
     assert (a["direct_property_purchase_count"], a["creditor_transfers_in"], a["auction_dropout_count"]) == (1, 2, 1)
     assert (b["auction_win_count"], b["auction_purchase_spend"], b["direct_property_purchase_count"]) == (1, 300, 0)
     assert (a["mortgage_cycle_count"], a["mortgage_financing_cost"], a["mortgage_all_payoff_cost"]) == (1, 3, 24)

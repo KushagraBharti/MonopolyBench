@@ -21,7 +21,7 @@ Several names can share a command. Each game publishes separately under `output/
 | `saved_game_manifest.json` and `analysis/manifest.json` | Locate the source, check version labels, SHA-256 digests and row counts. Resolve source paths from the exported game folder. |
 | `analysis/coverage/` | Inspect file presence and logical sizes. Optional files vary across vintages. Presence alone says nothing about replay success. |
 | `analysis/tables/` | Reconcile participants and final balances with the source. Count resolutions once. Check observed calls, unlinked charges, alternate models, unknown totals and explicit subtotals. |
-| `analysis/expanded_metrics/` | Inspect trade, auction, acquisition, mortgage and shock episodes. Read the denominators and censoring definitions before combining runs. |
+| `analysis/expanded_metrics/` | Inspect trade, auction, acquisition, mortgage and shock episodes. The v4 player-role table has two rows per trade. Use the episode table for offer terms and outcome counts. |
 | `analysis/plots/` | Check canonical checkpoints, decision and event frequencies, and reported provider values. A later terminal observation stays in the tables. |
 | `analysis/reports/` | Read the run report, coverage and column definitions. |
 | `<game>-analysis.zip` | Local copy of `analysis/` only. Cloud exports include that directory once in the outer archive. |

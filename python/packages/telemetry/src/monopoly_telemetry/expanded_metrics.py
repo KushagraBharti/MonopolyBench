@@ -13,7 +13,7 @@ from .board import Holdings, normalize_space_key
 from .research_logs import ResearchLogs, Row, episodes, read_document, read_logs, status_label, trades, write_csv
 from .summary import DEFAULT_STARTING_CASH
 
-EXPANDED_METRICS_VERSION = "expanded_game_metrics_v3"
+EXPANDED_METRICS_VERSION = "expanded_game_metrics_v4"
 
 
 def analyze_saved_game(saved_game_dir: Path, output_dir: Path | None = None) -> Row:
@@ -146,7 +146,7 @@ def _trade_players(trades: list[Row]) -> Iterator[Row]:
     for trade in trades:
         a, b = trade["initiator_player_id"], trade["counterparty_player_id"]
         for role, player, other in (("INITIATOR", a, b), ("COUNTERPARTY", b, a)):
-            yield {**trade, "player_id": player, "counterparty_player_id": other, "role": role}
+            yield {"trade_id": trade["trade_id"], "role": role, "player_id": player, "other_player_id": other}
 
 
 def _trade_stats(player: str, trades: list[Row]) -> Row:
@@ -562,7 +562,7 @@ LIMITS: Row = {
     },
 }
 
-DEFINITIONS = """# Expanded game metrics v3
+DEFINITIONS = """# Expanded game metrics v4
 
 The source status separates the end event, recorded replay verdict and completion marker. No replay runs here.
 Closing deeds project ownership, liens and construction through the last recorded event, even in partial games.
@@ -574,6 +574,9 @@ Counts use events and unique resolved decisions with matching applied actions. A
 - Each trade starts at a proposal. Counteroffers count back-and-forth moves. Public exchanges count proposal and counters.
   Offer and request columns follow the current author. Revisions compare bundles from the original initiator's side.
   Partner concentration is the sum of squared shares of initiated proposals by counterparty.
+- trade_player_episodes.csv gives two roles per trade. The other player is relative to the row player.
+  Join on trade_id within the same run to recover terms and outcomes from trade_episodes.csv.
+  Count each proposal once in the latter table, even when the counterparty made the last offer.
 - Observed auction eligibility means a bid or dropout was recorded. A participant bid at least once.
   The winner is the last high bidder at closure. Premium compares the winning bid to the board's list price.
 - Counts retain censored threads. Acceptance, counteroffer incidence, counter depth, participation and win rates
