@@ -15,7 +15,7 @@ from .cloud_client import CloudClient
 from .execution_policy import OperationalPause, VERSION, data_root, matches_provider_mode, storage_full
 from .job_store import JobStore, encode
 from .journal import Journal, JournalRunFiles
-from .llm_runner import MAX_DECISIONS_PER_TURN, LlmRunner
+from .llm_runner import LlmRunner
 from .player_config import build_single_player_config
 
 
@@ -105,51 +105,35 @@ async def play(store: JobStore, job_id: str, execution_id: str) -> None:
             store.execute("UPDATE executions SET heartbeat_at=?,pid=? WHERE execution_id=?", (time.time(), os.getpid(), execution_id))
             await asyncio.sleep(10)
 
+    async def log_start(entry: dict[str, Any]) -> None:
+        files.write_decision(entry)
+
+    def record_step(events: list[dict[str, Any]], snapshot: dict[str, Any] | None) -> None:
+        if snapshot is None:
+            raise ValueError("Engine transition has no checkpoint")
+        for event in events:
+            files.write_event(event)
+            runner._prompt_memory.update(event)
+        if any(event["type"] in {"LLM_DECISION_REQUESTED", "TURN_ENDED", "GAME_ENDED"} for event in events):
+            files.write_snapshot(snapshot)
+
     heart = asyncio.create_task(heartbeat())
-    # A resumed decision already has its canonical decision_started row; read the log once.
-    started = {row["decision_id"] for row in read_jsonl_strict(files.decisions_path)
-               if row.get("phase") == "decision_started"} if recover else set()
-    turn = runner._engine.state.turn_index
-    decisions_this_turn = sum(row.get("turn_index") == turn for row in read_jsonl_strict(files.actions_path)) if recover else 0
     try:
         while not runner._engine.is_game_over():
             client.boundary()
-            _, events, decision, _ = runner._engine.advance_until_decision(max_steps=1)
-            snapshot = runner.get_snapshot()
+            _, events, decision, snapshot = runner._engine.advance_until_decision(max_steps=1)
             if events:
                 with journal.transition("advance", snapshot=snapshot):
-                    for event in events:
-                        files.write_event(event)
-                        runner._prompt_memory.update(event)
-                        if event["type"] in {"LLM_DECISION_REQUESTED", "TURN_ENDED", "GAME_ENDED"}:
-                            files.write_snapshot(snapshot)
+                    record_step(events, snapshot)
             if decision is None:
                 continue
-            if decision["turn_index"] != turn:
-                turn, decisions_this_turn = decision["turn_index"], 0
-            decisions_this_turn += 1
-            if decisions_this_turn > MAX_DECISIONS_PER_TURN:
-                raise RuntimeError(f"No-progress guard: more than {MAX_DECISIONS_PER_TURN} decisions in one turn; game is incomplete")
             client.begin_decision(decision["decision_id"])
-
-            async def log(entry: dict[str, Any]) -> None:
-                if entry.get("phase") == "decision_started":
-                    if entry["decision_id"] in started:
-                        return
-                    started.add(entry["decision_id"])
-                files.write_decision(entry)
-
-            outcome = await runner._resolve_decision(decision, log)
-            _, events, _, _ = runner._engine.apply_action(outcome.action, decision_meta=outcome.decision_meta)
-            snapshot = runner.get_snapshot()
+            outcome = await runner._resolve_decision(decision, log_start)
+            _, events, _, snapshot = runner._engine.apply_action(outcome.action, decision_meta=outcome.decision_meta)
             with journal.transition("action", decision["decision_id"], snapshot):
                 files.write_action(runner.action_entry(decision, outcome))
                 files.write_decision(runner.resolved_entry(decision, outcome, events))
-                for event in events:
-                    files.write_event(event)
-                    runner._prompt_memory.update(event)
-                    if event["type"] in {"LLM_DECISION_REQUESTED", "TURN_ENDED", "GAME_ENDED"}:
-                        files.write_snapshot(snapshot)
+                record_step(events, snapshot)
             store.execute("DELETE FROM pauses WHERE job_id=?", (job_id,))
         store.execute("UPDATE jobs SET status='finalizing',outcome_json=? WHERE job_id=? AND status='running'", (encode(runner._engine.build_summary()), job_id))
     finally:

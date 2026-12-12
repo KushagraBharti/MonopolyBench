@@ -884,15 +884,20 @@ def test_export_retry_preserves_generation_charges_and_unknown_costs(tmp_path, m
     assert "unknown ($" in next(text for text in reports if "## Model Usage" in text)
 
 
-def test_cloud_worker_applies_the_no_progress_guard(tmp_path, monkeypatch):
-    from monopoly_arena import worker
+def test_no_progress_guard_survives_worker_restart(tmp_path, monkeypatch):
+    from monopoly_arena import llm_runner
     store, job, execution = setup_job(tmp_path, monkeypatch)
     use_transport(monkeypatch, mock_transport())
-    monkeypatch.setattr(worker, "MAX_DECISIONS_PER_TURN", 1)
+    monkeypatch.setattr(llm_runner, "MAX_DECISIONS_PER_TURN", 1)
     with pytest.raises(RuntimeError, match="No-progress guard"):
         asyncio.run(play(store, job["job_id"], execution))
-    actions = read_jsonl_strict(store.root / "runs" / job["run_id"] / "actions.jsonl")
+    path = store.root / "runs" / job["run_id"] / "actions.jsonl"
+    actions = read_jsonl_strict(path)
     assert actions and len({row["turn_index"] for row in actions}) == len(actions)
+    store.execute("UPDATE jobs SET status='recovering' WHERE job_id=?", (job["job_id"],))
+    with pytest.raises(RuntimeError, match="No-progress guard"):
+        asyncio.run(play(store, job["job_id"], store.claim(job["job_id"])))
+    assert read_jsonl_strict(path) == actions
 
 
 def test_failed_replay_verdict_survives_a_raised_finalization(tmp_path, monkeypatch):
