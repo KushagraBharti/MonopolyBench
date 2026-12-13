@@ -1,8 +1,12 @@
 # MonopolyBench
 
-A deterministic multi-agent LLM research benchmark testing long-horizon planning, negotiation, deception, memory, and economic decision-making across multiple complete Monopoly games.
+What happens when AI agents have to make financial decisions that keep coming back to matter, while negotiating with other agents whose interests don't always align with theirs?
 
-Instead of asking models isolated questions, MonopolyBench places tool-calling agents inside a persistent economic system where every decision affects later liquidity, bargaining power, rent exposure, property control, and survival. Every action is constrained by the rules engine, validated against legal moves, and preserved in a replayable research artifact.
+MonopolyBench puts tool-calling agents in complete, shared Monopoly games to study long-horizon economic decision-making and multi-agent behavior. Agents have to manage cash, allocate capital, price risk, negotiate, and respond to the consequences of earlier decisions. We can also investigate cooperation, misleading claims, collusion, and other strategic behavior, with the conversation and game evidence available for review.
+
+As AI agents take on more responsibility inside companies, both sides of that question matter: can they make good economic decisions over time, and how do they behave when their incentives collide? Monopoly is a controlled simulation, not a financial market or a direct test of real-world alignment. The goal is to make those questions concrete, inspect the evidence, and be honest about what it can actually tell us.
+
+The project is inspired in part by [Vending-Bench 2](https://andonlabs.com/evals/vending-bench-2), which studies an agent running a simulated business over a long horizon. MonopolyBench adds multiple players, direct negotiation, and a shared economy where one agent's decisions change the choices facing the others.
 
 The current executable treatment is `audit_corrected_v2`. See the
 [audit fixes and evaluation limits](docs/benchmark_audit_fixes.md) for rule variants,
@@ -48,7 +52,7 @@ games and real games use separate persistent volumes. See the
 
 ## What it measures
 
-Four agents play a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidation and bankruptcy. Each decision affects the opportunities that follow. Public messages expose negotiation and table talk. Private generated analysis is an observable output, not proof of hidden intent.
+Four agents play a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidation and bankruptcy. Each decision affects the opportunities that follow. Public messages and recorded actions support analysis of negotiation, cooperation, and potentially misleading behavior. Private generated analysis is also an observable output, but none of these is proof of hidden intent or real-world alignment.
 
 Full games provide trajectories for studying strategy across dependent decisions. Frozen micro-scenarios probe individual decisions; their scores and related-fixture comparisons are not validated measures of full-game competence or causal behavioral effects. Fixtures with illegal reference actions are quarantined before paid execution.
 
@@ -113,7 +117,7 @@ Batch evaluation supports fixed seed cohorts, stable model rosters, Latin-square
 - **Tooling:** uv, Node.js, npm, Ruff, mypy
 - **Artifact format:** JSON, JSONL, typed snapshots, event streams, and manifests
 
-OpenRouter is the only model gateway. Usage and cost reports use provider-returned actuals rather than locally estimated token counts.
+OpenRouter is the only model gateway. Reports preserve provider-returned usage and costs when available; missing data should stay visible rather than being presented as measured actuals.
 
 ### Repository structure
 
@@ -140,11 +144,7 @@ MonopolyBench/
 
 ## Quick start
 
-Requirements: Python 3.10+, `uv`, Node.js 22.12+ with npm, and an OpenRouter API key.
-
-```bash
-OPENROUTER_API_KEY=...
-```
+Requirements: Python 3.10+, `uv`, and Node.js 22.12+ with npm. Real-model runs also need an OpenRouter API key; put it in the root `.env` as described in the container guide and keep it out of Git.
 
 Install dependencies:
 

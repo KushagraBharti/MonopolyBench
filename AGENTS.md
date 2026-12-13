@@ -1,41 +1,50 @@
 # MonopolyBench
 
-MonopolyBench puts agents in complete Monopoly games to study economic decisions and interactions over time. Its value comes from being able to inspect what happened and reproduce the game. A change to the rules, prompts, legal actions, replay or artifacts can change what the benchmark measures. Understand that effect, preserve historical evidence, and make changes testable and explicit.
+MonopolyBench is a financial simulation for studying what AI agents can actually do when economic decisions compound over time, and what happens when those agents have to deal with each other. It's inspired in part by [Vending-Bench 2](https://andonlabs.com/evals/vending-bench-2): give an agent a persistent economic environment and see how it handles the messy chain of decisions, rather than grading one isolated answer.
 
-The project combines a deterministic rules engine, an agent orchestration harness, a render-only UI and a research artifact pipeline. Keep demos useful and serious runs inspectable, replayable and analyzable.
+The central question: **How well can agents make long-horizon financial decisions in a shared economy, and what do their interactions reveal about their behavior when their interests compete?**
 
-## What must hold
+As AI becomes part of companies and gains more responsibility over money and decisions, it matters whether an agent can allocate capital, manage risk and liquidity, negotiate, and plan beyond the next move. It also matters whether agents tell the truth, collude, mislead each other, or use tactics that look a little too much like a mafia meeting. Monopoly gives us a controlled place to investigate those questions. A game is not a real market, and a message or a win alone doesn't prove intent, alignment, or financial competence. Make the story interesting and the evidence honest.
 
-The engine alone mutates game state, validates rules, emits events and supplies legal actions. Agents choose from those actions. The UI renders server snapshots and events without implementing rules or inferring legality.
+## Find your way around
 
-Given the same seed, settings, player identities and applied actions, replay must reconstruct the same canonical event stream. Wall-clock and provider latency are observational metadata, never inputs to game progression. Every state change emits an event. Actions explain why the change occurred, and decisions record the legal choices available. Keep snapshots authoritative and preserve the prompt and response artifacts needed to audit each choice.
+- `contracts/`: schemas, TypeScript contracts, examples, and board data.
+- `python/packages/engine/`: rules, game state, legal decisions, and events.
+- `python/packages/arena/`: agent prompts, tools, context, orchestration, validation, retries, and fallbacks.
+- `python/packages/telemetry/`: artifacts, summaries, costs, replay, and research outputs.
+- `python/packages/microbench/`: frozen decision scenarios and their reports.
+- `python/apps/api/`: run management, artifact endpoints, and streaming. Keep it thin.
+- `frontend/`: the spectator and research UI. It renders the server's state; it doesn't make up rules.
+- `saved_games/`, `runs/`, `paper/`, and `docs/`: evidence, research, and documentation. See the [README](README.md) for setup and the current treatment.
 
-OpenRouter is the only model gateway unless the project explicitly changes that policy. Keep secrets out of Git. Preserve provider metadata, pricing snapshots and raw usage fields as research artifacts.
+## Research first
 
-## Where things live
+This is a research project, not just a game with models plugged into it. Understand the question, the design, what was actually observed, and what a result can and cannot tell us. Keep exploratory findings, prospective studies, completed experiments, and future ideas distinct. Read the relevant paper, artifacts, and open research work before building on a claim; an open PR isn't automatically part of the current benchmark.
 
-- `contracts/` contains schemas, TypeScript contracts, examples and board data.
-- `python/packages/engine/` owns rules, state, decisions and events.
-- `python/packages/arena/` owns model-facing prompts, tools, orchestration, validation, retries and fallbacks.
-- `python/packages/telemetry/` owns artifacts, summaries, costs, replay and review outputs.
-- `python/apps/api/` owns run management, artifact endpoints and streaming. Keep it thin.
-- `frontend/` renders server-provided state and artifacts.
-- `docs/` contains durable documentation, raw research and historical plans.
+Design experiments that can stand up to serious scrutiny. Compare against meaningful simple baselines, account for seeds, seats, model and prompt settings, and report the denominator, missing data, uncertainty, failures, and costs. Check whether an easier shortcut could explain a result before calling it long-horizon planning. For behavior like deception or collusion, preserve the evidence and context and distinguish an observed action or claim from a judgment about hidden intent. Don't turn a benchmark outcome into a claim about real-world deployment without evidence.
 
-If a protocol changes, update schemas, TypeScript contracts, examples, every producer and consumer, and tests together. Never silently change the meaning of snapshots, events, decisions or actions.
+Be proactive about research ideas and engineering improvements. If you find a better design, a confusing metric, a shortcut, or a bug outside the task, explain what you found and propose a concrete next step in chat. Small, directly related fixes are welcome; don't quietly turn a focused task into a different experiment or a repo-wide refactor.
 
-## Protect the experiment
+## Build for the agents
 
-Prompts are part of the treatment. Do not change system prompts, user payloads, tool schemas or choice, memory, retry wording, fallback behavior, public/private message requirements or model-facing metadata unless the user explicitly asks for a prompt-facing change. Research labels, scoring, failure taxonomies and analysis stay downstream and out of model inputs. Run prompt-preservation checks when touching adjacent files.
+The agents are the heart of the benchmark. Their loop, tools, context, system prompts, and instructions should give them a clear and usable way to understand the game, make decisions, negotiate, and act. Keep the interface intuitive and efficient, with useful context and no unnecessary data, round trips, or token waste. Preserve the information needed for a fair decision and for auditing what the agent actually saw and did.
 
-Validate model outputs against legal actions, perform the configured corrective retry, then use the deterministic fallback if needed. Record validation errors, retries, fallback reasons, attempt metadata and emitted event ranges.
+Prompts and the rest of the agent interface are part of the experimental treatment. Don't change system prompts, user payloads, tool schemas or choice, memory, retry wording, fallback behavior, public/private message requirements, or model-facing metadata unless I explicitly ask for a prompt-facing change. If you see a better approach, bring it to me. Keep research labels, scoring, and analysis downstream and out of model inputs. Run the prompt-preservation checks when changing adjacent code.
 
-Preserve the artifacts needed to debug and replay: `events.jsonl`, `actions.jsonl`, `decisions.jsonl`, `state/`, `prompts/`, `summary.json`, usage and cost files, replay reports, manifests, review queues, scorecards and analysis. Never overwrite canonical turn snapshots. Include decision IDs and attempt indexes with prompt/response artifacts. Use provider/OpenRouter usage and cost data where available and preserve raw semantics. Keep saved games self-contained, with generated reports and plots alongside their run or in an explicitly named archive. Distinguish historical raw outputs from canonical results.
+## Engineering that earns its keep
+
+Keep the code clean, well organized, and straightforward to work with. I like clever solutions when they actually make the system better; keep complexity proportional to the problem. Improve speed, smoothness, and data transfer without changing benchmark behavior. Measure meaningful performance changes under comparable conditions and preserve the evidence needed to interpret them.
+
+The engine alone owns game state, rules, legal actions, and events. Agents choose from those actions; the UI renders server snapshots and events without deciding legality. Validate model outputs against legal actions, perform the configured corrective retry, and use the deterministic fallback when needed. Record the validation errors, retries, fallback reasons, attempt metadata, and event ranges.
+
+Given the same seed, settings, player identities, and applied actions, replay must reconstruct the same canonical event stream. Wall-clock and provider latency are observations, not inputs to game progression. Every state change emits an event; decisions record the legal choices available. Keep snapshots authoritative. When changing a protocol, update schemas, TypeScript contracts, examples, producers, consumers, and relevant checks together. Don't silently change what an action, event, decision, or snapshot means.
+
+Keep experiments and data complete, organized, and reproducible. Preserve `events.jsonl`, `actions.jsonl`, `decisions.jsonl`, `state/`, `prompts/`, `summary.json`, usage and cost files, replay reports, manifests, review queues, scorecards, and analysis. Never overwrite canonical turn snapshots. Include decision IDs and attempt indexes with prompt and response artifacts. Keep saved games self-contained and distinguish historical raw outputs from canonical results. OpenRouter is the only model gateway unless I explicitly change that policy. Keep secrets out of Git, and preserve provider metadata, pricing snapshots, raw usage, and unknown costs without presenting estimates as actuals.
 
 ## Work and verification
 
-Read the relevant code, contracts and artifacts before changing behavior. Preserve unrelated work. Keep rules in the engine, model orchestration in arena and analysis downstream. Avoid nondeterministic iteration, hidden time dependencies, UI rule logic, undocumented house rules and unversioned schemas. Add meaningful coverage for changed engine, replay, protocol, prompt or artifact behavior. Keep canonical docs concise and place historical plans and raw research under `docs/archive/` or `docs/research_raw/`.
+Read the relevant code, contracts, and artifacts before changing behavior. Keep rules in the engine, agent orchestration in arena, and analysis downstream. Avoid hidden time dependencies, nondeterministic iteration, UI rule logic, undocumented house rules, and unversioned schemas. Make tests earn their place: keep a high bar, avoid redundant or poorly designed tests, and cover important changes without testing implementation trivia. Keep canonical docs useful and concise.
 
-For the full check, run `bash scripts/verify.sh` on macOS or Linux, or `pwsh -File scripts/verify.ps1` on Windows. Use focused checks while iterating, then run the strongest practical verification for the affected surface, including contract, engine, arena, telemetry, API, frontend, replay, saved-artifact and prompt-preservation checks where applicable.
+For the full check, run `bash scripts/verify.sh` on macOS or Linux, or `pwsh -File scripts/verify.ps1` on Windows. Use focused checks while iterating and the strongest practical verification for the affected surface. When debugging a run, start with its events, actions, decisions, prompt and response files, and snapshots. Keep me informed about meaningful findings, uncertainty, or blockers, and explain what was actually tested.
 
-When debugging, read `events.jsonl`, `actions.jsonl`, `decisions.jsonl`, prompt/response files and then snapshots. This shows what happened, what was applied, what was permitted and what the model saw. Resolve ambiguity in favor of determinism, legality, replay, stable contracts and complete artifacts.
+Write PRs like a human. Start with a bulleted list of what changed, then explain the research or engineering reason, verification, and any meaningful limits or follow-up. Don't merge unless I ask.
