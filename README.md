@@ -6,7 +6,7 @@ MonopolyBench puts tool-calling agents in complete, shared Monopoly games to stu
 
 As AI agents take on more responsibility inside companies, both sides of that question matter: can they make good economic decisions over time, and how do they behave when their incentives collide? Monopoly is a controlled simulation, not a financial market or a direct test of real-world alignment. The goal is to make those questions concrete, inspect the evidence, and be honest about what it can actually tell us.
 
-The project is inspired in part by [Vending-Bench 2](https://andonlabs.com/evals/vending-bench-2), which studies an agent running a simulated business over a long horizon. MonopolyBench adds multiple players, direct negotiation, and a shared economy where one agent's decisions change the choices facing the others.
+The project is inspired in part by [Vending-Bench 2](https://andonlabs.com/evals/vending-bench-2), where an agent runs a simulated business and negotiates with suppliers over a long horizon. MonopolyBench puts multiple agents on a shared board, where their financial decisions and negotiations change the choices facing one another.
 
 The current executable treatment is `audit_corrected_v2`. See the
 [audit fixes and evaluation limits](docs/benchmark_audit_fixes.md) for rule variants,
