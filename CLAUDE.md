@@ -1,10 +1,8 @@
-# AGENTS.md
+# MonopolyBench
 
-This repository is a benchmark, not just an application. A small behavior change can alter the Monopoly rules engine, the LLM decision surface, the replay contract, the UI, or the research artifacts used for analysis. Treat changes as benchmark changes: keep them scoped, documented, replayable, and tested.
+MonopolyBench puts agents in complete Monopoly games to study economic decisions and interactions over time. Its value comes from being able to inspect what happened and reproduce the game. A change to the rules, prompts, legal actions, replay or artifacts can change what the benchmark measures. Understand that effect, preserve historical evidence, and make changes testable and explicit.
 
-## Mission
-
-MonopolyBench has four jobs at once. It is a deterministic Monopoly implementation, an LLM-agent orchestration harness, a real-time render-only UI, and a research artifact pipeline. The project should remain useful for live demos, but the higher standard is reproducible research: every serious run should be inspectable, replayable, and analyzable after the fact.
+The benchmark combines a deterministic rules engine, an agent orchestration harness, a render-only UI and a research artifact pipeline. Keep live demos useful and serious runs inspectable, replayable and analyzable.
 
 ## Core Invariants
 
@@ -60,7 +58,7 @@ For docs, keep canonical files concise and readable. Historical plans, raw model
 
 ## Verification
 
-Before merging meaningful behavioral work, run the strongest practical verification. Preferred full check from repo root:
+Before merging meaningful behavioral work, run the strongest practical verification from the repo root. On macOS and Linux use `bash scripts/verify.sh`. On Windows use:
 
 ```powershell
 pwsh -File scripts/verify.ps1

@@ -9,6 +9,8 @@ The current executable treatment is `audit_corrected_v2`. See the
 observation limits, fixture quarantine, recovery guarantees, and verification.
 Historical runs used earlier treatments and remain exploratory evidence.
 
+Start with the [local demo](#try-the-local-demo) to explore a game without provider credentials. For benchmark changes, read [AGENTS.md](AGENTS.md) and preserve the treatment and artifacts needed to interpret past results.
+
 ![MonopolyBench live UI](MonopolyBench.png)
 
 [Video demo](https://youtu.be/44xiBJf1nDk)
