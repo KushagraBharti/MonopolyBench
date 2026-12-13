@@ -2,72 +2,40 @@
 
 MonopolyBench puts agents in complete Monopoly games to study economic decisions and interactions over time. Its value comes from being able to inspect what happened and reproduce the game. A change to the rules, prompts, legal actions, replay or artifacts can change what the benchmark measures. Understand that effect, preserve historical evidence, and make changes testable and explicit.
 
-The benchmark combines a deterministic rules engine, an agent orchestration harness, a render-only UI and a research artifact pipeline. Keep live demos useful and serious runs inspectable, replayable and analyzable.
+The project combines a deterministic rules engine, an agent orchestration harness, a render-only UI and a research artifact pipeline. Keep demos useful and serious runs inspectable, replayable and analyzable.
 
-## Core Invariants
+## What must hold
 
-The engine is authoritative. Only the engine mutates game state, validates rules, emits legal actions, and produces events. The UI must render snapshots and events from the server; it must not implement Monopoly rules or infer legality. LLM agents may only choose from explicit legal actions emitted by the engine.
+The engine alone mutates game state, validates rules, emits events and supplies legal actions. Agents choose from those actions. The UI renders server snapshots and events without implementing rules or inferring legality.
 
-Determinism is mandatory for engine replay. Given the same seed, engine settings, player identities, and applied action sequence, the replayed event stream should match after canonicalization. Wall-clock time, network timing, and provider latency are observational metadata only; they must not affect game progression.
+Given the same seed, settings, player identities and applied actions, replay must reconstruct the same canonical event stream. Wall-clock and provider latency are observational metadata, never inputs to game progression. Every state change emits an event. Actions explain why the change occurred, and decisions record the legal choices available. Keep snapshots authoritative and preserve the prompt and response artifacts needed to audit each choice.
 
-Every state change must emit an event. Events are the canonical replay surface, and actions are the canonical explanation of why those events happened. If a change cannot be reconstructed from events, actions, decisions, snapshots, and prompt/response artifacts, the artifact pipeline is not strong enough.
+OpenRouter is the only model gateway unless the project explicitly changes that policy. Keep secrets out of Git. Preserve provider metadata, pricing snapshots and raw usage fields as research artifacts.
 
-OpenRouter is the only LLM gateway. Do not add direct vendor API clients unless the project explicitly changes this policy. Do not commit secrets. Use local environment files for keys and treat provider metadata, pricing snapshots, and raw usage fields as research artifacts.
+## Where things live
 
-## Protocol Objects
+- `contracts/` contains schemas, TypeScript contracts, examples and board data.
+- `python/packages/engine/` owns rules, state, decisions and events.
+- `python/packages/arena/` owns model-facing prompts, tools, orchestration, validation, retries and fallbacks.
+- `python/packages/telemetry/` owns artifacts, summaries, costs, replay and review outputs.
+- `python/apps/api/` owns run management, artifact endpoints and streaming. Keep it thin.
+- `frontend/` renders server-provided state and artifacts.
+- `docs/` contains durable documentation, raw research and historical plans.
 
-The stable protocol boundary is made of snapshots, events, decisions, and actions. A state snapshot is the authoritative serialized game state. An event is an append-only state transition or major marker with sequence and turn metadata. A decision point is the engine-produced menu of legal choices for one player. An action is the structured selected move for that decision.
+If a protocol changes, update schemas, TypeScript contracts, examples, every producer and consumer, and tests together. Never silently change the meaning of snapshots, events, decisions or actions.
 
-If any protocol shape changes, update the whole stack together: JSON schemas, TypeScript contracts, examples, engine/arena/API/frontend/telemetry producers and consumers, and tests. Do not silently change event meaning, action semantics, snapshot fields, or decision payloads.
+## Protect the experiment
 
-## Directory Ownership
+Prompts are part of the treatment. Do not change system prompts, user payloads, tool schemas or choice, memory, retry wording, fallback behavior, public/private message requirements or model-facing metadata unless the user explicitly asks for a prompt-facing change. Research labels, scoring, failure taxonomies and analysis stay downstream and out of model inputs. Run prompt-preservation checks when touching adjacent files.
 
-- `contracts/`: schemas, TypeScript contracts, examples, and board data.
-- `python/packages/engine/`: deterministic rules, state, event emission, decision generation.
-- `python/packages/arena/`: LLM orchestration, prompt construction, tool calls, validation, retries, fallbacks, OpenRouter client behavior.
-- `python/packages/telemetry/`: artifacts, summaries, cost/usage, replay/review files, analysis-facing outputs.
-- `python/apps/api/`: FastAPI lifecycle, run management, artifact endpoints, WebSocket streaming. Keep it thin.
-- `frontend/`: render-only UI from server-provided snapshots, events, and artifacts.
-- `docs/`: durable human documentation, references, raw research outputs, and archived historical plans.
+Validate model outputs against legal actions, perform the configured corrective retry, then use the deterministic fallback if needed. Record validation errors, retries, fallback reasons, attempt metadata and emitted event ranges.
 
-Keep ownership boundaries clean. Rules belong in the engine, not the UI. Model-facing orchestration belongs in arena, not telemetry. Analysis and labels are downstream of model decisions, not part of prompts.
+Preserve the artifacts needed to debug and replay: `events.jsonl`, `actions.jsonl`, `decisions.jsonl`, `state/`, `prompts/`, `summary.json`, usage and cost files, replay reports, manifests, review queues, scorecards and analysis. Never overwrite canonical turn snapshots. Include decision IDs and attempt indexes with prompt/response artifacts. Use provider/OpenRouter usage and cost data where available and preserve raw semantics. Keep saved games self-contained, with generated reports and plots alongside their run or in an explicitly named archive. Distinguish historical raw outputs from canonical results.
 
-## Prompt And LLM Policy
+## Work and verification
 
-Prompt behavior is benchmark-critical. Do not change system prompts, user payloads, prompt structure, retry wording, tool schemas, tool choice, memory behavior, public/private message requirements, or model-facing metadata unless the user explicitly asks for a prompt-facing change.
+Read the relevant code, contracts and artifacts before changing behavior. Preserve unrelated work. Keep rules in the engine, model orchestration in arena and analysis downstream. Avoid nondeterministic iteration, hidden time dependencies, UI rule logic, undocumented house rules and unversioned schemas. Add meaningful coverage for changed engine, replay, protocol, prompt or artifact behavior. Keep canonical docs concise and place historical plans and raw research under `docs/archive/` or `docs/research_raw/`.
 
-Research metadata, scoring rubrics, review labels, failure taxonomies, and analysis outputs must stay downstream of the decision. They can inspect what happened; they must not leak into what the model sees. If prompt-adjacent files are touched, add or run prompt-preservation checks.
+For the full check, run `bash scripts/verify.sh` on macOS or Linux, or `pwsh -File scripts/verify.ps1` on Windows. Use focused checks while iterating, then run the strongest practical verification for the affected surface, including contract, engine, arena, telemetry, API, frontend, replay, saved-artifact and prompt-preservation checks where applicable.
 
-Invalid model outputs should follow the established strict policy: validate against legal actions, perform the configured corrective retry, then apply deterministic fallback if needed. Record validation errors, retries, fallback reasons, attempt metadata, and emitted event ranges.
-
-## Artifact Policy
-
-Run artifacts are part of the benchmark surface. Preserve enough data to debug and replay a run: `events.jsonl`, `actions.jsonl`, `decisions.jsonl`, `state/`, `prompts/`, `summary.json`, usage/cost files, replay reports, manifests, review queues, scorecards, and analysis outputs.
-
-Never overwrite canonical per-turn snapshots. Always include decision IDs and attempt indexes in prompt/response artifacts. Usage and cost accounting should come from provider/OpenRouter data where available, and raw usage semantics should be preserved because providers do not always report reasoning/output tokens the same way.
-
-Saved games should remain self-contained. If generated reports, plots, tables, or zips are produced for a run, keep them with the saved run or in an explicitly named archive. Do not mix raw historical outputs with polished canonical outputs unless the folder structure makes that distinction clear.
-
-## Working Rules
-
-Use `rg` for search. Use `apply_patch` for manual edits. Do not revert user changes or unrelated dirty work. Prefer repo patterns over new abstractions. Add tests for behavior changes, especially engine, replay, protocol, prompt, or artifact changes.
-
-Avoid nondeterministic engine behavior, unordered state iteration that affects outcomes, hidden wall-clock dependencies, UI rule logic, direct vendor clients, secret commits, undocumented house rules, and unversioned schema changes.
-
-For docs, keep canonical files concise and readable. Historical plans, raw model research outputs, and long handoffs should live under `docs/archive/` or `docs/research_raw/` rather than cluttering the root.
-
-## Verification
-
-Before merging meaningful behavioral work, run the strongest practical verification from the repo root. On macOS and Linux use `bash scripts/verify.sh`. On Windows use:
-
-```powershell
-pwsh -File scripts/verify.ps1
-```
-
-Focused checks are fine while iterating, but final claims should be backed by the tests that cover the changed surface: contract validation, engine tests, arena tests, telemetry tests, API tests, frontend build, replay verification, saved-artifact checks, and prompt-preservation tests when relevant.
-
-## Debugging Order
-
-When something looks wrong, inspect artifacts in this order: `events.jsonl`, `actions.jsonl`, `decisions.jsonl`, prompt/response files, then state snapshots. Events tell what actually happened. Actions tell what was applied. Decisions explain what the model was allowed to do. Prompts and responses explain model behavior. Snapshots are authoritative state checkpoints.
-
-If anything is ambiguous, choose the strictest interpretation that preserves determinism, legal-action enforcement, replay correctness, contract stability, and artifact completeness.
+When debugging, read `events.jsonl`, `actions.jsonl`, `decisions.jsonl`, prompt/response files and then snapshots. This shows what happened, what was applied, what was permitted and what the model saw. Resolve ambiguity in favor of determinism, legality, replay, stable contracts and complete artifacts.

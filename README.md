@@ -46,17 +46,9 @@ The frontend, API, scheduler, workers, and finalizer share one container. Demo
 games and real games use separate persistent volumes. See the
 [container guide](deploy/README.md) for settings, exports, and upgrades.
 
-## Product and highlights
+## What it measures
 
-MonopolyBench is simultaneously:
-
-- A live arena where four LLM agents play complete Monopoly games.
-- A reproducible benchmark for comparing long-horizon agent behavior.
-- A research platform for studying planning, negotiation, deception, memory, cooperation, collusion, bias, and economic decision-making.
-- A deterministic simulation where models cannot fabricate actions or bypass the game rules.
-- A replayable evaluation system that preserves every decision, prompt, response, action, event, state transition, and cost record.
-
-The benchmark implements a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidity management, liquidation, and bankruptcy. Public messages expose negotiation and table talk. Private generated analysis is an observable output, not proof of hidden intent.
+Four agents play a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidation and bankruptcy. Each decision affects the opportunities that follow. Public messages expose negotiation and table talk. Private generated analysis is an observable output, not proof of hidden intent.
 
 Full games provide trajectories for studying strategy across dependent decisions. Frozen micro-scenarios probe individual decisions; their scores and related-fixture comparisons are not validated measures of full-game competence or causal behavioral effects. Fixtures with illegal reference actions are quarantined before paid execution.
 
@@ -68,23 +60,10 @@ Full games provide trajectories for studying strategy across dependent decisions
 
 Each turn follows the same controlled pipeline:
 
-1. **The engine advances the game.**  
-   A seeded Python rules engine resolves dice, cards, movement, rent, auctions, trades, mortgages, building, jail, liquidation, and bankruptcy.
-
-2. **The engine creates a decision point.**  
-   The active agent receives the current state, visible history, and a complete list of legal actions.
-
-3. **Legal actions become tool schemas.**  
-   The arena converts the engine’s legal-action menu into schema-bound OpenRouter tools. The model must choose exactly one legal action with valid arguments.
-
-4. **The response is validated.**  
-   Invalid output receives one corrective retry containing the validation errors. A second failure triggers a deterministic fallback, which is recorded rather than hidden.
-
-5. **The engine applies the action.**  
-   Only the engine can mutate game state. Each resulting transition emits canonical events.
-
-6. **The run is streamed and persisted.**  
-   FastAPI streams snapshots and events to the React spectator interface while the telemetry system writes the complete research trail.
+1. The seeded engine advances the game and produces a decision with legal actions.
+2. The arena sends the active agent its state, visible history and schema-bound OpenRouter tools. The agent selects one action.
+3. Validation permits one corrective retry. A second invalid response triggers a recorded deterministic fallback.
+4. The engine applies the action and emits events. FastAPI streams state to the spectator UI while telemetry preserves the research trail.
 
 This boundary is central to the benchmark: the model has strategic freedom, but no freedom to invent game state or illegal moves.
 
