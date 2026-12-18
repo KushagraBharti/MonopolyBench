@@ -1,0 +1,110 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=.92in,headheight=16pt]{geometry}
+\usepackage{fontspec,microtype,booktabs,amsmath,xcolor,fancyhdr}
+\definecolor{ink}{HTML}{143049}
+\definecolor{link}{HTML}{036660}
+\usepackage[colorlinks=true,urlcolor=link,pdftitle={Four mortgages, one deed left out},
+  pdfsubject={Testing what sequential financing choices measure in MonopolyBench}]{hyperref}
+\setmainfont{TeX Gyre Pagella}
+\setsansfont{TeX Gyre Heros}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily MonopolyBench\quad Research addendum}
+\fancyhead[R]{\sffamily December 2026}
+\fancyfoot[L]{\sffamily\small AI-assisted working draft for author review}
+\fancyfoot[R]{\sffamily\thepage}
+\setlength\parindent{0pt}\setlength\parskip{6pt}
+\newcommand{\titleline}[1]{{\color{ink}\sffamily\LARGE\bfseries #1\par}}
+\newcommand{\heading}[1]{\par\smallskip{\color{ink}\sffamily\large\bfseries #1}\par}
+\newcommand{\source}[2]{\href{https://github.com/KushagraBharti/MonopolyBench/blob/33902b3ddfbd2a3f04adbde3acc346e3a9483f4e/#1}{#2}}
+\begin{document}
+\titleline{Four mortgages, one deed left out}
+{\sffamily\large What can a sequence of financing choices tell us about planning?\par}
+
+A borrower can choose four mortgages by finding one deed to leave out. Checking whether to take or omit up to two deeds solves every feasible case in our diagnostic with up to five candidates. On two constructed samples, the same rule solved 1,024 of 1,024 smaller portfolios and 263 of 1,024 larger ones. This measures a limit of the test. No language model attempted these portfolios.
+
+\heading{Why payment alone tells us little}
+In \href{https://github.com/KushagraBharti/MonopolyBench/tree/paper-2026-11-15/docs/research_raw/paper_finalization_2026-11-14/integrated}{twenty recorded games} across five seed blocks, players paid 128 of 131 payable debts. We checked all 50,918 replayed events. Of the 60 eliminations, three had payment witnesses, 56 lacked even nominal resources and one had a hotel that could not be sold. The 188 openings are a census of these games. They share players and histories.
+
+In \source{docs/review/original_records.md}{game 12, decision 190}, the player declared bankruptcy with \$53 against \$500 due. The seven-move mortgage-first path raises \$130, sells three houses for \$225 and borrows another \$110. It leaves \$18 after payment. The earlier six-move witness sells first and leaves \$38. Both establish that the same unpaid bill was payable.
+
+We branched at every opening. Each rule took the first listed mortgage or single-level sale, using the other type only when its preferred move was unavailable. The rules paid exactly the same 131 bills. For the building comparison we selected 30 openings where immediate mortgages sufficed.
+\begin{center}
+\small\sffamily
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Outcome at settlement & Recorded & Mortgage first & Sale first\\
+\midrule
+Paid among 131 payable openings & 128 & 131 & 131\\
+Kept all buildings among the 30 & 28 & 30 & 1\\
+Kept all among the 29 with a legal sale & 27 & 29 & 0\\
+\bottomrule
+\end{tabular}
+\end{center}
+Selection guarantees that mortgage priority keeps all buildings. Sale priority sells whenever possible, here on 29 openings. Players kept all buildings on 27 of those 29. Verifying both \source{analysis/financing/check_history.py}{payment sets} requires regenerating the branches. They stop at settlement or failure. Later rents and survival are unknown.
+
+\heading{A bound for the controlled task}
+We add a borrowing limit and one deed to keep clear. Players see the amounts and legal actions. The bill is collected automatically. If present, the single house must be sold to satisfy the cap. Selling first frees the group. Remove the prior pledge and protected deed. Let $T$ be the sum of the remaining $n$ principals, $L>0$ the shortfall after sale and $U$ the limit on additional borrowing. A set $A$ works exactly when
+\[
+ L\leq \sum_{i\in A}p_i\leq U
+ \qquad\Longleftrightarrow\qquad
+ T-U\leq \sum_{i\notin A}p_i\leq T-L .
+\]
+Test singletons and pairs to take, then zero, one or two deeds to omit. After sorting, advance the lower pointer if a pair falls short or retreat the upper one if it exceeds the interval. Each move discards only impossible pairs. The search takes $O(n\log n)$ time per choice.
+
+If $n\leq5$, either a subset or its complement has at most two members. After taking one selected deed the remaining set still has this property. All proceeds are positive, so earlier automatic collection also succeeds. Any failure on a feasible case this small would refute the implementation or its assumptions.
+\newpage
+\titleline{Where the shortcut breaks}
+With six candidates the search misses sets of three. With seven it misses sets of three or four. A portfolio fails if any required payment has no other solution. How often does that happen?
+
+\heading{Construction and checks}
+We \href{https://github.com/KushagraBharti/MonopolyBench/commit/06d9d97ed7ed112b5761223dd687b52330bf262a}{froze the comparison} locally before scoring, after developing the rule on earlier examples. We excluded earlier holdings and 16 pilot portfolios. Each arm has 128 independently seeded batches of eight, balanced within batch across two sizes and presence of a house. We used board prices and historical bill amounts. Around the sum of two or three sampled principals we allowed \$0--6 below and \$0--7 above.
+
+Two different protection instructions must each be feasible and force a pledge of the other named deed. Just swapping the names must fail. The smaller arm accepted 1,024 of 3,867 proposals and the larger 1,024 of 1,951. Selection changes the mix of holdings. The contrast compares these two samplers. It cannot isolate an effect of size.
+
+Following the joint criterion of \href{https://aclanthology.org/2020.findings-emnlp.117.pdf#page=4}{Gardner et al., \S2.2}, a portfolio passes only if both instructions succeed separately in the original and reversed displays. Reversal changes holdings and menu together. Every rule avoids the protected mortgage. All except the first-action rule sell first and reconsider at each move. Greedy takes the smallest sufficient principal or the largest within the remaining limit. Limited searches declare on failure unless backed by greedy.
+
+\begin{center}
+\small\sffamily
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Rule & 6--7 deeds & 8--9 deeds\\
+ & 4--5 candidates & 6--7 candidates\\
+\midrule
+First available action & 4 [1, 8] & 0 [0, 0]\\
+Greedy & 389 [360, 418] & 109 [92, 126]\\
+Take up to two & 202 [176, 229] & 206 [181, 231]\\
+\textbf{Take or omit up to two} & \textbf{1,024 [1,024, 1,024]} & \textbf{263 [237, 289]}\\
+Take or omit, then greedy & 1,024 [1,024, 1,024] & 531 [503, 560]\\
+Try two, then greedy & 697 [669, 725] & 447 [420, 474]\\
+Try three, then greedy & 1,000 [991, 1,008] & 935 [917, 952]\\
+Exact search & 1,024 [1,024, 1,024] & 1,024 [1,024, 1,024]\\
+\bottomrule
+\end{tabular}
+\end{center}
+{\small\source{docs/review/summary.json}{Counts out of 1,024}. Brackets give 95\% percentile ranges over 10,000 whole-batch resamples within each arm. They quantify simulation variation under these sampling rules. Five repeated ownership sets leave 1,019 distinct small sets, all solved. No trajectories were replaced.}
+
+The smaller arm led by \textbf{74.3 percentage points} [71.8, 76.9] on the take-or-omit rule. Omissions added 822 passes [795, 848] there and 57 [43, 71] on larger portfolios. Among the larger portfolios, 263 passed both targets, 460 one and 301 neither, giving $2(263)+460=986$ passes in 2,048. Reversal changed no grade for this rule. Checking this split and reversal requires regenerating the rows. Without the cap, the same first-action traces pass in all cases.
+
+\heading{A failure to inspect}
+In excluded pilot 81101-1 the borrower had \$105 after a prior pledge, owed \$330 and could borrow \$236 more. Protecting Pennsylvania left principals of \$100, \$50, \$150, \$110, \$90 and \$70. Only \$50 + \$110 + \$70 fit. Taking three also leaves three out. The rule declared bankruptcy. Protecting Indiana instead allowed Pennsylvania and States to raise \$160 + \$70. The rule paid with \$5 left. One miss fails the portfolio.
+\newpage
+\titleline{What would count as adapting?}
+\heading{Related work and scope}
+\href{https://proceedings.iclr.cc/paper_files/paper/2025/file/f1a65614bf80c4168acc2b6f05f0950c-Paper-Conference.pdf#page=17}{SCYLLA, Table 5} includes interval subset sum. \href{https://arxiv.org/pdf/2605.27896v1#page=15}{FinBoardBench, Appendices D--E} already allows mortgages and building sales, including multiple mortgages together. \href{https://github.com/mayankkejriwal/GNOME-p3/blob/8347408e89742e021ae7ecb04ab7af1c45d9a4a5/monopoly_simulator/background_agent_v3_1.py#L644-L720}{GNOME's scripted agent} can mortgage low-value deeds first. Whole-game wins and single-answer accuracy have different opportunities and budgets from sequential payment under a named constraint.
+
+Here the contribution is a coverage bound and a check of the legal routes. An independent subset calculation agreed with the recorded grades for exact, forward and take-or-omit searches. Regenerating the \source{analysis/financing/check_engine.py}{engine comparison} checks 85,251 nonterminal states and 477,612 transitions. Checking triples on both sides suffices for all seven candidates by counting alone. The gap on page 2 measures the reach of one shortcut. It cannot establish a need for deep search.
+
+\heading{What the old model records show}
+In an earlier replication on eight development portfolios, each of four model routes faced two instructions in two orders with two repeats. The same 256 scheduled episodes gave \textbf{193 passes under the original payer rule and 249 after amendment}. All 56 differences came from allowing router credits on a route originally restricted to a customer key. The 131 calls beyond those stops cost \$0.911416. Excluding responses cannot undo those charges.
+
+Across 128 comparisons between orders under the amended rule, 69 sequences differed, 26 changed the moves used and three changed pass status. In six failures on one route, a mortgage at step two or three eliminated the last compliant solution without violating either constraint yet. These \source{docs/review/receipt_totals.md}{archived annotations and charges} motivate inspecting the first irreversible mistake. The raw receipts require private access. Eight portfolios do not support a ranking.
+
+\heading{A proposed test with no new responses}
+Hold nine unpledged deeds and the prior pledge fixed. Construct exactly two equal-sum solutions. One uses four deeds, the other three or five. Each focal instruction leaves one solution. Two further instructions leave either solution or none. The opening menu, cap, cash and bill stay fixed within a display. Only the protected name changes.
+
+Always choosing the odd-sized set maximizes the apparent advantage over four while ignoring the instruction. Instead score the same trace under both names. Give $+1$ for a capped payment satisfying the assigned name, $-1$ for satisfying its counterpart and zero otherwise. A fixed choice independent of the name scores zero across the pair. Passing only one instruction and declaring on the other earns 50 points out of 100. Report joint passes too. No fixed priority that merely skips the named deed can pass both, since the required sets exchange two deeds for three.
+
+The \source{analysis/financing/trial/protocol.md}{prospective protocol} separates four pilot portfolios from 128 held out. It randomizes the two labels within display and repetition, giving 512 pairs on one primary route. We predict a positive mean over 1,024 focal slots. Only a complete confirmation permits a one-sided sign randomization test of unchanged traces at 0.05. Resample whole portfolios within four strata. With missing outcomes, give bounds and withhold inference. Even perfect alignment admits an \source{analysis/financing/trial/support.md}{ordered pair-sum solution}. It would show instruction-sensitive choices in this setting. Strategic benefit and the algorithm used remain open.
+
+{\small \source{docs/review/README.md}{Source records and replication commands}\quad\source{docs/review/prior_work.md}{Primary sources and comparison limits}}
+\end{document}

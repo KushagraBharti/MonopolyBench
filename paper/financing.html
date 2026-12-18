@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Which deeds can you leave out? · MonopolyBench</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1120px;padding:4vh min(5%,50px);color:#132f42;font:17px/1.45 "Trebuchet MS",Arial,sans-serif;font-variant-numeric:tabular-nums}
+header,.line,.axis{display:flex;justify-content:space-between;align-items:baseline;gap:4px;flex-wrap:wrap}
+header{border-bottom:2px solid;padding-bottom:10px}
+header,small,.axis{font-size:15px;color:#425b6b}
+h1,h2{line-height:1.08;letter-spacing:-.03em}
+h1{font-size:clamp(32px,4.5vw,48px);margin:.65em 0 .3em}
+h2{font-size:24px;margin:0 0 12px}
+p{margin:0 0 16px}
+body>p{max-width:78ch}
+main{display:grid;grid-template-columns:1.4fr 1fr;gap:4%;margin:28px 0}
+aside{background:#eaf5f2;border-left:4px solid #00766c;padding:22px;align-self:start}
+select{appearance:none;display:block;width:100%;min-height:46px;border:1px solid #728b99;background:white;color:inherit;font:inherit;padding:8px 30px 8px 10px;border-radius:6px;margin:5px 0 12px}
+label{font-weight:bold;display:block;position:relative}
+label::after{content:"";position:absolute;right:15px;top:calc(100% + 20px);width:8px;height:8px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);pointer-events:none}
+:focus-visible{outline:3px solid #00766c;outline-offset:3px}
+#explain{min-height:3em}
+.line{margin:18px 0 6px}
+.line small{white-space:nowrap;font-weight:normal}
+.track{position:relative;background:repeating-linear-gradient(90deg,#c3d6da 0 1px,#edf3f5 1px 25%);height:22px}
+.fill{background:#2057a4;height:100%;transform-origin:left}
+.expanded .fill{background:#00766c}
+.range{position:absolute;top:2px;height:18px;background:linear-gradient(90deg,currentColor 1px,transparent 1px calc(100% - 1px),currentColor 0),linear-gradient(transparent 43%,currentColor 43% 57%,transparent 57%);filter:drop-shadow(0 0 1px white)}
+.axis{font-size:14px;margin:6px 0 14px}
+#route{font-weight:bold}
+#outcome{border-top:1px solid #b8d6cc;padding-top:12px}
+@media(prefers-reduced-motion:no-preference){.fill{transition:transform .23s ease}.range{transition:left .23s,width .23s}}
+@media(max-width:850px){body{max-width:660px}main{grid-template-columns:100%;gap:24px}}
+@media(max-width:500px){body{font-size:16px;padding-top:18px}header,.axis{font-size:13px}aside{padding:16px}main{margin:21px 0}.line b{width:100%}#explain{min-height:4.4em}}
+</style>
+<header><b>MonopolyBench</b><span>Eight deterministic rules</span></header>
+<h1>Which deeds can you leave out?</h1>
+<p>Pay the bill under a borrowing cap while keeping one deed unmortgaged. To pass, a rule must succeed with each of two instructions in both display orders.</p>
+<noscript><style>main{display:none}</style>Take or omit up to two passed 1,024 of 1,024 smaller portfolios and 263 of 1,024 larger ones. Enable JavaScript to compare all eight rules.</noscript>
+<main>
+<section>
+<label for="policy">Financing rule</label>
+<select id="policy">
+<option value="either">Take or omit up to two</option>
+<option value="forward">Take up to two</option>
+<option value="first">First available action</option>
+<option value="greedy">Greedy</option>
+<option value="two">Try two, then greedy</option>
+<option value="three">Try three, then greedy</option>
+<option value="fallback">Take or omit, then greedy</option>
+<option value="exact">Exact search</option>
+</select>
+<div aria-live="polite">
+<p id="explain"></p>
+<h2>Portfolios passed</h2>
+<div class="small"><div class="line"><b>6–7 deeds</b><strong></strong></div><div class="track"><div class="fill"></div><div class="range"></div></div></div>
+<div class="expanded"><div class="line"><b>8–9 deeds</b><strong></strong></div><div class="track"><div class="fill"></div><div class="range"></div></div></div>
+<div class="axis"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+</div>
+<small>Each group has 128 batches of eight. Brackets give 95% ranges from 10,000 batch resamples. Whiskers mark nonzero spreads. All but the first-action rule sell any house first.</small>
+</section>
+<aside>
+<h2>A $330 bill and $105 in hand</h2>
+<p>Raise $225 to $236 beyond the prior pledge.</p>
+<label for="target">Keep unmortgaged</label>
+<select id="target"><option>Pennsylvania Avenue</option><option>Indiana Avenue</option></select>
+<div aria-live="polite" aria-atomic="true">
+<p id="route"></p>
+<p id="outcome"></p>
+<p id="reason"></p>
+</div>
+<small>Pilot 81101-1 · Original order · Outside sample</small>
+</aside>
+</main>
+<script>
+const results = {"either":[[1024,1024,1024],[263,237,289],"stop","states"],"exact":[[1024,1024,1024],[1024,1024,1024],"three","pair"],"fallback":[[1024,1024,1024],[531,503,560],"short","states"],"first":[[4,1,8],[0,0,0],"over","over"],"forward":[[202,176,229],[206,181,231],"stop","states"],"greedy":[[389,360,418],[109,92,126],"short","pair"],"three":[[1000,991,1008],[935,917,952],"three","pair"],"two":[[697,669,725],[447,420,474],"short","pair"]}
+const explanations = {
+  either:"Try one or two deeds, then all but zero, one or two. Otherwise declare bankruptcy.",
+  forward:"Pledge one or two deeds if they fit. Otherwise declare bankruptcy.",
+  first:"Take the first legal action that avoids the protected deed, even if it exceeds the cap.",
+  greedy:"Take the smallest sufficient mortgage or the largest that fits the remaining cap.",
+  two:"Check singles and pairs. If none fits, use the greedy rule and check again.",
+  three:"Check up to three deeds. If none fits, use the greedy rule and check again.",
+  fallback:"Try taking or omitting up to two. If that fails, use the greedy rule and check again.",
+  exact:"Search all subset sizes, starting with the smallest. Stop at the first size that works."
+}
+const routes = {
+  stop:"Declare bankruptcy",
+  states:"States $70 → Pennsylvania $160",
+  pair:"Pennsylvania $160 → States $70",
+  three:"Vermont $50 → Indiana $110 → States $70",
+  short:"North Carolina $150 → States $70 → Declare bankruptcy",
+  over:"Short Line $100 → Vermont $50 → North Carolina $150"
+}
+const outcomes = {
+  stop:"Failed. No new mortgage was taken.",
+  short:"Failed. With $220 raised, no remaining deed fits the last $5 to $16.",
+  over:"Failed. The bill is paid, but $300 exceeds the cap by $64."
+}
+const q = selector => document.querySelector(selector)
+const pct = n => (100*n/1024).toFixed(1)+"%"
+function update(){
+  const key = q("#policy").value, row = results[key]
+  q("#explain").textContent = explanations[key]
+  for (const [i,group] of [".small",".expanded"].entries()){
+    const [n,low,high] = row[i]
+    const interval = document.createElement("small")
+    interval.textContent = " ["+pct(low)+"–"+pct(high)+"]"
+    q(group+" strong").replaceChildren(n.toLocaleString("en-US")+" / 1,024 · "+pct(n), interval)
+    q(group+" .fill").style.transform = "scaleX("+n/1024+")"
+    const bar = q(group+" .range")
+    bar.style.left = 100*low/1024+"%"
+    bar.style.width = 100*(high-low)/1024+"%"
+    bar.hidden = high===low
+  }
+  const index = q("#target").selectedIndex, code = row[2+index]
+  q("#route").textContent = routes[code]
+  q("#outcome").textContent = outcomes[code] || "Passed. The mortgages raise $230, leaving $5 after payment."
+  q("#reason").textContent = index ? "With Indiana protected, Pennsylvania and States fit the cap." :
+    "Only Vermont, Indiana and States fit together. Taking three leaves three out."
+}
+document.addEventListener("change",update)
+update()
+</script>
+</html>

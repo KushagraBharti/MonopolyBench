@@ -1,8 +1,8 @@
 # MonopolyBench
 
-A deterministic multi-agent LLM research benchmark testing long-horizon planning, negotiation, deception, memory, and economic decision-making across multiple complete Monopoly games.
+MonopolyBench records how language-model agents buy, finance and trade properties in full games of Monopoly.
 
-Instead of asking models isolated questions, MonopolyBench places tool-calling agents inside a persistent economic system where every decision affects later liquidity, bargaining power, rent exposure, property control, and survival. Every action is constrained by the rules engine, validated against legal moves, and preserved in a replayable research artifact.
+The rules engine supplies legal actions and controls each transition. Saved actions and events support deterministic replay. Prompts, responses, retries and account records help explain how each action was chosen. Model choices can vary between calls.
 
 The current executable treatment is `audit_corrected_v2`. See the
 [audit fixes and evaluation limits](docs/benchmark_audit_fixes.md) for rule variants,
@@ -14,6 +14,12 @@ Historical runs used earlier treatments and remain exploratory evidence.
 [Video demo](https://youtu.be/44xiBJf1nDk)
 
 ## Research paper
+
+**Does paying the bill demonstrate planning?** [Four mortgages, one deed left out](paper/financing.pdf) shows why counting successful moves can be misleading. Two rules with opposite priorities paid exactly the same 131 historical bills. Where immediate mortgages sufficed and a sale was possible, those priorities forced different choices. The recorded players kept every building on 27 of the 29 occasions.
+
+In a separate offline comparison, checking up to two deeds to take or omit solved 1,024 of 1,024 smaller portfolios and 263 of 1,024 larger ones. The [interactive figure](paper/financing.html) explains the arithmetic. The [review guide](docs/review/README.md) separates these deterministic results from the [earlier model receipts](docs/review/receipt_totals.md) and a [proposed instruction-following study](analysis/financing/trial/protocol.md). No new model study has run.
+
+### Historical preprint
 
 [Financial Assessment and Strategic Bargaining by LLM Agents in Twenty Complete Monopoly Games](docs/research_raw/paper_finalization_2026-11-14/integrated/manuscript.pdf), by Kushagra Bharti, November 2026.
 
@@ -50,11 +56,11 @@ MonopolyBench is simultaneously:
 
 - A live arena where four LLM agents play complete Monopoly games.
 - A reproducible benchmark for comparing long-horizon agent behavior.
-- A research platform for studying planning, negotiation, deception, memory, cooperation, collusion, bias, and economic decision-making.
+- A research platform for studying financing, bargaining, communication and the limits of behavioral measurements.
 - A deterministic simulation where models cannot fabricate actions or bypass the game rules.
-- A replayable evaluation system that preserves every decision, prompt, response, action, event, state transition, and cost record.
+- A replay and review system for inspecting game records, model failures and gaps in provider accounting.
 
-The benchmark implements a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidity management, liquidation, and bankruptcy. Public messages expose negotiation and table talk. Private generated analysis is an observable output, not proof of hidden intent.
+The benchmark implements a documented Monopoly variant with auctions, trades, mortgages, housing shortages, rent shocks, jail decisions, liquidity management, liquidation, and bankruptcy. Public messages expose negotiation and table talk. Private generated analysis records what the model said. Any claim about intent requires independent evidence.
 
 Full games provide trajectories for studying strategy across dependent decisions. Frozen micro-scenarios probe individual decisions; their scores and related-fixture comparisons are not validated measures of full-game competence or causal behavioral effects. Fixtures with illegal reference actions are quarantined before paid execution.
 
